@@ -240,6 +240,35 @@ test("opens the user's own files, picked or dropped, and explains what it can't 
   await expect(layouts.locator("option:checked")).toHaveText("dropped.gds.gz");
 });
 
+test("keeps the color of metal when zooming out to where maps replace the shapes", async ({
+  page,
+}) => {
+  await warmUpGpu(page);
+  await captureFrames(page);
+  await page.goto("/");
+  await expect(page.locator("footer")).toContainText("cells in");
+  // A plate of ASAP7's M4 that fills the view at first.
+  const buffer = Buffer.from(gdsFile({ plate: [rect(40, 0, 0, 40_000, 40_000)] }));
+  await page.getByLabel("GDSII file").setInputFiles({ name: "plate.gds", mimeType: "", buffer });
+  await expect(page.locator("footer")).toContainText("1 wires and vias");
+  const colorAtCenter = () =>
+    page.evaluate(async () => {
+      const { data, width, height } = await window.readFrame();
+      const at = (Math.floor(height / 2) * width + Math.floor(width / 2)) * 4;
+      return [...data.slice(at, at + 3)];
+    });
+  await settle(page);
+  const near = await colorAtCenter();
+
+  await page.mouse.move(CENTER.x, CENTER.y);
+  await page.mouse.wheel(0, 3000);
+  const plate = await settledCell(page);
+  expect(plate.area).toBeGreaterThan(5_000);
+  expect(plate.area).toBeLessThan(100_000);
+  const far = await colorAtCenter();
+  far.forEach((value, i) => expect(Math.abs(value - near[i])).toBeLessThan(4));
+});
+
 const UNUSABLE_GPUS = [
   { name: "no WebGPU", gpu: undefined, message: "does not support WebGPU" },
   { name: "no adapter", gpu: { adapter: null }, message: "no GPU it can use" },

@@ -83,6 +83,31 @@ struct LooseLayer {
 }
 struct LooseLayers { count: u32, list: array<LooseLayer, ${MAX_LOOSE_LAYERS}> }
 
+// A layer outside the cells that has a map of how much of each square its shapes cover.
+struct CoveredLayer {
+  bottom: f32,
+  top: f32,
+  // Length of the walls that face along x and y, compared to the area seen from above.
+  walls: vec2f,
+  // The map's corner, in whole numbers from the corner of the first site.
+  corner: vec2i,
+  layer: u32,
+  // This is 1 for vias. There is metal above and below them, so only their walls can be seen.
+  isVia: u32,
+}
+struct Coverage {
+  count: u32,
+  // Width of the finest squares.
+  square: f32,
+  // Extent of every map.
+  size: vec2f,
+  // The heights that all these layers are in.
+  bottom: f32,
+  top: f32,
+  // From the lowest bottom to the highest, as the texture's layers.
+  @align(16) list: array<CoveredLayer, ${MAX_LOOSE_LAYERS}>,
+}
+
 struct Layer { bottom: f32, top: f32, color: u32 }
 struct Cell {
   // Lower left corner of the shapes, from the corner of the cell's space in its row.
@@ -137,6 +162,9 @@ const TILTS = vec2f(0.7, 0.3);
 // - the first piece in each row of bins, and where the last row ends;
 // - two numbers per piece of a box, sorted by the column of the bin. PackedBoxes has the format.
 @group(2) @binding(5) var<storage, read> loose: array<u32>;
+@group(2) @binding(6) var<uniform> coverage: Coverage;
+@group(2) @binding(7) var coverageMaps: texture_2d_array<f32>;
+@group(2) @binding(8) var smoothly: sampler;
 
 ${BITS_OF}
 struct Ray { origin: vec3f, direction: vec3f, inverse: vec3f }
@@ -156,6 +184,11 @@ const IS_COLUMN = 0x80000000u;
 const LEVEL_MIX = 0.5;
 // The largest width of a column in pixels.
 const COLUMN_PIXELS = 2.0;
+
+// The largest width of a map's finest squares in pixels. Larger ones would look blurred.
+const SQUARE_PIXELS = 3.0;
+// Most places to look at in a map while a ray passes a layer.
+const MAP_STEPS = 8.0;
 
 // Stretches spans by more than the rounding error. Without it, a few rays slip
 // through the seam between two touching boxes and hit whatever is behind them.
@@ -457,8 +490,7 @@ fn rowAt(y: f32) -> i32 {
 // no line shows there.
 fn levelAt(distance: f32, noise: f32) -> i32 {
   let finest = block.rowHeight / ${FINEST_COLUMNS};
-  let detail = distance * camera.pixelWidth / sqrt(f32(1 + camera.samples));
-  let level = log2(max(COLUMN_PIXELS * detail / finest, 1e-9));
+  let level = log2(max(COLUMN_PIXELS * widthAt(distance) / finest, 1e-9));
   return clamp(i32(floor(level + (noise - 0.5) * LEVEL_MIX)), -1, ${COLUMN_LEVELS - 1});
 }
 
@@ -770,14 +802,111 @@ fn lastAxis(near: vec3f) -> u32 {
   return select(axis, 2u, near.z > near[axis]);
 }
 
+// How wide a ray of the image is at a distance. The more rays a pixel has got, the finer the
+// details that they can average.
+fn widthAt(distance: f32) -> f32 {
+  return distance * camera.pixelWidth / sqrt(f32(1 + camera.samples));
+}
+
+// The average of what a wide ray sees of the shapes outside the cells, and of the cells behind.
+// It blends the layers by how much of them is covered around the ray. That treats them as
+// independent of each other.
+fn blendLayers(ray: Ray, width: f32, noise: f32) -> Nearest {
+  let isDown = ray.direction.z < 0;
+  if (!isDown) {
+    let cell = intersectRows(ray, noise, 1e30);
+    if (cell.surface != 0) { return cell; }
+  }
+
+  // A ray's footprint gets longer the flatter it hits the ground.
+  let steepness = abs(ray.direction.z) / length(ray.direction);
+  let sideways = length(ray.direction.xy);
+  let forward = select(vec2f(1, 0), ray.direction.xy / sideways, sideways > 1e-6);
+  let along = forward * width / steepness / coverage.size;
+  let across = vec2f(-forward.y, forward.x) * width / coverage.size;
+
+  // How far the ray gets along x and y for each unit that it goes up or down.
+  let slopes = abs(ray.direction.xy * ray.inverse.z);
+  // How much of the ray is left, and what the rest has hit.
+  var open = 1.0;
+  var color = vec3f(0);
+  var distance = 0.0;
+  for (var i = 0u; i < coverage.count && open > 0.01; i++) {
+    let index = select(i, coverage.count - 1 - i, isDown);
+    let layer = coverage.list[index];
+    let corner = vec2f(cameraCorner() - layer.corner);
+    let height = layer.top - layer.bottom;
+    let enter = (select(layer.bottom, layer.top, isDown) - ray.origin.z) * ray.inverse.z;
+    let leave = (select(layer.top, layer.bottom, isDown) - ray.origin.z) * ray.inverse.z;
+    let steps = clamp(ceil(height * length(slopes) / max(width, coverage.square)), 1, MAP_STEPS);
+    // The walls that the ray passes in a step where everything is covered.
+    let walls = layer.walls * slopes * height / steps;
+    let wallColor = (walls.x * litColor(layer.layer, sideFacing(ray.direction, 0))
+                     + walls.y * litColor(layer.layer, sideFacing(ray.direction, 1)))
+      / max(walls.x + walls.y, 1e-9);
+
+    let before = open;
+    if (steps > 1 && layer.isVia == 0) {
+      let share = coveredShare(ray, enter, corner, index, along, across);
+      color += open * share * litColor(layer.layer, sideFacing(ray.direction, 2));
+      open *= 1 - share;
+    }
+    for (var step = 0.5; step < steps && open > 0.01; step += 1) {
+      let at = mix(enter, leave, step / steps);
+      let share = coveredShare(ray, at, corner, index, along, across);
+      // With a single step, it stands for the face that the ray enters through, too.
+      if (steps == 1 && layer.isVia == 0) {
+        color += open * share * litColor(layer.layer, sideFacing(ray.direction, 2));
+        open *= 1 - share;
+      }
+      // The ray is between the shapes here, so all walls are in the rest of the square.
+      let hit = min(share * (walls.x + walls.y) / max(1 - share, 1e-3), 1);
+      color += open * hit * wallColor;
+      open *= 1 - hit;
+    }
+    if (before >= 0.5 && open < 0.5) { distance = enter; }
+  }
+
+  var behind = Nearest(1e30, 0);
+  if (isDown && open > 0.01) {
+    let cell = intersectRows(ray, noise, 1e30);
+    if (cell.surface != 0) { behind = cell; }
+  }
+  if (open == 1) { return behind; }
+  if (distance == 0) { distance = behind.distance; }
+  color += open * shade(behind.surface);
+  return Nearest(distance, columnColor(pow(color, vec3f(1 / 2.2))));
+}
+
+// The share of a layer that is covered around the point where a ray is at a distance. The ray's
+// footprint there is given by its two axes.
+fn coveredShare(ray: Ray, distance: f32, corner: vec2f, index: u32, along: vec2f,
+                across: vec2f) -> f32 {
+  let point = (ray.origin.xy + distance * ray.direction.xy + corner) / coverage.size;
+  if (any(point < vec2f(0)) || any(point > vec2f(1))) { return 0; }
+  return textureSampleGrad(coverageMaps, smoothly, point, index, along, across).x;
+}
+
+fn litColor(layer: u32, side: u32) -> vec3f {
+  return shade((layer + 1) | (side << 8));
+}
+
 // Follows a ray through a point of the image. Rays of the same pixel need different numbers.
 fn trace(point: vec2f, ray: u32) -> Nearest {
   // Interleaved gradient noise: neighboring pixels get very different values.
   let pattern = 52.9829189 * fract(dot(floor(point), vec2f(0.06711056, 0.00583715)));
+  let noise = fract(pattern + f32(ray) * 0.618034);
   let line = rayThrough(point);
+  if (coverage.count > 0) {
+    let layers = clipToHeights(line, coverage.bottom, coverage.top, Span(0, 1e30));
+    // The noise mixes shapes and maps around the distance where they change.
+    let width = widthAt(layers.near);
+    let limit = coverage.square / SQUARE_PIXELS * exp2((noise - 0.5) * LEVEL_MIX);
+    if (layers.near <= layers.far && width > limit) { return blendLayers(line, width, noise); }
+  }
   // Wires hide most of the cells, so look for them first.
   let above = intersectLoose(line);
-  let cell = intersectRows(line, fract(pattern + f32(ray) * 0.618034), above.distance);
+  let cell = intersectRows(line, noise, above.distance);
   if (cell.surface != 0) { return cell; }
   return above;
 }

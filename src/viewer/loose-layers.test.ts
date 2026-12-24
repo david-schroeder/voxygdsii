@@ -187,3 +187,22 @@ test("boxes are cut along the bins", () => {
   // The long ones cross 7 and 2 bins, and the square 2 x 3.
   expect(pieces).toHaveLength(7 + 2 + 6);
 });
+
+describe("walls", () => {
+  test("count what faces each way, compared to the area from above", () => {
+    const run = { length: 4, step: 10 };
+    const { loose } = build((builder) => {
+      builder.addWire(M3, tracks, 0, 0, 100);
+      builder.addWire(M3, tracks, 1, 0, 60);
+      builder.addRun(V3, tracks, 0, 0, 10, run);
+      builder.addBox(M4, null, [0, 0, 20, 5], false);
+      builder.addBox(M4, null, [0, 0, 20, 15], false);
+    });
+    const wallsOf = (index: number) => loose.find(({ layer }) => layer === index)!.walls;
+    // Vertical wires that are 4 wide: 160 long in total, with 2 ends.
+    expect(wallsOf(M3)).toEqual([160 / 640, 8 / 640]);
+    // A run counts as its shapes, not as one long wire.
+    expect(wallsOf(V3)).toEqual([40 / 160, 40 / 160]);
+    expect(wallsOf(M4)).toEqual([20 / 400, 40 / 400]);
+  });
+});

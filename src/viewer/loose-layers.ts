@@ -14,6 +14,11 @@ export interface LooseLayer {
   bins: Bins;
   wires: PackedWires | null;
   boxes: PackedBoxes | null;
+  /**
+   * Length of the walls that face along x and along y, compared to the area seen from above, in
+   * 1 / grid units. It counts one of the two opposite walls, as rays only see one.
+   */
+  walls: [x: number, y: number];
 }
 
 export interface Bins {
@@ -81,6 +86,8 @@ const MAX_BIN_BITS = 12;
 const MIN_LENGTH_BITS = 10;
 /** How many shapes to look at to find out which pattern is the most common. */
 const REPEAT_SAMPLE = 0x10000;
+/** How many shapes of each kind to look at to find out how much wall there is. */
+const WALL_SAMPLE = 0x10000;
 
 /** A list of whole numbers that grows. */
 export class NumberList {
@@ -146,7 +153,33 @@ export class LooseLayerBuilder {
     this.splitOtherRuns(repeat);
     const wires = tracks && packWires(tracks, repeat, this.wires.values, this.runs.values, origin);
     const bins = this.chooseBins(wires, origin);
-    return { layer, bins, wires, boxes: packBoxes(this.boxes.values, bins, origin) };
+    const boxes = packBoxes(this.boxes.values, bins, origin);
+    return { layer, bins, wires, boxes, walls: this.measureWalls() };
+  }
+
+  private measureWalls(): [x: number, y: number] {
+    let [area, sumX, sumY] = [0, 0, 0];
+    const addBox = (sizeX: number, sizeY: number, shapes: number) => {
+      area += sizeX * sizeY * shapes;
+      sumX += sizeX * shapes;
+      sumY += sizeY * shapes;
+    };
+    const addWire = (length: number, shapes: number) => {
+      const { direction, width } = this.tracks!;
+      if (direction === "horizontal") addBox(length, width, shapes);
+      else addBox(width, length, shapes);
+    };
+    const visit = (list: Int32Array, size: number, add: (at: number, weight: number) => void) => {
+      const step = Math.ceil(list.length / size / WALL_SAMPLE);
+      for (let at = 0; at < list.length; at += size * step) add(at, step);
+    };
+    const [wires, runs, boxes] = [this.wires.values, this.runs.values, this.boxes.values];
+    visit(wires, 3, (at, weight) => addWire((wires[at + 2] >> 1) - wires[at + 1], weight));
+    visit(runs, 5, (at, weight) => addWire(runs[at + 3], runs[at + 2] * weight));
+    visit(boxes, 4, (at, weight) =>
+      addBox((boxes[at + 2] >> 1) - boxes[at], boxes[at + 3] - boxes[at + 1], weight),
+    );
+    return [sumY / area, sumX / area];
   }
 
   /** Turns runs into single wires if they don't repeat in the most common way. */

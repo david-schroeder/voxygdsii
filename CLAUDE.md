@@ -30,6 +30,8 @@ To launch the app and look at it, use the `run-viewer` skill.
   - `cell-cover.ts` finds shapes that cells hide, like the lowest power rails.
   - `sorter.ts` sorts a layout on the GPU, merges its wires and maps where there is anything.
     `sorter.wgsl.ts` has the shaders.
+  - `coverage.ts` draws maps of how much of each layer is covered, for distant views.
+    `coverage.wgsl.ts` has the shaders.
   - `raytracer.ts` uploads layouts and runs the passes. `raytracer.wgsl.ts` has the shaders.
 - `src/gds/`: reading GDSII files.
   - `load.ts` streams a file through `parse.ts`, which keeps it as plain numbers in `record-list.ts`.
@@ -81,8 +83,20 @@ To launch the app and look at it, use the `run-viewer` skill.
 - **Distant cells are columns, not shapes.** `levelAt` picks a version of the cell whose columns are
   one to two pixels wide. `bakeMain` fills the columns once per PDK, by tracing the real shapes. They
   include all layers, so hiding a layer means baking again.
+- **Distant wires and boxes are maps.** Each layer has one, with squares that hold which share of
+  them is covered, and coarser versions of it. `blendLayers` reads them instead of searching shapes,
+  once a pixel is wider than a third of a square. It treats layers as independent of each other.
+- **Vias only have a map if they are taller than a square is wide,** like SG13G2's TopVia2. Without
+  it, gaps open below its wide straps. In ASAP7, maps for vias would double the memory without
+  getting colors closer to the real ones. Only their walls count, as metal covers their tops. A
+  layer is a via if its tracks are those `of` another one.
+- **Maps are a texture,** because all storage buffers are taken. It is compressed (BC4) if the GPU can.
+  All maps together stay below `MAX_BYTES`, so large layouts get wider squares.
+- **Coverage is exact.** `measure` counts overlapping shapes once. SRAM cells overlap a lot, and
+  counting them twice changes their colors.
 - **Compare columns with the real shapes after changing either.** Average many rays per pixel with
-  and without columns. From above, the colors should match within about 4 of 255 at any angle.
+  and without columns. From above, the colors should match within about 4 of 255 at any angle. The
+  same goes for maps.
 - **Images refine while the camera rests.** Each frame adds a ray per pixel to the average, up to
   `REFINED_SAMPLES`. While the camera moves, edges are smoothed instead if there is time.
 - **Every shape is a box.** Only rectangles are stored, in grid units. Heights belong to the layer.
