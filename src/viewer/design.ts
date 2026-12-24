@@ -1,47 +1,48 @@
-import { layerKey, type GdsCell, type GdsFile } from "@/gds/parse";
+import { layerKey, type GdsFile, type Orientation } from "@/gds/parse";
 import { RecordList } from "@/gds/record-list";
 import { isRectilinear, toRects } from "@/gds/rects";
-import { place, topCells, UNMOVED, walk, type Placement } from "@/gds/walk";
-import { tracksOf, type Tech, type Tracks } from "@/pdk/tech";
+import { placeCells, topCells, turn } from "@/gds/walk";
+import { tracksOf, type GdsLayer, type Tech, type Tracks } from "@/pdk/tech";
 
 import { CellCover } from "./cell-cover";
-import { isStandardCell, packCells, type CellLibrary } from "./cell-library";
+import { isStandardCell, packCells, type CellInfo, type CellLibrary } from "./cell-library";
 import { LayoutBuilder, type Layout } from "./layout";
+import type { LooseLayerBuilder } from "./loose-layers";
 
 /** How a layer of the GDS file is drawn. */
 interface DrawnLayer {
   /** Index into `Tech.layers`. */
   index: number;
   isFill: boolean;
-  isVia: boolean;
   /** Whether other layers cut this one, which only works within standard cells so far. */
   hasRules: boolean;
-  /** Whether standard cells have shapes on this layer, too. */
-  inCells: boolean;
   /** In grid units. */
   tracks: Tracks | null;
+  /** Whether to look for rows of equal shapes. */
+  hasRows: boolean;
+  /** Finds what standard cells hide. Null if they have nothing on this layer. */
+  cover: CellCover | null;
+  target: LooseLayerBuilder;
 }
 
-/** The rectangles that a cell draws on one layer, in its own coordinates. */
-interface Drawing {
-  layer: DrawnLayer;
-  /** x0, y0, x1, y1. */
-  boxes: RecordList;
-  /** Rows of equal boxes as x0, y0, x1, y1, number of boxes, step. */
-  runs: RecordList;
-  /** Number of shapes that can't be drawn. */
-  skipped: number;
+type Box = [x0: number, y0: number, x1: number, y1: number];
+
+/** Boxes of the same size, one step apart along the tracks. The step can be negative. */
+interface Row {
+  first: Box;
+  count: number;
+  step: number;
 }
 
-/** Numbers per record in `Drawing.runs`. */
-const RUN_NUMBERS = 6;
-/** Numbers per cell in the list of placed cells: index, x, y, flips. */
-const PLACED_NUMBERS = 4;
-/**
- * Rows are only looked for in cells with at most this many boxes on a layer. Those are placed
- * many times. The GPU finds the rows in what is left.
- */
-const MAX_JOINED = 5000;
+/** All places of a standard cell where it has the same orientation. */
+interface PlacedStandardCell {
+  info: CellInfo;
+  flipX: boolean;
+  flipY: boolean;
+  /** From the cell's place to the lower left corner of its space. */
+  corner: [x: number, y: number];
+  places: RecordList;
+}
 
 /**
  * Turns a placed and routed design into a layout. Standard cells are recognized by their
@@ -52,90 +53,71 @@ export function readDesign(gds: GdsFile, tech: Tech): Layout {
   const names = [...gds.cells.keys()].filter((name) => isStandardCell(gds, tech, name));
   const library = packCells(gds, tech, names);
   const { cells } = library;
-  const infos = [...cells.values()];
   const [top, ...otherTops] = topCells(gds);
   if (top === undefined) throw new Error("The file has no cells");
 
   const builder = new LayoutBuilder(library);
-  builder.skipped.tops = otherTops.length;
+  const { skipped } = builder;
+  skipped.tops = otherTops.length;
+  const { placed, skipped: other } = placeCells(gds, top, (name) => cells.has(name));
+  skipped.other = other;
 
-  const placed = new RecordList();
-  /** Notes where a standard cell is placed. Returns false if it isn't one. */
-  const placeCell = (name: string, placement: Placement): boolean => {
-    const cell = cells.get(name);
-    if (!cell) return false;
-    const { mirrored, quarterTurns } = placement;
+  const standardCells: PlacedStandardCell[] = [];
+  for (const { name, places, mirrored, quarterTurns } of placed) {
+    const info = cells.get(name);
+    if (!info) continue;
     if (quarterTurns % 2 === 1) {
-      builder.skipped.cells++;
-      return true;
+      skipped.cells += places.length / 2;
+      continue;
     }
-    const [left, bottom] = cell.corner;
-    const [x0, y0] = place(placement, left, bottom);
-    const [x1, y1] = place(placement, left + cell.space[0], bottom + cell.space[1]);
+    const [left, bottom] = info.corner;
+    const space = [left, bottom, left + info.space[0], bottom + info.space[1]];
+    const [x, y] = turnBox({ mirrored, quarterTurns }, space, 0);
     // Half a turn flips both ways, and mirroring flips once more upside down.
     const flipX = quarterTurns === 2;
-    const flipY = flipX !== mirrored;
-    const at = placed.reserve(PLACED_NUMBERS);
-    placed.current[at] = cell.index;
-    placed.current[at + 1] = Math.min(x0, x1);
-    placed.current[at + 2] = Math.min(y0, y1);
-    placed.current[at + 3] = (flipX ? 1 : 0) + (flipY ? 2 : 0);
-    return true;
-  };
-  // The file can also be a single standard cell.
-  if (!placeCell(top, UNMOVED)) {
-    walk(gds, top, { enter: (name, placement) => !placeCell(name, placement) });
+    standardCells.push({ info, flipX, flipY: flipX !== mirrored, corner: [x, y], places });
   }
 
   const site = { x: tech.site.width / gds.nmPerUnit, y: tech.site.height / gds.nmPerUnit };
-  const origin = { x: firstLine(placed, 1, site.x), y: firstLine(placed, 2, site.y) };
-  for (const chunk of placed.chunks()) {
-    for (let i = 0; i < chunk.length; i += PLACED_NUMBERS) {
-      const flips = chunk[i + 3];
-      const column = nearInteger((chunk[i + 1] - origin.x) / site.x);
-      const row = nearInteger((chunk[i + 2] - origin.y) / site.y);
-      if (column === null || row === null) builder.skipped.cells++;
-      else builder.addCell(infos[chunk[i]], row, column, (flips & 1) !== 0, (flips & 2) !== 0);
+  const origin = { x: firstLine(standardCells, 0, site.x), y: firstLine(standardCells, 1, site.y) };
+  for (const { info, flipX, flipY, corner, places } of standardCells) {
+    const [left, bottom] = [corner[0] - origin.x, corner[1] - origin.y];
+    for (const chunk of places.chunks()) {
+      for (let i = 0; i < chunk.length; i += 2) {
+        const column = nearInteger((chunk[i] + left) / site.x);
+        const row = nearInteger((chunk[i + 1] + bottom) / site.y);
+        if (column === null || row === null) skipped.cells++;
+        else builder.addCell(info, row, column, flipX, flipY);
+      }
     }
   }
-  if (cells.has(top)) return builder.finish(origin);
 
   // Now that all cells are known, it is clear which shapes they hide.
-  const cover = new CellCover(library, builder.placedCells);
-  const isHidden = ({ index, inCells }: DrawnLayer, [x0, y0, x1, y1]: Box) => {
-    if (!inCells) return false;
-    const [left, right] = [x0 - origin.x, x1 - origin.x];
-    return cover.hides(index, { x0: left, y0: y0 - origin.y, x1: right, y1: y1 - origin.y });
-  };
-  const layers = drawnLayers(library);
-  // Vias are placed millions of times, so only sort out once what is in them.
-  const drawings = new Map<GdsCell, Drawing[][]>();
-  walk(gds, top, {
-    enter: (name) => !cells.has(name),
-    draw(cell, placement) {
-      const turned = placement.quarterTurns % 2;
-      const known = drawings.get(cell) ?? [];
-      const drawn = (known[turned] ??= drawingsOf(cell, layers, turned === 1));
-      drawings.set(cell, known);
-      for (const drawing of drawn) {
-        const { layer, skipped } = drawing;
-        if (skipped > 0) builder.skipShapes(layer.index, skipped);
-        addRuns(builder, drawing, placement);
-        for (const chunk of drawing.boxes.chunks()) {
-          for (let i = 0; i < chunk.length; i += 4) {
-            const box = placeBox(placement, chunk, i);
-            if (isHidden(layer, box)) builder.hiddenCount++;
-            else addShape(builder, layer, box);
-          }
-        }
+  const layerOf = drawnLayers(builder, library, origin);
+  for (const { name, cell, places, ...orientation } of placed) {
+    if (cells.has(name)) continue;
+    const count = places.length / 2;
+    if (!cell) {
+      skipped.missing.set(name, (skipped.missing.get(name) ?? 0) + count);
+      continue;
+    }
+    const chunks = [...places.chunks()];
+    for (const [key, shapes] of cell.shapes) {
+      const layer = layerOf(key);
+      // Labels, outlines and other drawings that aren't part of the chip.
+      if (!layer) continue;
+      if (layer.hasRules) {
+        builder.skipShapes(layer.index, shapes.count * count);
+        continue;
       }
-    },
-    skip: (count) => builder.skipShapes(null, count),
-    miss(name) {
-      const { missing } = builder.skipped;
-      missing.set(name, (missing.get(name) ?? 0) + 1);
-    },
-  });
+      const cut = new RecordList();
+      const slanted = addRects(shapes.outlines, cut);
+      if (slanted > 0) builder.skipShapes(layer.index, slanted * count);
+      for (const boxes of [shapes.rects, cut]) {
+        builder.hiddenCount += addBoxes(layer, boxes, orientation, chunks);
+      }
+    }
+  }
   return builder.finish(origin);
 }
 
@@ -158,53 +140,39 @@ export function techOf(gds: GdsFile, techs: Tech[]): Tech | null {
   return best.tech;
 }
 
-/** The layers that are drawn, by their key in the GDS file. */
-function drawnLayers({ tech, nmPerUnit, cells }: CellLibrary): Map<number, DrawnLayer> {
+/** Returns a function that finds the layer with a key in the GDS file. Null if it isn't drawn. */
+function drawnLayers(
+  builder: LayoutBuilder,
+  library: CellLibrary,
+  origin: { x: number; y: number },
+): (key: number) => DrawnLayer | null {
+  const { tech, nmPerUnit, cells } = library;
   const inCells = new Set([...cells.values()].flatMap(({ layers }) => [...layers]));
-  const layers = new Map<number, DrawnLayer>();
-  for (const [index, layer] of tech.layers.entries()) {
-    const tracks = tracksOf(tech, layer);
-    const drawn = {
-      index,
-      isFill: false,
-      isVia: layer.tracks !== undefined && "of" in layer.tracks,
-      hasRules: layer.keepInside !== undefined || layer.cutBy !== undefined,
-      inCells: inCells.has(index),
-      tracks: tracks && toUnits(tracks, nmPerUnit),
-    };
-    layers.set(layerKey(...layer.gds), drawn);
-    if (layer.fill) layers.set(layerKey(...layer.fill), { ...drawn, isFill: true });
-  }
-  return layers;
-}
-
-/** Splits what a cell draws into boxes, and finds evenly spaced rows among them. */
-function drawingsOf(
-  { shapes }: GdsCell,
-  layers: Map<number, DrawnLayer>,
-  turned: boolean,
-): Drawing[] {
-  const none = new RecordList();
-  return [...shapes].flatMap(([key, { count, rects, outlines }]) => {
-    const layer = layers.get(key);
-    // Labels, outlines and other drawings that aren't part of the chip.
-    if (!layer) return [];
-    if (layer.hasRules) return { layer, boxes: none, runs: none, skipped: count };
-    let boxes = rects;
-    let skipped = 0;
-    if (outlines.length > 0) {
-      boxes = new RecordList();
-      for (const chunk of rects.chunks()) boxes.append(chunk);
-      skipped = addRects(outlines, boxes);
-    }
+  const create = (key: number): DrawnLayer | null => {
+    const isLayer = (gds?: GdsLayer) => gds !== undefined && layerKey(...gds) === key;
+    const index = tech.layers.findLastIndex(({ gds, fill }) => isLayer(gds) || isLayer(fill));
+    if (index < 0) return null;
+    const layer = tech.layers[index];
+    const isFill = !isLayer(layer.gds);
+    const isVia = layer.tracks !== undefined && "of" in layer.tracks;
+    const inNm = tracksOf(tech, layer);
+    const tracks = inNm && toUnits(inNm, nmPerUnit);
     // Metal that standard cells have, too, stays apart, because they can hide some of it.
-    const canJoin = layer.tracks && !layer.isFill && (layer.isVia || !layer.inCells);
-    if (!layer.tracks || !canJoin || boxes.length > MAX_JOINED * 4) {
-      return { layer, boxes, runs: none, skipped };
-    }
-    const alongX = (layer.tracks.direction === "horizontal") !== turned;
-    return { layer, ...joinBoxes(boxes, alongX), skipped };
-  });
+    const hasRows = tracks !== null && !isFill && (isVia || !inCells.has(index));
+    const hasRules = layer.keepInside !== undefined || layer.cutBy !== undefined;
+    const cover =
+      inCells.has(index) && !hasRules
+        ? new CellCover(library, builder.placedCells, index, origin)
+        : null;
+    const target = builder.looseLayer(index, tracks);
+    return { index, isFill, hasRules, tracks, hasRows, cover, target };
+  };
+  const known = new Map<number, DrawnLayer | null>();
+  return (key) => {
+    let layer = known.get(key);
+    if (layer === undefined) known.set(key, (layer = create(key)));
+    return layer;
+  };
 }
 
 /** Splits outlines into rectangles. Returns how many have slanted edges and are left out. */
@@ -225,89 +193,127 @@ function addRects(outlines: RecordList, boxes: RecordList): number {
   return skipped;
 }
 
-/** Joins boxes of the same size that follow each other at even distances. */
-function joinBoxes(list: RecordList, alongX: boolean): Pick<Drawing, "boxes" | "runs"> {
-  const boxes = [...list.chunks()].flatMap((chunk) => [...chunk]);
-  // Where the numbers across and along the row are.
-  const [across, along] = alongX ? [1, 0] : [0, 1];
-  const order = Array.from({ length: boxes.length / 4 }, (_, i) => i * 4).sort(
-    (a, b) => boxes[a + across] - boxes[b + across] || boxes[a + along] - boxes[b + along],
-  );
-  const single = new RecordList();
-  const runs = new RecordList();
-  const isAlike = (a: number, b: number) =>
-    boxes[a + across] === boxes[b + across] &&
-    boxes[a + across + 2] === boxes[b + across + 2] &&
-    boxes[a + along + 2] - boxes[a + along] === boxes[b + along + 2] - boxes[b + along];
-  for (let first = 0; first < order.length;) {
-    const at = order[first];
-    let last = first;
-    let step = 0;
-    while (last + 1 < order.length && isAlike(at, order[last + 1])) {
-      const next = boxes[order[last + 1] + along] - boxes[order[last] + along];
-      if (last > first && next !== step) break;
-      // Those that touch are not a row.
-      if (next <= boxes[at + along + 2] - boxes[at + along]) break;
-      step = next;
-      last++;
+/**
+ * Adds the boxes of a cell to a layer, at each of the places where the cell has the same
+ * orientation. Returns how many of them can't be seen, because standard cells hide them.
+ */
+function addBoxes(
+  layer: DrawnLayer,
+  boxes: RecordList,
+  orientation: Orientation,
+  places: Int32Array[],
+): number {
+  let hidden = 0;
+  let row: Row | null = null;
+  for (const chunk of boxes.chunks()) {
+    for (let i = 0; i < chunk.length; i += 4) {
+      const box = turnBox(orientation, chunk, i);
+      if (!layer.hasRows) {
+        hidden += addBox(layer, box, places);
+        continue;
+      }
+      if (row && continueRow(row, box, layer.tracks!)) continue;
+      if (row) hidden += addRow(layer, row, places);
+      row = { first: box, count: 1, step: 0 };
     }
-    const count = last - first + 1;
-    const corners = [...boxes.slice(at, at + 2), ...boxes.slice(order[last] + 2, order[last] + 4)];
-    if (count === 1) single.append(corners);
-    else runs.append([...corners, count, step]);
-    first = last + 1;
   }
-  return { boxes: single, runs };
+  return row ? hidden + addRow(layer, row, places) : hidden;
 }
 
-/** Adds a cell's rows of boxes. Those that are off the tracks are taken apart again. */
-function addRuns(builder: LayoutBuilder, { layer, runs }: Drawing, placement: Placement): void {
-  for (const chunk of runs.chunks()) {
-    for (let i = 0; i < chunk.length; i += RUN_NUMBERS) {
-      const box = placeBox(placement, chunk, i);
-      const [count, step] = [chunk[i + 4], chunk[i + 5]];
-      const tracks = layer.tracks!;
-      const along = tracks.direction === "horizontal" ? 0 : 1;
-      const length = box[along + 2] - box[along] - (count - 1) * step;
-      const track = trackOf(tracks, box);
+/**
+ * Makes a row longer if a box is the next one in it. Files mostly have them in this order, even if
+ * it takes several rows. The GPU joins those.
+ */
+function continueRow(row: Row, box: Box, { direction }: Tracks): boolean {
+  const { first, count } = row;
+  const [along, across] = direction === "horizontal" ? [0, 1] : [1, 0];
+  const distance = box[along] - first[along];
+  const step = count === 1 ? distance : row.step;
+  const isNext =
+    distance === step * count &&
+    box[along + 2] - first[along + 2] === distance &&
+    box[across] === first[across] &&
+    box[across + 2] === first[across + 2] &&
+    // Those that touch are not a row.
+    Math.abs(step) > first[along + 2] - first[along];
+  if (isNext) [row.count, row.step] = [count + 1, step];
+  return isNext;
+}
+
+/** Adds a row of boxes at each place. Where it is off the tracks, it is taken apart again. */
+function addRow(layer: DrawnLayer, { first, count, step }: Row, places: Int32Array[]): number {
+  if (count === 1) return addBox(layer, first, places);
+  const tracks = layer.tracks!;
+  const { target } = layer;
+  const along = tracks.direction === "horizontal" ? 0 : 1;
+  const length = first[along + 2] - first[along];
+  const repeat = { length, step: Math.abs(step) };
+  const start = first[along] + Math.min(step * (count - 1), 0);
+  const center = centerAcross(tracks, first);
+  for (const chunk of places) {
+    for (let i = 0; i < chunk.length; i += 2) {
+      const track = trackAt(tracks, center + chunk[i + 1 - along]);
       if (track !== null) {
-        builder.addRun(layer.index, tracks, track, box[along], count, { length, step });
+        target.addRun(track, start + chunk[i + along], count, repeat);
         continue;
       }
       for (let j = 0; j < count; j++) {
-        const single: Box = [...box];
-        single[along] += j * step;
-        single[along + 2] = single[along] + length;
-        builder.addBox(layer.index, tracks, single);
+        const [dx, dy] = along === 0 ? [j * step, 0] : [0, j * step];
+        const [x, y] = [chunk[i] + dx, chunk[i + 1] + dy];
+        target.addBox(first[0] + x, first[1] + y, first[2] + x, first[3] + y, false);
       }
     }
   }
+  return 0;
 }
 
-/** Adds a box as a wire if it lies on a track. */
-function addShape(builder: LayoutBuilder, { index, tracks, isFill }: DrawnLayer, box: Box): void {
-  const track = tracks && trackOf(tracks, box);
-  if (!tracks || track === null) return builder.addBox(index, tracks, box, isFill);
-  const along = tracks.direction === "horizontal" ? 0 : 1;
-  builder.addWire(index, tracks, track, box[along], box[along + 2], isFill);
+/** Adds a box at each place, as a wire if it lies on a track. Returns how many are hidden. */
+function addBox(
+  { target, tracks, cover, isFill }: DrawnLayer,
+  box: Box,
+  places: Int32Array[],
+): number {
+  const [x0, y0, x1, y1] = box;
+  const isHorizontal = tracks?.direction === "horizontal";
+  const center = tracks ? centerAcross(tracks, box) : NaN;
+  let hidden = 0;
+  for (const chunk of places) {
+    for (let i = 0; i < chunk.length; i += 2) {
+      const x = chunk[i];
+      const y = chunk[i + 1];
+      if (cover?.hides(x0 + x, y0 + y, x1 + x, y1 + y)) {
+        hidden++;
+        continue;
+      }
+      const track = tracks && trackAt(tracks, center + (isHorizontal ? y : x));
+      if (track === null) target.addBox(x0 + x, y0 + y, x1 + x, y1 + y, isFill);
+      else if (isHorizontal) target.addWire(track, x0 + x, x1 + x, isFill);
+      else target.addWire(track, y0 + y, y1 + y, isFill);
+    }
+  }
+  return hidden;
 }
 
-/** The number of the track that a box fills from side to side, or null if there is none. */
-function trackOf({ direction, width, period, offsets }: Tracks, box: Box): number | null {
-  const across = direction === "horizontal" ? 1 : 0;
-  if (box[across + 2] - box[across] !== width) return null;
-  const center = (box[across] + box[across + 2]) / 2;
+/** The center line of a box, across the tracks. NaN if it isn't as wide as a wire. */
+function centerAcross({ direction, width }: Tracks, [x0, y0, x1, y1]: Box): number {
+  const [low, high] = direction === "horizontal" ? [y0, y1] : [x0, x1];
+  return high - low === width ? (low + high) / 2 : NaN;
+}
+
+/** The number of the track with this center line, or null if there is none. */
+function trackAt({ period, offsets }: Tracks, center: number): number | null {
   const repeat = Math.floor(center / period);
-  const track = offsets.indexOf(center - repeat * period);
-  return track < 0 ? null : repeat * offsets.length + track;
+  const offset = center - repeat * period;
+  for (let i = 0; i < offsets.length; i++) {
+    if (offsets[i] === offset) return repeat * offsets.length + i;
+  }
+  return null;
 }
 
-type Box = [x0: number, y0: number, x1: number, y1: number];
-
-/** Moves the box at a place in a list to where its cell is placed. */
-function placeBox(placement: Placement, boxes: Int32Array, at: number): Box {
-  const [ax, ay] = place(placement, boxes[at], boxes[at + 1]);
-  const [bx, by] = place(placement, boxes[at + 2], boxes[at + 3]);
+/** Mirrors and turns the box at a place in a list. */
+function turnBox(orientation: Orientation, boxes: ArrayLike<number>, at: number): Box {
+  const [ax, ay] = turn(orientation, boxes[at], boxes[at + 1]);
+  const [bx, by] = turn(orientation, boxes[at + 2], boxes[at + 3]);
   return [Math.min(ax, bx), Math.min(ay, by), Math.max(ax, bx), Math.max(ay, by)];
 }
 
@@ -327,23 +333,25 @@ function toUnits(tracks: Tracks, nmPerUnit: number): Tracks {
  * Finds the grid that most cells are on, and the first line of it that has a cell. Without any
  * cells, that is 0.
  */
-function firstLine(placed: RecordList, axis: number, step: number): number {
-  if (placed.length === 0) return 0;
+function firstLine(placed: PlacedStandardCell[], axis: 0 | 1, step: number): number {
   const counts = new Map<number, { count: number; first: number }>();
-  for (const chunk of placed.chunks()) {
-    for (let i = axis; i < chunk.length; i += PLACED_NUMBERS) {
-      const position = chunk[i];
-      const phase = position - Math.floor(position / step + 1e-6) * step;
-      const key = Math.round(phase * 1e3);
-      const known = counts.get(key);
-      if (!known) counts.set(key, { count: 1, first: position });
-      else {
-        known.count++;
-        known.first = Math.min(known.first, position);
+  for (const { corner, places } of placed) {
+    for (const chunk of places.chunks()) {
+      for (let i = axis; i < chunk.length; i += 2) {
+        const position = chunk[i] + corner[axis];
+        const phase = position - Math.floor(position / step + 1e-6) * step;
+        const key = Math.round(phase * 1e3);
+        const known = counts.get(key);
+        if (!known) counts.set(key, { count: 1, first: position });
+        else {
+          known.count++;
+          known.first = Math.min(known.first, position);
+        }
       }
     }
   }
-  return [...counts.values()].sort((a, b) => b.count - a.count)[0].first;
+  const [best] = [...counts.values()].sort((a, b) => b.count - a.count);
+  return best?.first ?? 0;
 }
 
 function nearInteger(value: number): number | null {

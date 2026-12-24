@@ -1,3 +1,4 @@
+import { RecordList } from "@/gds/record-list";
 import type { Tracks } from "@/pdk/tech";
 
 /**
@@ -79,8 +80,6 @@ const MIN_BIN_BITS = 9;
 const MAX_BIN_BITS = 12;
 /** The least number of bits for lengths. Longer shapes are split. */
 const MIN_LENGTH_BITS = 10;
-/** How many shapes to look at to find out which pattern is the most common. */
-const REPEAT_SAMPLE = 0x10000;
 
 /** A list of whole numbers that grows. */
 export class NumberList {
@@ -101,16 +100,26 @@ export class NumberList {
   }
 }
 
+/** Numbers per record in the lists of `LooseLayerBuilder`. */
+const WIRE_NUMBERS = 3;
+const RUN_NUMBERS = 5;
+const BOX_NUMBERS = 4;
+
+// The first number of a wire: whether it is fill, whether it is a run, and its track.
+const FILL = 1;
+const RUN = 2;
+const TRACK_SHIFT = 2;
+
 /** Collects what a layer has outside the cells. Positions count from the design's origin. */
 export class LooseLayerBuilder {
   /** Number of shapes, with every one of a run. */
   count = 0;
-  /** Track, start, end * 2 + fill. */
-  private readonly wires = new NumberList();
+  /** Track and flags, start, end. */
+  private readonly wires = new RecordList();
   /** Track, start, number of shapes, length, step. */
-  private readonly runs = new NumberList();
+  private readonly runs = new RecordList();
   /** x0, y0, x1 * 2 + fill, y1. */
-  private readonly boxes = new NumberList();
+  private readonly boxes = new RecordList();
 
   constructor(
     private readonly layer: number,
@@ -120,71 +129,81 @@ export class LooseLayerBuilder {
 
   addWire(track: number, start: number, end: number, isFill: boolean): void {
     this.count++;
-    this.wires.push(track);
-    this.wires.push(start);
-    this.wires.push(end * 2 + (isFill ? 1 : 0));
+    this.pushWire((track << TRACK_SHIFT) | (isFill ? FILL : 0), start, end);
+  }
+
+  private pushWire(trackAndFlags: number, start: number, end: number): void {
+    const at = this.wires.reserve(WIRE_NUMBERS);
+    const { current } = this.wires;
+    current[at] = trackAndFlags;
+    current[at + 1] = start;
+    current[at + 2] = end;
   }
 
   /** Adds a number of equal shapes that are one step apart. */
   addRun(track: number, start: number, shapes: number, { length, step }: Repeat): void {
     this.count += shapes;
-    for (const value of [track, start, shapes, length, step]) this.runs.push(value);
+    this.runs.append([track, start, shapes, length, step]);
   }
 
   addBox(x0: number, y0: number, x1: number, y1: number, isFill: boolean): void {
     this.count++;
-    this.boxes.push(x0);
-    this.boxes.push(y0);
-    this.boxes.push(x1 * 2 + (isFill ? 1 : 0));
-    this.boxes.push(y1);
+    const at = this.boxes.reserve(BOX_NUMBERS);
+    const { current } = this.boxes;
+    current[at] = x0;
+    current[at + 1] = y0;
+    current[at + 2] = x1 * 2 + (isFill ? 1 : 0);
+    current[at + 3] = y1;
   }
 
   /** `origin` is the corner of the first site, from the design's origin. */
   finish(origin: { x: number; y: number }): LooseLayer {
     const { layer, tracks } = this;
-    const repeat = commonRepeat(this.wires.values, this.runs.values);
-    this.splitOtherRuns(repeat);
-    const wires = tracks && packWires(tracks, repeat, this.wires.values, this.runs.values, origin);
+    const repeat = commonRepeat(this.wires, this.runs);
+    this.joinRuns(repeat);
+    const wires = tracks && packWires(tracks, repeat, this.wires, origin);
     const bins = this.chooseBins(wires, origin);
-    return { layer, bins, wires, boxes: packBoxes(this.boxes.values, bins, origin) };
+    return { layer, bins, wires, boxes: packBoxes(this.boxes, bins, origin) };
   }
 
-  /** Turns runs into single wires if they don't repeat in the most common way. */
-  private splitOtherRuns(repeat: Repeat | null): void {
-    const runs = this.runs.values.slice();
-    this.runs.length = 0;
-    const { count } = this;
-    for (let i = 0; i < runs.length; i += 5) {
-      const [track, start, shapes, length, step] = runs.subarray(i, i + 5);
-      if (length === repeat?.length && step === repeat.step) {
-        this.addRun(track, start, shapes, repeat);
-        continue;
-      }
-      for (let j = 0; j < shapes; j++) {
-        this.addWire(track, start + j * step, start + j * step + length, false);
+  /** Adds runs to the wires, as one if they repeat in the most common way, or else as many. */
+  private joinRuns(repeat: Repeat | null): void {
+    for (const chunk of this.runs.chunks()) {
+      for (let i = 0; i < chunk.length; i += RUN_NUMBERS) {
+        const [track, start, shapes, length, step] = chunk.subarray(i, i + RUN_NUMBERS);
+        const bits = track << TRACK_SHIFT;
+        const isCommon = length === repeat?.length && step === repeat.step;
+        const [pieces, reach] = isCommon ? [1, (shapes - 1) * step + length] : [shapes, length];
+        for (let j = 0; j < pieces; j++) {
+          const from = start + j * step;
+          this.pushWire(isCommon ? bits | RUN : bits, from, from + reach);
+        }
       }
     }
-    this.count = count;
   }
 
   private chooseBins(wires: PackedWires | null, origin: { x: number; y: number }): Bins {
-    const boxes = this.boxes.values;
-    let [x0, y0, x1, y1] = wires ? extentOf(wires) : [Infinity, Infinity, -Infinity, -Infinity];
+    let [x0, y0, x1, y1] = [Infinity, Infinity, -Infinity, -Infinity];
     const widths: number[] = [];
-    for (let i = 0; i < boxes.length; i += 4) {
-      const right = boxes[i + 2] >> 1;
-      x0 = Math.min(x0, boxes[i] - origin.x);
-      y0 = Math.min(y0, boxes[i + 1] - origin.y);
-      x1 = Math.max(x1, right - origin.x);
-      y1 = Math.max(y1, boxes[i + 3] - origin.y);
-      if (!this.tracks && widths.length < 10_000) {
-        widths.push(Math.min(right - boxes[i], boxes[i + 3] - boxes[i + 1]));
+    for (const chunk of this.boxes.chunks()) {
+      for (let i = 0; i < chunk.length; i += BOX_NUMBERS) {
+        const right = chunk[i + 2] >> 1;
+        x0 = Math.min(x0, chunk[i]);
+        y0 = Math.min(y0, chunk[i + 1]);
+        x1 = Math.max(x1, right);
+        y1 = Math.max(y1, chunk[i + 3]);
+        if (!this.tracks && widths.length < 10_000) {
+          widths.push(Math.min(right - chunk[i], chunk[i + 3] - chunk[i + 1]));
+        }
       }
     }
+    const extents = [[x0 - origin.x, y0 - origin.y, x1 - origin.x, y1 - origin.y]];
+    if (wires) extents.push(extentOf(wires));
+    [x0, y0] = [0, 1].map((side) => Math.floor(Math.min(...extents.map((e) => e[side]))));
+    [x1, y1] = [2, 3].map((side) => Math.max(...extents.map((e) => e[side])));
     const wireWidth = this.tracks?.width ?? widths.sort((a, b) => a - b)[widths.length >> 1];
     const ideal = Math.round(Math.log2(wireWidth * WIRES_PER_BIN));
     const bits = Math.min(Math.max(ideal, MIN_BIN_BITS), MAX_BIN_BITS);
-    [x0, y0] = [Math.floor(x0), Math.floor(y0)];
     const [width, height] = [x1 - x0, y1 - y0];
     const [columns, rows] = [width, height].map((v) => Math.max(1, Math.ceil(v / 2 ** bits)));
     return { bits, x: x0, y: y0, width, height, columns, rows };
@@ -210,7 +229,7 @@ export function extentOf({ tracks, trackCount, origin, length }: PackedWires): n
  * Finds the most common length and distance of shapes that follow each other on a track. Only
  * returns it if a quarter of all shapes are like that.
  */
-function commonRepeat(wires: Int32Array, runs: Int32Array): Repeat | null {
+function commonRepeat(wires: RecordList, runs: RecordList): Repeat | null {
   const counts = new Map<string, { repeat: Repeat; count: number }>();
   const add = (length: number, step: number, count: number) => {
     const key = `${length}/${step}`;
@@ -218,61 +237,52 @@ function commonRepeat(wires: Int32Array, runs: Int32Array): Repeat | null {
     if (entry) entry.count += count;
     else counts.set(key, { repeat: { length, step }, count });
   };
-  let total = wires.length / 3;
-  for (let i = 0; i < runs.length; i += 5) {
-    const [, , shapes, length, step] = runs.subarray(i, i + 5);
-    total += shapes;
-    add(length, step, shapes);
+  const wireCount = wires.length / WIRE_NUMBERS;
+  let total = wireCount;
+  for (const chunk of runs.chunks()) {
+    for (let i = 0; i < chunk.length; i += RUN_NUMBERS) {
+      const [, , shapes, length, step] = chunk.subarray(i, i + RUN_NUMBERS);
+      total += shapes;
+      add(length, step, shapes);
+    }
   }
 
-  const sampled = Math.min(wires.length / 3, REPEAT_SAMPLE);
-  const order = Array.from({ length: sampled }, (_, i) => i * 3).sort(
-    (a, b) => wires[a] - wires[b] || wires[a + 1] - wires[b + 1],
+  const [sample = new Int32Array(0)] = wires.chunks();
+  const sampled = sample.length / WIRE_NUMBERS;
+  const order = Array.from({ length: sampled }, (_, i) => i * WIRE_NUMBERS).sort(
+    (a, b) => sample[a] - sample[b] || sample[a + 1] - sample[b + 1],
   );
-  const lengthOf = (at: number) => (wires[at + 2] >> 1) - wires[at + 1];
+  const lengthOf = (at: number) => sample[at + 2] - sample[at + 1];
   for (let i = 1; i < order.length; i++) {
     const [last, next] = [order[i - 1], order[i]];
-    const step = wires[next + 1] - wires[last + 1];
-    if (wires[last] !== wires[next] || lengthOf(last) !== lengthOf(next)) continue;
-    if (step > lengthOf(last)) add(lengthOf(last), step, wires.length / 3 / sampled);
+    const step = sample[next + 1] - sample[last + 1];
+    if (sample[last] !== sample[next] || lengthOf(last) !== lengthOf(next)) continue;
+    if (step > lengthOf(last)) add(lengthOf(last), step, wireCount / sampled);
   }
   const [best] = [...counts.values()].sort((a, b) => b.count - a.count);
   return best && best.count >= total / 4 ? best.repeat : null;
 }
 
-/** Packs shapes given as track, start, end * 2 + fill, and runs. */
+/** Packs wires and runs, given as track and flags, start, end. */
 function packWires(
   tracks: Tracks,
   repeat: Repeat | null,
-  wires: Int32Array,
-  runs: Int32Array,
+  wires: RecordList,
   corner: { x: number; y: number },
 ): PackedWires | null {
-  if (wires.length + runs.length === 0) return null;
-  const visit = (
-    add: (track: number, start: number, end: number, isFill: boolean, isRun: boolean) => void,
-  ) => {
-    for (let i = 0; i < wires.length; i += 3) {
-      const [track, start, end] = [wires[i], wires[i + 1], wires[i + 2] >> 1];
-      const isFill = (wires[i + 2] & 1) === 1;
-      // These can become part of a run. Fill can't, to keep it apart from the rest.
-      add(track, start, end, isFill, !isFill && end - start === repeat?.length);
-    }
-    for (let i = 0; i < runs.length; i += 5) {
-      const last = runs[i + 1] + (runs[i + 2] - 1) * runs[i + 4];
-      add(runs[i], runs[i + 1], last + runs[i + 3], false, true);
-    }
-  };
-
+  if (wires.length === 0) return null;
   let [firstTrack, lastTrack] = [Infinity, -Infinity];
   let [low, high, longest] = [Infinity, -Infinity, 1];
-  visit((track, start, end) => {
-    firstTrack = Math.min(firstTrack, track);
-    lastTrack = Math.max(lastTrack, track);
-    low = Math.min(low, start);
-    high = Math.max(high, end);
-    longest = Math.max(longest, end - start);
-  });
+  for (const chunk of wires.chunks()) {
+    for (let i = 0; i < chunk.length; i += WIRE_NUMBERS) {
+      const [track, start, end] = [chunk[i] >> TRACK_SHIFT, chunk[i + 1], chunk[i + 2]];
+      firstTrack = Math.min(firstTrack, track);
+      lastTrack = Math.max(lastTrack, track);
+      low = Math.min(low, start);
+      high = Math.max(high, end);
+      longest = Math.max(longest, end - start);
+    }
+  }
   // Start with a whole period, so that the shader can divide.
   const firstPeriod = Math.floor(firstTrack / tracks.offsets.length);
   firstTrack = firstPeriod * tracks.offsets.length;
@@ -290,31 +300,38 @@ function packWires(
     const steps = Math.floor((longestWire - repeat.length) / repeat.step);
     [longestRun, runStep] = [steps * repeat.step + repeat.length, (steps + 1) * repeat.step];
   }
-  const split = (length: number, isRun: boolean) => {
-    const [longestPiece, step] = isRun ? [longestRun, runStep] : [longestWire, longestWire];
-    const pieces = length <= longestPiece ? 1 : 1 + Math.ceil((length - longestPiece) / step);
-    return { pieces, longestPiece, step };
-  };
   let count = 0;
-  visit((_, start, end, isFill, isRun) => (count += split(end - start, isRun).pieces));
-
-  const shapes = new Uint32Array(count * 2);
-  let next = 0;
-  visit((track, start, end, isFill, isRun) => {
-    const { pieces, longestPiece, step } = split(end - start, isRun);
-    for (let i = 0; i < pieces; i++) {
-      const from = start + i * step;
-      const wire = { track: track - firstTrack, start: from - low, isFill, isRun };
-      const length = Math.min(longestPiece, end - from);
-      packWire(shapes, next++, { ...wire, length }, lengthBits, startBits);
+  for (const chunk of wires.chunks()) {
+    for (let i = 0; i < chunk.length; i += WIRE_NUMBERS) {
+      const isRun = (chunk[i] & RUN) !== 0;
+      const rest = chunk[i + 2] - chunk[i + 1] - (isRun ? longestRun : longestWire);
+      count += rest <= 0 ? 1 : 1 + Math.ceil(rest / (isRun ? runStep : longestWire));
     }
-  });
+  }
+
+  const packer = new WirePacker(count, lengthBits, startBits);
+  for (const chunk of wires.chunks()) {
+    for (let i = 0; i < chunk.length; i += WIRE_NUMBERS) {
+      const track = (chunk[i] >> TRACK_SHIFT) - firstTrack;
+      const isFill = (chunk[i] & FILL) !== 0;
+      const start = chunk[i + 1];
+      const end = chunk[i + 2];
+      // Single shapes can become part of a run. Fill can't, to keep it apart from the rest.
+      const isRun = (chunk[i] & RUN) !== 0 || (!isFill && end - start === repeat?.length);
+      const longestPiece = isRun ? longestRun : longestWire;
+      let from = start;
+      for (; end - from > longestPiece; from += isRun ? runStep : longestWire) {
+        packer.add(track, from - low, longestPiece, isFill, isRun);
+      }
+      packer.add(track, from - low, end - from, isFill, isRun);
+    }
+  }
   const { x, y } = corner;
   const [along, across] = tracks.direction === "horizontal" ? [x, y] : [y, x];
   const origin = { across: firstPeriod * tracks.period - across, along: low - along };
   return {
     ...{ tracks, trackCount, length: high - low, origin, repeat },
-    ...{ lengthBits, startBits, shapes },
+    ...{ lengthBits, startBits, shapes: packer.shapes },
   };
 }
 
@@ -325,91 +342,85 @@ function packWires(
 export function splitRuns(packed: PackedWires, tracks: Uint32Array): PackedWires {
   const { repeat, shapes, lengthBits, startBits } = packed;
   if (!repeat) return packed;
-  const visit = (add: (wire: Wire) => void) => {
-    for (let i = 0; i < shapes.length; i += 2) {
-      const wire = unpackWire(shapes[i], shapes[i + 1], lengthBits, startBits);
-      const isAffected = ((tracks[wire.track >>> 5] >>> (wire.track & 31)) & 1) === 1;
-      if (!wire.isRun || !isAffected) {
-        add(wire);
-        continue;
-      }
-      for (let start = 0; start < wire.length; start += repeat.step) {
-        add({ ...wire, start: wire.start + start, length: repeat.length, isRun: false });
-      }
-    }
-  };
+  const isAffected = ({ track, isRun }: Wire) =>
+    isRun && ((tracks[track >>> 5] >>> (track & 31)) & 1) === 1;
   let count = 0;
-  visit(() => count++);
-  const split = new Uint32Array(count * 2);
-  let next = 0;
-  visit((wire) => packWire(split, next++, wire, lengthBits, startBits));
-  return { ...packed, shapes: split };
+  for (let i = 0; i < shapes.length; i += 2) {
+    const wire = unpackWire(shapes[i], shapes[i + 1], lengthBits, startBits);
+    count += isAffected(wire) ? Math.ceil(wire.length / repeat.step) : 1;
+  }
+  const packer = new WirePacker(count, lengthBits, startBits);
+  for (let i = 0; i < shapes.length; i += 2) {
+    const wire = unpackWire(shapes[i], shapes[i + 1], lengthBits, startBits);
+    const { track, start, length, isFill, isRun } = wire;
+    if (!isAffected(wire)) {
+      packer.add(track, start, length, isFill, isRun);
+      continue;
+    }
+    for (let from = 0; from < length; from += repeat.step) {
+      packer.add(track, start + from, repeat.length, isFill, false);
+    }
+  }
+  return { ...packed, shapes: packer.shapes };
 }
 
 function packBoxes(
-  boxes: Int32Array,
+  boxes: RecordList,
   bins: Bins,
   origin: { x: number; y: number },
 ): PackedBoxes | null {
   if (boxes.length === 0) return null;
-  const size = 2 ** bins.bits;
-  const visit = (add: (box: number[], fill: number, column: number, row: number) => void) => {
-    for (let i = 0; i < boxes.length; i += 4) {
-      const x0 = boxes[i] - origin.x - bins.x;
-      const y0 = boxes[i + 1] - origin.y - bins.y;
-      const x1 = (boxes[i + 2] >> 1) - origin.x - bins.x;
-      const y1 = boxes[i + 3] - origin.y - bins.y;
-      for (let row = Math.floor(y0 / size); row * size < y1; row++) {
-        for (let column = Math.floor(x0 / size); column * size < x1; column++) {
-          const [left, low] = [column * size, row * size];
-          add(
-            [
-              ...[Math.max(x0 - left, 0), Math.max(y0 - low, 0)],
-              ...[Math.min(x1 - left, size), Math.min(y1 - low, size)],
-            ],
-            boxes[i + 2] & 1,
-            column,
-            row,
-          );
-        }
-      }
-    }
-  };
+  const { bits } = bins;
+  const [left, bottom] = [origin.x + bins.x, origin.y + bins.y];
   let count = 0;
-  visit(() => count++);
+  for (const chunk of boxes.chunks()) {
+    for (let i = 0; i < chunk.length; i += BOX_NUMBERS) {
+      const columns = (((chunk[i + 2] >> 1) - left - 1) >> bits) - ((chunk[i] - left) >> bits) + 1;
+      const rows = ((chunk[i + 3] - bottom - 1) >> bits) - ((chunk[i + 1] - bottom) >> bits) + 1;
+      count += columns * rows;
+    }
+  }
 
   const indexBits = bitsFor(count - 1);
   const columnBits = bitsFor(bins.columns - 1);
-  const { bits } = bins;
   if (columnBits > 63 - 4 * bits || indexBits + columnBits + bitsFor(bins.rows - 1) > 64) {
     throw new Error("The layout is too large");
   }
   const pieces = new Uint32Array(count * 2);
   const keys = new Uint32Array(count * 2);
+  const size = 2 ** bits;
+  const [indexSize, columnSize] = [2 ** indexBits, 2 ** columnBits];
   let index = 0;
-  visit(([x0, y0, x1, y1], fill, column, row) => {
-    const corners = [x0, bits, y0, bits, x1 - 1, bits, y1 - 1, bits];
-    pack64(pieces, index * 2, [...corners, fill, 1, column, 32]);
-    pack64(keys, index * 2, [index, indexBits, column, columnBits, row, 32]);
-    index++;
-  });
+  for (const chunk of boxes.chunks()) {
+    for (let i = 0; i < chunk.length; i += BOX_NUMBERS) {
+      const [x0, y0] = [chunk[i] - left, chunk[i + 1] - bottom];
+      const [x1, y1] = [(chunk[i + 2] >> 1) - left, chunk[i + 3] - bottom];
+      const fill = chunk[i + 2] & 1;
+      for (let row = y0 >> bits; row * size < y1; row++) {
+        for (let column = x0 >> bits; column * size < x1; column++) {
+          const [pieceLeft, low] = [column * size, row * size];
+          const [right, top] = [Math.min(x1 - pieceLeft, size), Math.min(y1 - low, size)];
+          const corner = Math.max(x0 - pieceLeft, 0) + Math.max(y0 - low, 0) * size;
+          const end = right - 1 + (top - 1) * size;
+          pack64(pieces, index * 2, corner, size * size, end + (fill + column * 2) * size * size);
+          pack64(keys, index * 2, index, indexSize, column + row * columnSize);
+          index++;
+        }
+      }
+    }
+  }
   return { pieces, keys, indexBits, columnBits };
 }
 
-/** Packs fields into 64 bits, from the lowest. They are given as value and number of bits. */
-function pack64(target: Uint32Array, at: number, fields: number[]): void {
-  let [low, high, shift] = [0, 0, 0];
-  for (let i = 0; i < fields.length; i += 2) {
-    const value = fields[i];
-    if (shift >= 32) {
-      high += value * 2 ** (shift - 32);
-    } else {
-      low += (value << shift) >>> 0;
-      if (shift > 0) high += value >>> (32 - shift);
-    }
-    shift += fields[i + 1];
-  }
-  target[at] = low;
+/**
+ * Packs two numbers into 64 bits: one that is less than `size`, and one that takes the bits
+ * above. The size is a power of two up to 2 ** 32, and the upper number has up to 53 bits.
+ */
+function pack64(target: Uint32Array, at: number, low: number, size: number, up: number): void {
+  // Floating point numbers hold these exactly, and unlike integers can shift them past 32 bits.
+  const shifted = up * size;
+  const high = Math.floor(shifted / 2 ** 32);
+  target[at] = low + (shifted - high * 2 ** 32);
   target[at + 1] = high;
 }
 
@@ -429,18 +440,24 @@ interface Wire {
   isRun: boolean;
 }
 
-/** Writes a wire to a place in a list. `PackedWires` describes the format. */
-function packWire(
-  target: Uint32Array,
-  index: number,
-  { track, start, length, isFill, isRun }: Wire,
-  lengthBits: number,
-  startBits: number,
-): void {
-  pack64(target, index * 2, [
-    ...[isFill ? 1 : 0, 1, isRun ? 1 : 0, 1],
-    ...[length, lengthBits, start, startBits, track, 32],
-  ]);
+/** Fills a list of wires. `PackedWires` describes the format. */
+class WirePacker {
+  readonly shapes: Uint32Array<ArrayBuffer>;
+  private next = 0;
+  private readonly lengthSize: number;
+  private readonly startSize: number;
+
+  constructor(count: number, lengthBits: number, startBits: number) {
+    this.shapes = new Uint32Array(count * 2);
+    this.lengthSize = 2 ** (2 + lengthBits);
+    this.startSize = 2 ** startBits;
+  }
+
+  add(track: number, start: number, length: number, isFill: boolean, isRun: boolean): void {
+    const low = (isFill ? 1 : 0) + (isRun ? 2 : 0) + length * 4;
+    pack64(this.shapes, this.next, low, this.lengthSize, start + track * this.startSize);
+    this.next += 2;
+  }
 }
 
 /** Takes a packed wire apart. */

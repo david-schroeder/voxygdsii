@@ -6,75 +6,135 @@ import {
   type GdsFile,
   type Orientation,
 } from "./parse";
+import { RecordList } from "./record-list";
 
-/** Where a cell ends up: mirrored upside down, then rotated, then moved. */
-export interface Placement extends Orientation {
-  x: number;
-  y: number;
+/** A cell, and all places where it has the same orientation. */
+export interface PlacedCell extends Orientation {
+  name: string;
+  /** Null if the file doesn't have it. */
+  cell: GdsCell | null;
+  /** x, y of its origin. */
+  places: RecordList;
 }
 
-export const UNMOVED: Placement = { mirrored: false, quarterTurns: 0, x: 0, y: 0 };
-
-export interface Visitor {
-  /** Called for every cell that is placed. Return false to not look inside. */
-  enter?: (name: string, placement: Placement) => boolean;
-  /** Called for every placed cell that draws something itself. */
-  draw?: (cell: GdsCell, placement: Placement) => void;
-  /** Called for everything that can't be placed: cells at odd angles or scaled, and paths. */
-  skip?: (count: number) => void;
-  /** Called for every placed cell that the file doesn't have. */
-  miss?: (name: string) => void;
-}
-
-/** Visits everything in a cell and the cells inside it, in the outer cell's coordinates. */
-export function walk(gds: GdsFile, name: string, visitor: Visitor, placement = UNMOVED): void {
-  const cell = gds.cells.get(name);
-  if (!cell) return visitor.miss?.(name);
-  if (cell.shapes.size > 0) visitor.draw?.(cell, placement);
-  if (cell.skippedPaths > 0) visitor.skip?.(cell.skippedPaths);
-
-  const visit = (name: string, inner: Orientation, x: number, y: number) => {
-    // Turning before mirroring is the same as turning the other way after it.
-    const turns = placement.mirrored ? -inner.quarterTurns : inner.quarterTurns;
-    const [placedX, placedY] = place(placement, x, y);
-    const next = {
-      mirrored: placement.mirrored !== inner.mirrored,
-      quarterTurns: (placement.quarterTurns + turns + 4) % 4,
-      x: placedX,
-      y: placedY,
-    };
-    if (visitor.enter?.(name, next) ?? true) walk(gds, name, visitor, next);
+/**
+ * Finds all places of a cell and the cells inside it, in the outer cell's coordinates. Outer
+ * cells come before those inside them. Doesn't look into those that `isClosed` returns true for.
+ *
+ * Flat designs place the same few cells millions of times, so this collects their places
+ * instead of going into each of them. `skipped` counts everything that can't be placed: cells at
+ * odd angles or scaled, and paths.
+ */
+export function placeCells(
+  { cells, names }: GdsFile,
+  top: string,
+  isClosed: (name: string) => boolean = () => false,
+): { placed: PlacedCell[]; skipped: number } {
+  // Cells that are complete come last, so in reverse, outer cells come first.
+  const order = new Set<string>();
+  const started = new Set<string>();
+  const visit = (name: string) => {
+    if (started.has(name)) return;
+    started.add(name);
+    const cell = cells.get(name);
+    if (cell && !isClosed(name)) for (const inner of copiesIn(cell).keys()) visit(names[inner]);
+    order.add(name);
   };
+  visit(top);
 
-  for (const chunk of cell.references.single.chunks()) {
-    for (let i = 0; i < chunk.length; i += SINGLE_NUMBERS) {
-      const { name, orientation } = unpackReference(chunk[i]);
-      if (orientation) visit(gds.names[name], orientation, chunk[i + 1], chunk[i + 2]);
-      else visitor.skip?.(1);
+  const placed: PlacedCell[] = [];
+  const groups = new Map([...order].map((name) => [name, [] as PlacedCell[]]));
+  const groupOf = (name: string, orientation: Orientation): PlacedCell => {
+    const group = groups.get(name)!;
+    const index = orientation.quarterTurns + (orientation.mirrored ? 4 : 0);
+    const cell = cells.get(name) ?? null;
+    return (group[index] ??= { ...orientation, name, cell, places: new RecordList() });
+  };
+  groupOf(top, { mirrored: false, quarterTurns: 0 }).places.append([0, 0]);
+  let skipped = 0;
+  for (const name of [...order].reverse()) {
+    for (const outer of groups.get(name)!.filter(Boolean)) {
+      placed.push(outer);
+      const { cell, places } = outer;
+      if (!cell || isClosed(name)) continue;
+      const outerPlaces = [...places.chunks()];
+      const copies = places.length / 2;
+      skipped += cell.skippedPaths * copies;
+      // The first number of a reference is the same for all with the same cell and orientation.
+      const targets = new Map<number, RecordList | null>();
+      eachReference(cell, (bits, x, y) => {
+        let target = targets.get(bits);
+        if (target === undefined) {
+          const { name, orientation } = unpackReference(bits);
+          target = orientation && groupOf(names[name], combine(outer, orientation)).places;
+          targets.set(bits, target);
+        }
+        if (!target) {
+          skipped += copies;
+          return;
+        }
+        const [movedX, movedY] = turn(outer, x, y);
+        for (const chunk of outerPlaces) {
+          for (let i = 0; i < chunk.length; i += 2) {
+            const at = target.reserve(2);
+            target.current[at] = chunk[i] + movedX;
+            target.current[at + 1] = chunk[i + 1] + movedY;
+          }
+        }
+      });
     }
   }
-  for (const chunk of cell.references.grids.chunks()) {
+  return { placed, skipped };
+}
+
+/** Calls back for every cell that is placed in another one, also for every one of a grid. */
+function eachReference(
+  { references }: GdsCell,
+  visit: (bits: number, x: number, y: number) => void,
+): void {
+  for (const chunk of references.single.chunks()) {
+    for (let i = 0; i < chunk.length; i += SINGLE_NUMBERS) {
+      visit(chunk[i], chunk[i + 1], chunk[i + 2]);
+    }
+  }
+  for (const chunk of references.grids.chunks()) {
     for (let i = 0; i < chunk.length; i += GRID_NUMBERS) {
       const [bits, x, y, columns, rows, ...reach] = chunk.subarray(i, i + GRID_NUMBERS);
-      const { name, orientation } = unpackReference(bits);
-      if (!orientation) {
-        visitor.skip?.(columns * rows);
-        continue;
-      }
       const [columnX, columnY] = [reach[0] / columns, reach[1] / columns];
       const [rowX, rowY] = [reach[2] / rows, reach[3] / rows];
       for (let row = 0; row < rows; row++) {
         for (let column = 0; column < columns; column++) {
-          visit(
-            gds.names[name],
-            orientation,
-            x + column * columnX + row * rowX,
-            y + column * columnY + row * rowY,
-          );
+          visit(bits, x + column * columnX + row * rowX, y + column * columnY + row * rowY);
         }
       }
     }
   }
+}
+
+/** How often a cell places others, by the index of their name. */
+function copiesIn({ references: { single, grids } }: GdsCell): Map<number, number> {
+  const copies = new Map<number, number>();
+  const count = (bits: number, more: number) => {
+    const { name } = unpackReference(bits);
+    copies.set(name, (copies.get(name) ?? 0) + more);
+  };
+  // The same cell often comes many times in a row.
+  let [last, repeats] = [0, 0];
+  for (const chunk of single.chunks()) {
+    for (let i = 0; i < chunk.length; i += SINGLE_NUMBERS) {
+      if (chunk[i] !== last) {
+        if (repeats > 0) count(last, repeats);
+        [last, repeats] = [chunk[i], 0];
+      }
+      repeats++;
+    }
+  }
+  if (repeats > 0) count(last, repeats);
+  for (const chunk of grids.chunks()) {
+    for (let i = 0; i < chunk.length; i += GRID_NUMBERS)
+      count(chunk[i], chunk[i + 3] * chunk[i + 4]);
+  }
+  return copies;
 }
 
 /** The names of the cells that no other cell contains, from the largest to the smallest. */
@@ -90,23 +150,9 @@ export function topCells({ cells, names }: GdsFile): string[] {
     const cell = cells.get(name);
     if (!cell) return 0;
 
-    const placed = new Map<number, number>();
-    const count = (bits: number, copies: number) => {
-      const { name } = unpackReference(bits);
-      placed.set(name, (placed.get(name) ?? 0) + copies);
-    };
-    const { single, grids } = cell.references;
-    for (const chunk of single.chunks()) {
-      for (let i = 0; i < chunk.length; i += SINGLE_NUMBERS) count(chunk[i], 1);
-    }
-    for (const chunk of grids.chunks()) {
-      for (let i = 0; i < chunk.length; i += GRID_NUMBERS) {
-        count(chunk[i], chunk[i + 3] * chunk[i + 4]);
-      }
-    }
     let size = 0;
     for (const { count } of cell.shapes.values()) size += count;
-    for (const [index, copies] of placed) {
+    for (const [index, copies] of copiesIn(cell)) {
       inner.add(names[index]);
       size += copies * sizeOf(names[index]);
     }
@@ -117,15 +163,25 @@ export function topCells({ cells, names }: GdsFile): string[] {
   return [...cells.keys()].filter((name) => !inner.has(name)).sort((a, b) => sizeOf(b) - sizeOf(a));
 }
 
-/** Moves a point from a cell to where the cell is placed. */
-export function place(
-  { mirrored, quarterTurns, x, y }: Placement,
-  pointX: number,
-  pointY: number,
+/** The orientation of a cell inside another one that is turned itself. */
+function combine(outer: Orientation, inner: Orientation): Orientation {
+  // Turning before mirroring is the same as turning the other way after it.
+  const turns = outer.mirrored ? -inner.quarterTurns : inner.quarterTurns;
+  return {
+    mirrored: outer.mirrored !== inner.mirrored,
+    quarterTurns: (outer.quarterTurns + turns + 4) % 4,
+  };
+}
+
+/** Mirrors and turns a point. Add the place of its cell to move it there. */
+export function turn(
+  { mirrored, quarterTurns }: Orientation,
+  x: number,
+  y: number,
 ): [x: number, y: number] {
-  const up = mirrored ? -pointY : pointY;
-  if (quarterTurns === 0) return [x + pointX, y + up];
-  if (quarterTurns === 1) return [x - up, y + pointX];
-  if (quarterTurns === 2) return [x - pointX, y - up];
-  return [x + up, y - pointX];
+  const up = mirrored ? -y : y;
+  if (quarterTurns === 0) return [x, up];
+  if (quarterTurns === 1) return [-up, x];
+  if (quarterTurns === 2) return [-x, -up];
+  return [up, -x];
 }

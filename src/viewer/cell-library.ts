@@ -1,7 +1,7 @@
 import { loadGds } from "@/gds/load";
-import { layerKey, type GdsCell, type GdsFile } from "@/gds/parse";
+import { layerKey, type GdsCell, type GdsFile, type Orientation } from "@/gds/parse";
 import { isRectilinear, toRects, type Rect } from "@/gds/rects";
-import { place, walk } from "@/gds/walk";
+import { placeCells, turn } from "@/gds/walk";
 import type { Pdk } from "@/pdk";
 import type { GdsLayer, LayerRule, Tech } from "@/pdk/tech";
 
@@ -278,24 +278,35 @@ export function isStandardCell(gds: GdsFile, tech: Tech, name: string): boolean 
  * or can't be placed, because of odd angles.
  */
 function outlinesOf(gds: GdsFile, name: string): Outlines | null {
+  const { placed, skipped } = placeCells(gds, name);
+  if (skipped > 0 || placed.some(({ cell }) => !cell)) return null;
   const outlines: Outlines = new Map();
-  let isComplete = true;
-  walk(gds, name, {
-    draw(cell, placement) {
-      for (const [key, points] of eachOutline(cell)) {
-        const moved = new Int32Array(points.length);
-        for (let i = 0; i < points.length; i += 2) {
-          [moved[i], moved[i + 1]] = place(placement, points[i], points[i + 1]);
+  for (const { cell, places, ...orientation } of placed) {
+    for (const [key, points] of eachOutline(cell!)) {
+      const known = outlines.get(key) ?? [];
+      outlines.set(key, known);
+      for (const chunk of places.chunks()) {
+        for (let i = 0; i < chunk.length; i += 2) {
+          known.push(movedOutline(points, orientation, chunk[i], chunk[i + 1]));
         }
-        const known = outlines.get(key);
-        if (known) known.push(moved);
-        else outlines.set(key, [moved]);
       }
-    },
-    skip: () => (isComplete = false),
-    miss: () => (isComplete = false),
-  });
-  return isComplete ? outlines : null;
+    }
+  }
+  return outlines;
+}
+
+function movedOutline(
+  points: ArrayLike<number>,
+  orientation: Orientation,
+  left: number,
+  bottom: number,
+): Int32Array {
+  const moved = new Int32Array(points.length);
+  for (let i = 0; i < points.length; i += 2) {
+    const [x, y] = turn(orientation, points[i], points[i + 1]);
+    [moved[i], moved[i + 1]] = [left + x, bottom + y];
+  }
+  return moved;
 }
 
 /** All shapes that a cell draws itself, with the key of their layer. */

@@ -73,7 +73,7 @@ describe("readDesign", () => {
     const { index } = library.cells.get(INVERTER)!;
     const placed = Array.from({ length: cells.length / 2 }, (_, i) => {
       return { row: cells[i * 2 + 1], ...unpackCell(cells[i * 2]) };
-    });
+    }).sort((a, b) => a.site - b.site);
     expect(rowCount).toBe(1);
     expect(placed).toEqual([
       { row: 0, site: 0, index, flipX: false, flipY: false },
@@ -260,7 +260,7 @@ describe.skipIf(!existsSync(`public${designs[0].url}`))("gcd", () => {
           "pieces": 289,
         },
         "V1": {
-          "runs": 1265,
+          "runs": 1583,
         },
         "V2": {
           "pieces": 547,

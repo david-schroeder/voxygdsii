@@ -67,6 +67,9 @@ To launch the app and look at it, use the `run-viewer` skill.
   them where there is nothing.
 - **Loose shapes come first.** Some layers overlap in height, so all layers are searched up to the
   closest hit. Cells are then only searched up to it.
+- **Handle all places of a cell at once.** `placeCells` lists them by cell and orientation. Designs
+  place a few cells millions of times, so work and memory per place are what loading time is made
+  of. Don't create objects or look things up by name for each.
 - **Shapes that cells hide are dropped**, and counted in `Layout.hiddenCount`. Only what lies fully
   inside the metal of the cells in one row is hidden.
 - **Never drop shapes silently.** Count what can't be drawn in `Layout.skipped`. The status bar

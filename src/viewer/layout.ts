@@ -1,7 +1,7 @@
 import type { Tracks } from "@/pdk/tech";
 
 import type { CellInfo, CellLibrary } from "./cell-library";
-import { LooseLayerBuilder, NumberList, type LooseLayer, type Repeat } from "./loose-layers";
+import { LooseLayerBuilder, NumberList, type LooseLayer } from "./loose-layers";
 
 // How a placed cell fits into 32 bits. The site comes first, so sorting the numbers
 // sorts the cells by x.
@@ -120,43 +120,10 @@ export class LayoutBuilder {
   }
 
   /**
-   * Adds a wire or via that runs from start to end along a track. All lengths are whole
-   * numbers of grid units. Track 0 is the first one after the design's origin.
+   * Where to add what lies outside the cells on a layer. Its tracks are in whole grid units, and
+   * track 0 is the first one after the design's origin.
    */
-  addWire(
-    layer: number,
-    tracks: Tracks,
-    track: number,
-    start: number,
-    end: number,
-    isFill = false,
-  ): void {
-    this.looseLayer(layer, tracks).addWire(track, start, end, isFill);
-  }
-
-  /** Adds a number of equal shapes that are one step apart along a track. */
-  addRun(
-    layer: number,
-    tracks: Tracks,
-    track: number,
-    start: number,
-    shapes: number,
-    repeat: Repeat,
-  ): void {
-    this.looseLayer(layer, tracks).addRun(track, start, shapes, repeat);
-  }
-
-  /** Adds any box, in whole grid units from the design's origin. */
-  addBox(
-    layer: number,
-    tracks: Tracks | null,
-    [x0, y0, x1, y1]: readonly number[],
-    isFill = false,
-  ): void {
-    this.looseLayer(layer, tracks).addBox(x0, y0, x1, y1, isFill);
-  }
-
-  private looseLayer(layer: number, tracks: Tracks | null): LooseLayerBuilder {
+  looseLayer(layer: number, tracks: Tracks | null): LooseLayerBuilder {
     let builder = this.loose.get(layer);
     if (!builder) this.loose.set(layer, (builder = new LooseLayerBuilder(layer, tracks)));
     return builder;
@@ -164,10 +131,10 @@ export class LayoutBuilder {
 
   /** `origin` is where row 0 and its first site start, in grid units from the design's origin. */
   finish(origin: { x: number; y: number } = { x: 0, y: 0 }): Layout {
-    if (this.cells.length + this.loose.size === 0) throw new Error("There is nothing to show");
+    const builders = [...this.loose.values()].filter(({ count }) => count > 0);
+    if (this.cells.length + builders.length === 0) throw new Error("There is nothing to show");
     const { library, low, high } = this;
     const { layers } = library.tech;
-    const builders = [...this.loose.values()];
     const loose = builders
       .map((builder) => builder.finish(origin))
       .sort((a, b) => layers[a.layer].bottom - layers[b.layer].bottom);

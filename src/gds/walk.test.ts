@@ -1,8 +1,9 @@
 import { expect, test } from "vitest";
 
-import { parseGds, type GdsFile } from "./parse";
+import { parseGds, type GdsFile, type Orientation } from "./parse";
+import type { RecordList } from "./record-list";
 import { gdsFile, rect, reference } from "./test-file";
-import { place, topCells, walk } from "./walk";
+import { placeCells, topCells, turn } from "./walk";
 
 /** Every cell has a rectangle that starts at (1, 2). */
 const gdsOf = (cells: Record<string, number[][]>) =>
@@ -15,18 +16,22 @@ const gdsOf = (cells: Record<string, number[][]>) =>
   );
 /** Where the point (1, 2) of every cell ends up. */
 function pointsOf(gds: GdsFile, top: string) {
-  const placed: number[][] = [];
-  let skipped = 0;
-  const missing: string[] = [];
-  walk(gds, top, {
-    draw({ shapes }, placement) {
-      const [[x, y]] = [...[...shapes.values()][0].rects.chunks()];
-      placed.push(place(placement, x, y));
-    },
-    skip: (count) => (skipped += count),
-    miss: (name) => missing.push(name),
+  const { placed, skipped } = placeCells(gds, top);
+  const points = placed.flatMap(({ cell, places, ...orientation }) => {
+    if (!cell) return [];
+    const [[x, y]] = [...[...cell.shapes.values()][0].rects.chunks()];
+    return placesIn(places).map((place) => pointAt(place, orientation, x, y));
   });
-  return { points: placed.map((point) => point.map((v) => v + 0)), skipped, missing };
+  const missing = placed.filter(({ cell }) => !cell).map(({ name }) => name);
+  return { points, skipped, missing };
+}
+const placesIn = (places: RecordList) =>
+  [...places.chunks()].flatMap((chunk) =>
+    Array.from({ length: chunk.length / 2 }, (_, i) => chunk.slice(i * 2, i * 2 + 2)),
+  );
+function pointAt([left, bottom]: Iterable<number>, turned: Orientation, x: number, y: number) {
+  const [dx, dy] = turn(turned, x, y);
+  return [left + dx, bottom + dy];
 }
 
 test.each([
@@ -51,8 +56,8 @@ test("combines the orientations of nested cells", () => {
       const gds = gdsOf({ top: [outer], a: [inner], b: [] });
       // Placing the point step by step gives the same result.
       const [x, y] = pointsOf(gdsOf({ a: [inner], b: [] }), "a").points[1];
-      const turns = { mirrored, quarterTurns: angle / 90, x: 100, y: 200 };
-      expect(pointsOf(gds, "top").points[2]).toEqual(place(turns, x, y));
+      const turns = { mirrored, quarterTurns: angle / 90 };
+      expect(pointsOf(gds, "top").points[2]).toEqual(pointAt([100, 200], turns, x, y));
     }
   }
 });
