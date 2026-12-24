@@ -67,18 +67,11 @@ export function Viewer() {
           <button type="button" onClick={() => status.viewport.resetView()}>
             Reset view
           </button>
-          <GpuLabel {...status.viewport.gpu} />
+          <span className={styles.gpu} data-testid="gpu">
+            {status.viewport.gpuName}
+          </span>
         </footer>
       )}
     </div>
-  );
-}
-
-function GpuLabel({ backend, name, software }: Viewport["gpu"]) {
-  return (
-    <span className={software ? styles.warning : styles.gpu} data-testid="gpu">
-      {backend === "webgpu" ? "WebGPU" : "WebGL2"} · {name}
-      {software && " · software rendering, expect low performance"}
-    </span>
   );
 }

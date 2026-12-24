@@ -1,6 +1,6 @@
 import { defineConfig } from "@playwright/test";
 
-import { GPU_FLAGS } from "./e2e/gpu-flags.mjs";
+import { GPU_FLAGS } from "./e2e/gpu";
 
 // Tests run against a production build on their own port, so they can run next to
 // `npm run dev`. Set BASE_URL to test a server that is already running instead.
@@ -19,7 +19,6 @@ export default defineConfig({
     launchOptions: { args: GPU_FLAGS },
     viewport: { width: 1000, height: 700 },
   },
-  projects: [{ name: "webgpu" }, { name: "webgl2" }],
   webServer: BASE_URL
     ? undefined
     : {

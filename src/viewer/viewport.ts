@@ -11,7 +11,7 @@ import {
   WebGPURenderer,
 } from "three/webgpu";
 
-import { acquireGpu, type Gpu, type GpuInfo } from "./gpu";
+import { acquireGpu, type Gpu } from "./gpu";
 
 const MAX_PIXEL_RATIO = 2;
 
@@ -24,8 +24,6 @@ const MAX_PIXEL_RATIO = 2;
  * `requestRender()` after changing anything visible.
  */
 export class Viewport {
-  readonly gpu: GpuInfo;
-
   private readonly scene = new Scene();
   private readonly camera = new PerspectiveCamera(45, 1, 0.01, 1000);
   private readonly controls: OrbitControls;
@@ -38,22 +36,16 @@ export class Viewport {
     container: HTMLElement,
     onDeviceLost: (message: string) => void,
   ): Promise<Viewport> {
-    // Each viewport gets a new canvas because a canvas is tied to its first
-    // context type for life, and a released WebGL context cannot be revived.
+    const gpu = await acquireGpu();
     const canvas = document.createElement("canvas");
     canvas.tabIndex = 0;
     canvas.setAttribute("aria-label", "3D viewport");
 
-    const gpu = await acquireGpu(canvas);
-    const renderer = new WebGPURenderer({
-      canvas,
-      antialias: true,
-      ...("device" in gpu ? { device: gpu.device } : { context: gpu.context, forceWebGL: true }),
-    });
+    const renderer = new WebGPURenderer({ canvas, antialias: true, device: gpu.device });
     try {
       await renderer.init();
     } catch (error) {
-      gpu.release();
+      gpu.device.destroy();
       throw error;
     }
     return new Viewport(container, canvas, renderer, gpu, onDeviceLost);
@@ -63,10 +55,9 @@ export class Viewport {
     private readonly container: HTMLElement,
     private readonly canvas: HTMLCanvasElement,
     private readonly renderer: WebGPURenderer,
-    private readonly gpuHandle: Gpu,
+    private readonly gpu: Gpu,
     onDeviceLost: (message: string) => void,
   ) {
-    this.gpu = gpuHandle.info;
     container.append(canvas);
 
     renderer.onDeviceLost = ({ message }) => {
@@ -94,6 +85,10 @@ export class Viewport {
     this.resizeObserver.observe(container);
   }
 
+  get gpuName(): string {
+    return this.gpu.name;
+  }
+
   /** Schedules a redraw. Calls within the same frame are merged. */
   readonly requestRender = (): void => {
     if (this.stopped || this.frame) return;
@@ -114,7 +109,7 @@ export class Viewport {
         object.material.dispose();
       }
     });
-    void this.renderer.dispose().finally(this.gpuHandle.release);
+    void this.renderer.dispose().finally(() => this.gpu.device.destroy());
   }
 
   private addContent(): void {

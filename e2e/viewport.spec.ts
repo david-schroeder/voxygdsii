@@ -1,22 +1,37 @@
 import { expect, test, type Page } from "@playwright/test";
 
-import { warmUpGpu } from "./gpu-flags.mjs";
-import { captureWebGpuFrames, measureCube } from "./measure-cube";
+import { captureFrames, warmUpGpu } from "./gpu";
 
 const CENTER = { x: 500, y: 350 };
 
-test.beforeEach(async ({ page }, testInfo) => {
-  await warmUpGpu(page);
-  if (testInfo.project.name === "webgpu") {
-    await captureWebGpuFrames(page);
-  } else {
-    // Offer only a software WebGPU adapter. The viewer has to turn it down.
-    await page.addInitScript(() => {
-      navigator.gpu.requestAdapter = async () =>
-        ({ info: { isFallbackAdapter: true } }) as GPUAdapter;
-    });
-  }
-});
+/** Finds the cube on screen by looking for pixels that differ from the background. */
+function measureCube(page: Page) {
+  return page.evaluate(async () => {
+    const { data, width, height } = await window.readFrame();
+    let area = 0;
+    let left = Infinity;
+    let right = -Infinity;
+    let top = Infinity;
+    let bottom = -Infinity;
+    for (let y = 0; y < height; y++) {
+      for (let x = 0; x < width; x++) {
+        const i = (y * width + x) * 4;
+        // The top left corner is always background.
+        const difference =
+          Math.abs(data[i] - data[0]) +
+          Math.abs(data[i + 1] - data[1]) +
+          Math.abs(data[i + 2] - data[2]);
+        if (difference < 30) continue;
+        area++;
+        left = Math.min(left, x);
+        right = Math.max(right, x);
+        top = Math.min(top, y);
+        bottom = Math.max(bottom, y);
+      }
+    }
+    return { area, x: (left + right) / 2, y: (top + bottom) / 2 };
+  });
+}
 
 /** Measures the cube once the camera has stopped moving. */
 async function settledCube(page: Page) {
@@ -39,17 +54,18 @@ async function drag(page: Page, button: "left" | "right", dx: number, dy: number
   await page.mouse.up({ button });
 }
 
-test("renders a cube that can be orbited, panned, zoomed and reset", async ({ page }, testInfo) => {
+test("renders a cube that can be orbited, panned, zoomed and reset", async ({ page }) => {
+  await warmUpGpu(page);
+
   const problems: string[] = [];
   page.on("pageerror", (error) => problems.push(error.message));
   page.on("console", (message) => {
     if (message.type() === "error") problems.push(message.text());
   });
 
+  await captureFrames(page);
   await page.goto("/");
-  const gpu = page.getByTestId("gpu");
-  await expect(gpu).toContainText(testInfo.project.name === "webgpu" ? "WebGPU" : "WebGL2");
-  await expect(gpu).not.toContainText("software rendering");
+  await expect(page.getByTestId("gpu")).not.toBeEmpty();
 
   const initial = await settledCube(page);
   expect(initial.area).toBeGreaterThan(10_000);
@@ -83,3 +99,25 @@ test("renders a cube that can be orbited, panned, zoomed and reset", async ({ pa
 
   expect(problems).toEqual([]);
 });
+
+const UNUSABLE_GPUS = [
+  { name: "no WebGPU", gpu: undefined, message: "does not support WebGPU" },
+  { name: "no adapter", gpu: { adapter: null }, message: "no GPU it can use" },
+  {
+    name: "only a software adapter",
+    gpu: { adapter: { info: { isFallbackAdapter: true } } },
+    message: "only offers WebGPU on the CPU",
+  },
+];
+
+for (const { name, gpu, message } of UNUSABLE_GPUS) {
+  test(`explains the problem when there is ${name}`, async ({ page }) => {
+    await page.addInitScript((gpu) => {
+      Object.defineProperty(navigator, "gpu", {
+        value: gpu && { requestAdapter: async () => gpu.adapter },
+      });
+    }, gpu);
+    await page.goto("/");
+    await expect(page.getByRole("alert").filter({ hasText: message })).toBeVisible();
+  });
+}
