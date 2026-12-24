@@ -23,10 +23,12 @@ To launch the app and look at it, use the `run-viewer` skill.
   - `gpu.ts` gets the WebGPU device.
   - `viewport.ts` owns the canvas, camera, controls and frame loop.
   - `cell-library.ts` loads a PDK's standard cells once and packs them for the GPU.
-  - `design.ts` finds the placed cells and the wires in a GDSII file. It runs in `design.worker.ts`,
-    which `load-design.ts` starts.
+  - `design.ts` finds the standard cells in a GDSII file, and sorts all other shapes by layer. It runs
+    in `design.worker.ts`, which `load-design.ts` starts.
+  - `pack-layer.ts` turns the shapes of a layer into wires and boxes. `pack-layers.ts` does that for
+    all layers, in several `layer.worker.ts` if the design is large.
   - `layout.ts` packs placed cells, in any order. It also makes rows of random cells.
-  - `loose-layers.ts` packs what is outside the cells: wires on tracks, and boxes anywhere.
+  - `loose-layers.ts` packs wires and boxes into bits for the GPU.
   - `cell-cover.ts` finds shapes that cells hide, like the lowest power rails.
   - `sorter.ts` sorts a layout on the GPU, merges its wires and maps where there is anything.
     `sorter.wgsl.ts` has the shaders.
@@ -35,7 +37,7 @@ To launch the app and look at it, use the `run-viewer` skill.
   - `raytracer.ts` uploads layouts and runs the passes. `raytracer.wgsl.ts` has the shaders.
 - `src/gds/`: reading GDSII files.
   - `load.ts` streams a file through `parse.ts`, which keeps it as plain numbers in `record-list.ts`.
-  - `walk.ts` visits nested cells, and `rects.ts` splits polygons into rectangles.
+  - `walk.ts` finds all places of nested cells, and `rects.ts` splits polygons into rectangles.
   - `test-file.ts` writes files for the tests.
 - `src/pdk/`: one tech file per PDK (layer heights, colors and tracks) and their validator
 - `public/pdks/`: the PDKs' standard cells as gzipped GDSII, with their licenses. Git ignores the
@@ -69,6 +71,9 @@ To launch the app and look at it, use the `run-viewer` skill.
   them where there is nothing.
 - **Loose shapes come first.** Some layers overlap in height, so all layers are searched up to the
   closest hit. Cells are then only searched up to it.
+- **Handle all places of a cell at once.** `placeCells` lists them by cell and orientation. Designs
+  place a few cells millions of times, so work and memory per place are what loading time is made
+  of. Don't create objects or look things up by name for each.
 - **Shapes that cells hide are dropped**, and counted in `Layout.hiddenCount`. Only what lies fully
   inside the metal of the cells in one row is hidden.
 - **Never drop shapes silently.** Count what can't be drawn in `Layout.skipped`. The status bar
@@ -110,12 +115,11 @@ To launch the app and look at it, use the `run-viewer` skill.
 ## Reading files
 
 - **Never hold a whole file in memory, or an object per shape.** Files can have several GB. `GdsParser`
-  takes them in pieces, and shapes and placed cells go into `RecordList`s, 16 and 12 bytes each.
+  takes them in pieces, and shapes and places of cells go into `RecordList`s, 16 and 8 bytes each.
 - **Flat designs are the hard case.** Their top cell has nearly all shapes. Nested copies of a small
   cell hide problems with memory and speed, so measure with flat ones.
 - **Reserve before writing.** `RecordList.reserve` can replace `current`, so get `current` afterwards.
-- **The reader walks a design twice:** first for the cells, then for the shapes, because cells hide
-  some of them.
+- **Standard cells come first,** and then one job per layer, because cells hide some of the shapes.
 
 ## PDK data
 

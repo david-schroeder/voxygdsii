@@ -30,7 +30,7 @@ const contentOf = ({ shapes, references, skippedPaths }: GdsCell) => ({
       { count, rects: numbersIn(rects), outlines: numbersIn(outlines) },
     ]),
   ),
-  single: numbersIn(references.single),
+  single: [...references.single].map(([bits, places]) => [bits, ...numbersIn(places)]),
   grids: numbersIn(references.grids),
   skippedPaths,
 });
@@ -81,7 +81,10 @@ test("reads references, with their orientation and grid", () => {
   const size = record(0x1302, 0, 3, 0, 2);
   const grid = [record(0x0b00), name, size, xy(10, 20, 310, 20, 10, 60), END_OF_ELEMENT];
   const { cells, names } = parseGds(file(UNITS, CELL, ...single, ...grid, END));
-  const { single: placed, grids } = contentOf(cells.get("INV")!);
+  const {
+    single: [placed],
+    grids,
+  } = contentOf(cells.get("INV")!);
   expect(placed.slice(1)).toEqual([-7, 9]);
   expect(unpackReference(placed[0])).toEqual({
     name: names.indexOf("VIA1"),

@@ -1,7 +1,7 @@
 import { loadGds } from "@/gds/load";
-import { layerKey, type GdsCell, type GdsFile } from "@/gds/parse";
+import { layerKey, type GdsCell, type GdsFile, type Orientation } from "@/gds/parse";
 import { isRectilinear, toRects, type Rect } from "@/gds/rects";
-import { place, walk } from "@/gds/walk";
+import { placeCells, turn } from "@/gds/walk";
 import type { Pdk } from "@/pdk";
 import type { GdsLayer, LayerRule, Tech } from "@/pdk/tech";
 
@@ -258,9 +258,13 @@ function pack(x: number, y: number): number {
  * sites wide, and it has no slanted edges on the layers that are drawn.
  */
 export function isStandardCell(gds: GdsFile, tech: Tech, name: string): boolean {
-  const boundary = gds.cells.get(name)!.shapes.get(layerKey(...tech.boundary));
-  // The top cell can have millions of shapes, so rule it out before collecting them.
+  const key = layerKey(...tech.boundary);
+  const boundary = gds.cells.get(name)!.shapes.get(key);
+  // The top cell can have millions of shapes, so rule it out before collecting them. It can have
+  // an outline, too, but that is taller than a row.
   if (!boundary || boundary.count > MAX_BOUNDARIES) return false;
+  const own = extentOf([...eachOutline(new Map([[key, boundary]]))].map(([, points]) => points));
+  if ((own.y1 - own.y0) * gds.nmPerUnit > tech.site.height * (1 + 1e-6)) return false;
   const outlines = outlinesOf(gds, name);
   if (!outlines || sitesOf(cellSpace(outlines, tech, name), tech, gds.nmPerUnit) === null) {
     return false;
@@ -278,28 +282,41 @@ export function isStandardCell(gds: GdsFile, tech: Tech, name: string): boolean 
  * or can't be placed, because of odd angles.
  */
 function outlinesOf(gds: GdsFile, name: string): Outlines | null {
+  const { placed, skipped } = placeCells(gds, name);
+  if (skipped > 0 || placed.some(({ cell }) => !cell)) return null;
   const outlines: Outlines = new Map();
-  let isComplete = true;
-  walk(gds, name, {
-    draw(cell, placement) {
-      for (const [key, points] of eachOutline(cell)) {
-        const moved = new Int32Array(points.length);
-        for (let i = 0; i < points.length; i += 2) {
-          [moved[i], moved[i + 1]] = place(placement, points[i], points[i + 1]);
+  for (const { cell, places, ...orientation } of placed) {
+    for (const [key, points] of eachOutline(cell!.shapes)) {
+      const known = outlines.get(key) ?? [];
+      outlines.set(key, known);
+      for (const part of places) {
+        for (let i = 0; i < part.length; i += 2) {
+          known.push(movedOutline(points, orientation, part[i], part[i + 1]));
         }
-        const known = outlines.get(key);
-        if (known) known.push(moved);
-        else outlines.set(key, [moved]);
       }
-    },
-    skip: () => (isComplete = false),
-    miss: () => (isComplete = false),
-  });
-  return isComplete ? outlines : null;
+    }
+  }
+  return outlines;
+}
+
+function movedOutline(
+  points: ArrayLike<number>,
+  orientation: Orientation,
+  left: number,
+  bottom: number,
+): Int32Array {
+  const moved = new Int32Array(points.length);
+  for (let i = 0; i < points.length; i += 2) {
+    const [x, y] = turn(orientation, points[i], points[i + 1]);
+    [moved[i], moved[i + 1]] = [left + x, bottom + y];
+  }
+  return moved;
 }
 
 /** All shapes that a cell draws itself, with the key of their layer. */
-function* eachOutline({ shapes }: GdsCell): Generator<[key: number, points: ArrayLike<number>]> {
+function* eachOutline(
+  shapes: GdsCell["shapes"],
+): Generator<[key: number, points: ArrayLike<number>]> {
   for (const [key, { rects, outlines }] of shapes) {
     for (const chunk of rects.chunks()) {
       for (let i = 0; i < chunk.length; i += 4) {
@@ -326,7 +343,7 @@ function cellSpace(outlines: Outlines, tech: Tech, name: string): Rect {
   return extentOf(boundary);
 }
 
-function extentOf(outlines: Int32Array[]): Rect {
+function extentOf(outlines: ArrayLike<number>[]): Rect {
   const extent = { x0: Infinity, y0: Infinity, x1: -Infinity, y1: -Infinity };
   for (const points of outlines) {
     for (let i = 0; i < points.length; i += 2) {

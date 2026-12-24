@@ -3,7 +3,7 @@ import { gzipSync } from "node:zlib";
 
 import { expect, test, type Page } from "@playwright/test";
 
-import { gdsFile, rect } from "../src/gds/test-file";
+import { gdsFile, rect, reference } from "../src/gds/test-file";
 import { captureFrames, warmUpGpu } from "./gpu";
 
 declare global {
@@ -250,6 +250,8 @@ test("keeps the color of metal when zooming out to where maps replace the shapes
   // A plate of ASAP7's M4 that fills the view at first.
   const buffer = Buffer.from(gdsFile({ plate: [rect(40, 0, 0, 40_000, 40_000)] }));
   await page.getByLabel("GDSII file").setInputFiles({ name: "plate.gds", mimeType: "", buffer });
+  // The design before it has cells, and the number of its wires can end in 1, too.
+  await expect(page.locator("footer")).not.toContainText("cells in");
   await expect(page.locator("footer")).toContainText("1 wires and vias");
   const colorAtCenter = () =>
     page.evaluate(async () => {
@@ -267,6 +269,21 @@ test("keeps the color of metal when zooming out to where maps replace the shapes
   expect(plate.area).toBeLessThan(100_000);
   const far = await colorAtCenter();
   far.forEach((value, i) => expect(Math.abs(value - near[i])).toBeLessThan(4));
+});
+
+test("opens designs with millions of shapes, which several workers read", async ({ page }) => {
+  await warmUpGpu(page);
+  await captureFrames(page);
+  await page.goto("/");
+  const summary = page.locator("footer");
+  await expect(summary).toContainText("cells in");
+  // A via with metal on both ends, 1000 x 1400 times.
+  const via = [19, 21, 20].map((layer) => rect(layer, -36, -36, 36, 36));
+  const grid = reference("VIA", 180, 180, { grid: [1000, 1400, 144, 1080] });
+  const buffer = Buffer.from(gdsFile({ VIA: via, top: [grid] }, 0.25));
+  await page.getByLabel("GDSII file").setInputFiles({ name: "vias.gds", mimeType: "", buffer });
+  await expect(summary).toContainText("4,200,000 wires and vias");
+  expect((await settledCell(page)).area).toBeGreaterThan(10_000);
 });
 
 const UNUSABLE_GPUS = [
