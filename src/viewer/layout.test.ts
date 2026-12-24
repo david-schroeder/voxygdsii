@@ -10,7 +10,7 @@ import { LayoutBuilder, randomRows, singleCell, unpackCell, type Layout } from "
 
 const libraries = PDKS.map(({ cells, tech }) => {
   const file = gunzipSync(readFileSync(`public${cells}`));
-  return packCells(parseGds(new Uint8Array(file).buffer), tech);
+  return packCells(parseGds(file), tech);
 });
 const [asap7] = libraries;
 const INVERTER = "INVx1_ASAP7_75t_R";

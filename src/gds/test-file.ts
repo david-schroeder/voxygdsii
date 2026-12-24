@@ -20,6 +20,19 @@ export const UNITS = record(
   ...[0x3e, 0x41, 0x89, 0x37, 0x4b, 0xc6, 0xa7, 0xf0],
   ...[0x39, 0x44, 0xb8, 0x2f, 0xa0, 0x9b, 0x5a, 0x54],
 );
+/** A number in the format of GDSII: sign, base-16 exponent, 56-bit fraction. */
+const real = (value: number) => {
+  let [fraction, exponent] = [Math.abs(value), 64];
+  while (fraction >= 1) [fraction, exponent] = [fraction / 16, exponent + 1];
+  while (fraction > 0 && fraction < 1 / 16) [fraction, exponent] = [fraction * 16, exponent - 1];
+  const bytes = [exponent | (value < 0 ? 0x80 : 0)];
+  for (let i = 0; i < 7; i++) {
+    fraction *= 256;
+    bytes.push(Math.floor(fraction));
+    fraction %= 1;
+  }
+  return bytes;
+};
 export const END_OF_ELEMENT = record(0x1100);
 export const END = record(0x0400);
 
@@ -35,11 +48,31 @@ export const polygon = (layer: number, datatype: number, points: Points) => [
 export const rect = (layer: number, x0: number, y0: number, x1: number, y1: number) =>
   polygon(layer, 0, [x0, y0, x1, y0, x1, y1, x0, y1]);
 
+interface Reference {
+  mirrored?: boolean;
+  /** In degrees. */
+  angle?: number;
+  scale?: number;
+  /** Columns, rows, and how far apart they are. */
+  grid?: [columns: number, rows: number, stepX: number, stepY: number];
+}
+export const reference = (name: string, x: number, y: number, options: Reference = {}) => {
+  const { mirrored = false, angle = 0, scale = 1, grid } = options;
+  const turns = [record(0x1a01, mirrored ? 0x80 : 0, 0), record(0x1b05, ...real(scale))];
+  const start = [record(grid ? 0x0b00 : 0x0a00), nameOf(name), ...turns];
+  const shape = [record(0x1c05, ...real(angle))];
+  if (!grid) return [...start, ...shape, xy(x, y), END_OF_ELEMENT].flat();
+  const [columns, rows, stepX, stepY] = grid;
+  shape.push(record(0x1302, columns >> 8, columns & 0xff, rows >> 8, rows & 0xff));
+  shape.push(xy(x, y, x + columns * stepX, y, x, y + rows * stepY));
+  return [...start, ...shape, END_OF_ELEMENT].flat();
+};
+
 export const bytesOf = (...records: number[][]) => new Uint8Array(records.flat());
 /** A whole file. The records of a cell come after its name. */
-export const gdsFile = (cells: Record<string, number[][]>) =>
+export const gdsFile = (cells: Record<string, number[][]>, nmPerUnit = 1) =>
   bytesOf(
-    ...[HEADER, UNITS],
+    ...[HEADER, record(0x0305, ...real(0.001), ...real(nmPerUnit * 1e-9))],
     ...Object.entries(cells).flatMap(([name, records]) => [cellStart(name), ...records]),
     END,
   );

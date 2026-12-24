@@ -12,7 +12,7 @@ import { bitsOf, splitRuns, unpackWire, type LooseLayer } from "./loose-layers";
 
 const [{ cells, tech }] = PDKS;
 const file = gunzipSync(readFileSync(`public${cells}`));
-const library = packCells(parseGds(new Uint8Array(file).buffer), tech);
+const library = packCells(parseGds(file), tech);
 const layerOf = (name: string) => tech.layers.findIndex((layer) => layer.name === name);
 const [M3, V3, M4] = ["M3", "V3", "M4"].map(layerOf);
 const tracks: Tracks = { direction: "vertical", width: 4, period: 20, offsets: [2, 13] };

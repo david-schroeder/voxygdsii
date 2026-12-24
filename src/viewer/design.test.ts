@@ -2,7 +2,8 @@ import { existsSync, readFileSync } from "node:fs";
 import { gunzipSync } from "node:zlib";
 import { describe, expect, test } from "vitest";
 
-import { parseGds, type GdsFile, type GdsReference } from "@/gds/parse";
+import { parseGds, type GdsFile } from "@/gds/parse";
+import { gdsFile, polygon, rect as drawRect, reference } from "@/gds/test-file";
 import { PDKS } from "@/pdk";
 
 import { readDesign, techOf } from "./design";
@@ -10,8 +11,7 @@ import { unpackCell, type Layout } from "./layout";
 import { unpackWire, type PackedWires } from "./loose-layers";
 
 const [{ tech, cells, designs }] = PDKS;
-const load = (url: string) =>
-  parseGds(new Uint8Array(gunzipSync(readFileSync(`public${url}`))).buffer);
+const load = (url: string) => parseGds(gunzipSync(readFileSync(`public${url}`)));
 
 const unpackAll = ({ shapes, lengthBits, startBits }: PackedWires) =>
   Array.from({ length: shapes.length / 2 }, (_, i) =>
@@ -44,23 +44,21 @@ describe("readDesign", () => {
   const library = load(cells);
   // The library's grid is 0.25 nm. The inverter is 3 sites of 54 nm wide.
   const nm = (value: number) => value / library.nmPerUnit;
-  const cell = (x: number, y: number, change: Partial<GdsReference> = {}): GdsReference => ({
-    ...{ name: INVERTER, mirrored: false, angle: 0, scale: 1, x: nm(x), y: nm(y) },
-    ...{ columns: 1, rows: 1, columnStep: [0, 0], rowStep: [0, 0] },
-    ...change,
-  });
-  const rect = (layer: number, x0: number, y0: number, x1: number, y1: number) => ({
-    ...{ layer, datatype: 0 },
-    points: Int32Array.from([x0, y0, x1, y0, x1, y1, x0, y1], nm),
-  });
-  const design = (references: GdsReference[], polygons = [rect(20, 0, 36, 90, 54)]): GdsFile => ({
-    nmPerUnit: library.nmPerUnit,
-    cells: new Map([
-      [INVERTER, library.cells.get(INVERTER)!],
-      ["VIA", { polygons: [rect(21, -9, -9, 9, 9)], references: [], skippedPaths: 0 }],
-      ["top", { polygons, references, skippedPaths: 0 }],
-    ]),
-  });
+  const cell = (x: number, y: number, options?: Parameters<typeof reference>[3], name = INVERTER) =>
+    reference(name, nm(x), nm(y), options);
+  const rect = (layer: number, x0: number, y0: number, x1: number, y1: number) =>
+    drawRect(layer, nm(x0), nm(y0), nm(x1), nm(y1));
+  /** A file with a top cell and an inverter. */
+  const design = (
+    references: number[][],
+    shapes = [rect(20, 0, 36, 90, 54)],
+    others: Record<string, number[][]> = { VIA: [rect(21, -9, -9, 9, 9)] },
+  ): GdsFile => {
+    const cells = { ...others, top: [...shapes, ...references] };
+    const gds = parseGds(gdsFile(cells, library.nmPerUnit));
+    gds.cells.set(INVERTER, library.cells.get(INVERTER)!);
+    return gds;
+  };
 
   test("finds the row, site and flips of cells in all orientations", () => {
     const { cells, rowCount, library } = readDesign(
@@ -86,19 +84,18 @@ describe("readDesign", () => {
   });
 
   test("takes shapes on tracks as wires, and others as boxes", () => {
-    const via = { name: "VIA", x: nm(30), y: nm(81) };
-    const slanted = { layer: 20, datatype: 0, points: Int32Array.from([0, 0, 100, 0, 100, 100]) };
-    const corner = Int32Array.from([0, 100, 60, 100, 60, 118, 18, 118, 18, 200, 0, 200], nm);
+    const slanted = polygon(20, 0, [0, 0, 100, 0, 100, 100]);
+    const corner = [0, 100, 60, 100, 60, 118, 18, 118, 18, 200, 0, 200].map(nm);
     const layout = readDesign(
       design(
-        [cell(0, 0), cell(0, 0, via), cell(0, 0, { ...via, y: nm(80) })],
+        [cell(0, 0), cell(30, 81, {}, "VIA"), cell(30, 80, {}, "VIA")],
         [
           // M2 runs horizontally, 18 nm wide, with tracks at 45 and 81 nm.
           ...[rect(20, 0, 36, 90, 54), rect(20, 80, 36, 200, 54), rect(20, 0, 72, 90, 90)],
           // Between tracks, too wide and sideways.
           ...[rect(20, 0, 40, 90, 58), rect(20, 0, 30, 90, 60), rect(20, 0, 0, 18, 90)],
           // A corner, which takes two boxes, and something that isn't part of the chip.
-          ...[{ layer: 20, datatype: 0, points: corner }, slanted, rect(99, 0, 0, 10, 10)],
+          ...[polygon(20, 0, corner), slanted, rect(99, 0, 0, 10, 10)],
           // Gates are cut by another layer.
           rect(7, 0, 0, 20, 270),
         ],
@@ -115,14 +112,14 @@ describe("readDesign", () => {
 
   test("keeps rows of vias together in any orientation", () => {
     const vias = Array.from({ length: 10 }, (_, i) => rect(21, i * 36, 0, i * 36 + 18, 18));
-    const gds = design([
+    const placed = [
       cell(0, 0),
-      cell(0, 0, { name: "ROW", y: nm(72) }),
-      cell(0, 0, { name: "ROW", x: nm(500), y: nm(90), angle: 180 }),
+      cell(0, 72, {}, "ROW"),
+      cell(500, 90, { angle: 180 }, "ROW"),
       // Sideways, they don't follow the tracks.
-      cell(0, 0, { name: "ROW", x: nm(300), angle: 90 }),
-    ]);
-    gds.cells.set("ROW", { polygons: vias, references: [], skippedPaths: 0 });
+      cell(300, 0, { angle: 90 }, "ROW"),
+    ];
+    const gds = design(placed, undefined, { ROW: vias });
     const { loose, looseCount } = readDesign(gds, tech);
     const { wires } = loose.find(({ layer }) => tech.layers[layer].name === "V1")!;
     expect(wires!.repeat).toEqual({ length: nm(18), step: nm(36) });
@@ -154,7 +151,7 @@ describe("readDesign", () => {
       tech,
     );
     expect({ cellCount, cells: skipped.cells }).toEqual({ cellCount: 2, cells: 2 });
-    expect(() => readDesign({ ...design([]), cells: new Map() }, tech)).toThrow("no cells");
+    expect(() => readDesign(parseGds(gdsFile({})), tech)).toThrow("no cells");
   });
 
   test("reads files without standard cells, or with nothing else", () => {
@@ -178,13 +175,10 @@ describe("readDesign", () => {
 
   test("looks into cells that fit the rows but can't be packed", () => {
     const { boundary } = tech;
-    const outline = { ...rect(boundary[0], 0, 0, 54, 270), datatype: boundary[1] };
-    const slanted = { ...rect(19, 0, 0, 0, 0), points: Int32Array.from([0, 0, 18, 0, 18, 18], nm) };
-    const gds = design([cell(540, 270), cell(540, 0, { name: "odd" })]);
-    gds.cells.set("odd", {
-      ...{ polygons: [outline, slanted, rect(20, 0, 36, 54, 54)] },
-      ...{ references: [], skippedPaths: 0 },
-    });
+    const outline = polygon(...boundary, [0, 0, 54, 0, 54, 270, 0, 270].map(nm));
+    const slanted = polygon(19, 0, [0, 0, 18, 0, 18, 18].map(nm));
+    const placed = [cell(540, 270), cell(540, 0, {}, "odd")];
+    const gds = design(placed, undefined, { odd: [outline, slanted, rect(20, 0, 36, 54, 54)] });
     const layout = readDesign(gds, tech);
     expect(layout.cellCount).toBe(1);
     // The silicon of ASAP7 is drawn from the outlines.
@@ -192,20 +186,22 @@ describe("readDesign", () => {
     expect(skippedIn(layout)).toEqual({ M1: 1 });
   });
 
+  test("names cells that the file doesn't have", () => {
+    const macro = cell(900, 0, {}, "sram");
+    const { skipped } = readDesign(design([cell(0, 0), macro, macro]), tech);
+    expect(skipped).toMatchObject({ other: 0, missing: new Map([["sram", 2]]) });
+  });
+
   test("finds out which PDK a file is made with", () => {
     const techs = PDKS.map(({ tech }) => tech);
     const drawing = (...layers: number[]) =>
-      design(
-        [],
-        layers.map((layer) => rect(layer, 0, 0, 9, 9)),
-      );
+      parseGds(gdsFile({ top: layers.map((layer) => drawRect(layer, 0, 0, 9, 9)) }));
     // Both PDKs use layer 30, but only SG13G2 uses 8 and 10.
     const [asap7, sg13g2] = techs;
-    const alone = (gds: GdsFile) => ({ ...gds, cells: new Map([["top", gds.cells.get("top")!]]) });
-    expect(techOf(alone(drawing(30, 8, 10)), techs)).toBe(sg13g2);
-    expect(techOf(alone(drawing(30)), techs)).toBe(asap7);
-    expect(techOf(alone(drawing(30)), techs.toReversed())).toBe(sg13g2);
-    expect(techOf(alone(drawing(999)), techs)).toBeNull();
+    expect(techOf(drawing(30, 8, 10), techs)).toBe(sg13g2);
+    expect(techOf(drawing(30), techs)).toBe(asap7);
+    expect(techOf(drawing(30), techs.toReversed())).toBe(sg13g2);
+    expect(techOf(drawing(999), techs)).toBeNull();
   });
 });
 

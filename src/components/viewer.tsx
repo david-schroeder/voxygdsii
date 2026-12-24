@@ -24,6 +24,9 @@ interface Props {
   designs: string[];
 }
 
+/** How many missing cells to list by name. */
+const LISTED_NAMES = 20;
+
 /** What to show first: a design if there is one. */
 function defaultOf(pdk: Pdk, designs: string[]): Selection {
   const design = pdk.designs.find(({ url }) => designs.includes(url));
@@ -152,8 +155,9 @@ function summaryOf({ layout, content }: View): string {
     parts.push(`${content.kind === "cell" ? "" : cells}${format(layout.boxCount)} boxes`);
   }
   if (layout.looseCount > 0) parts.push(`${format(layout.looseCount)} wires and vias`);
-  const { cells, shapes, other, tops } = layout.skipped;
-  const skipped = [...shapes.values()].reduce((sum, count) => sum + count, cells + other + tops);
+  const { cells, shapes, other, missing, tops } = layout.skipped;
+  const counts = [cells, other, tops, ...shapes.values(), ...missing.values()];
+  const skipped = counts.reduce((sum, count) => sum + count, 0);
   if (skipped > 0) parts.push(`${format(skipped)} not shown`);
   parts.push(`library ${(layout.library.bytes / 1e6).toFixed(1)} MB`);
   return parts.join(" · ");
@@ -161,7 +165,7 @@ function summaryOf({ layout, content }: View): string {
 
 /** Says what is missing from the picture. */
 function skippedIn({ layout }: View): string | undefined {
-  const { cells, shapes, other, tops } = layout.skipped;
+  const { cells, shapes, other, missing, tops } = layout.skipped;
   const { layers } = layout.library.tech;
   const lines = [...shapes]
     .sort(([a], [b]) => layers[a].bottom - layers[b].bottom)
@@ -172,6 +176,12 @@ function skippedIn({ layout }: View): string | undefined {
   if (cells > 0) lines.push(`${format(cells)} cells off the rows`);
   if (other > 0) lines.push(`${format(other)} paths or cells at odd angles`);
   if (tops > 0) lines.push(`${format(tops)} cells outside the largest one`);
+  if (missing.size > 0) {
+    const names = [...missing].map(([name, count]) => `  ${name} × ${format(count)}`);
+    const listed = names.slice(0, LISTED_NAMES);
+    lines.push("Cells that the file doesn't have:", ...listed);
+    if (names.length > listed.length) lines.push(`  and ${names.length - listed.length} others`);
+  }
   return lines.length > 0 ? `Not shown yet:\n${lines.join("\n")}` : undefined;
 }
 

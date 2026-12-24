@@ -31,8 +31,10 @@ To launch the app and look at it, use the `run-viewer` skill.
   - `sorter.ts` sorts a layout on the GPU, merges its wires and maps where there is anything.
     `sorter.wgsl.ts` has the shaders.
   - `raytracer.ts` uploads layouts and runs the passes. `raytracer.wgsl.ts` has the shaders.
-- `src/gds/`: GDSII parser, walking through nested cells, and splitting polygons into rectangles.
-  `test-file.ts` writes files for the tests.
+- `src/gds/`: reading GDSII files.
+  - `load.ts` streams a file through `parse.ts`, which keeps it as plain numbers in `record-list.ts`.
+  - `walk.ts` visits nested cells, and `rects.ts` splits polygons into rectangles.
+  - `test-file.ts` writes files for the tests.
 - `src/pdk/`: one tech file per PDK (layer heights, colors and tracks) and their validator
 - `public/pdks/`: the PDKs' standard cells as gzipped GDSII, with their licenses. Git ignores the
   `designs` folders in it, because `gcd` has no clear license.
@@ -90,6 +92,16 @@ To launch the app and look at it, use the `run-viewer` skill.
 - **Free what you allocate.** Destroy GPU textures and buffers that are replaced.
 - **Effects go after the trace pass.** It stores the distance for every pixel, and the layer and side,
   or for columns the color.
+
+## Reading files
+
+- **Never hold a whole file in memory, or an object per shape.** Files can have several GB. `GdsParser`
+  takes them in pieces, and shapes and placed cells go into `RecordList`s, 16 and 12 bytes each.
+- **Flat designs are the hard case.** Their top cell has nearly all shapes. Nested copies of a small
+  cell hide problems with memory and speed, so measure with flat ones.
+- **Reserve before writing.** `RecordList.reserve` can replace `current`, so get `current` afterwards.
+- **The reader walks a design twice:** first for the cells, then for the shapes, because cells hide
+  some of them.
 
 ## PDK data
 

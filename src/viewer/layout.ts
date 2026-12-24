@@ -51,6 +51,8 @@ export interface Skipped {
   shapes: Map<number, number>;
   /** Paths and cells at odd angles, on any layer. */
   other: number;
+  /** How often cells are placed that the file doesn't have, by their name. */
+  missing: Map<string, number>;
   /** Cells that are not inside the one that is shown. */
   tops: number;
 }
@@ -67,7 +69,9 @@ export function unpackCell(bits: number) {
 
 /** Collects cells and loose shapes in any order. */
 export class LayoutBuilder {
-  readonly skipped: Skipped = { cells: 0, shapes: new Map(), other: 0, tops: 0 };
+  readonly skipped: Skipped = {
+    ...{ cells: 0, shapes: new Map(), other: 0, missing: new Map(), tops: 0 },
+  };
   hiddenCount = 0;
   private readonly cells = new NumberList();
   /** The cell types that occur, by their index. */

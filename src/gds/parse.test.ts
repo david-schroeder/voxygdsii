@@ -1,21 +1,39 @@
 import { describe, expect, test } from "vitest";
 
-import { parseGds } from "./parse";
+import { GdsParser, layerKey, parseGds, unpackReference, type GdsCell } from "./parse";
+import type { RecordList } from "./record-list";
 import {
   bytesOf,
   cellStart,
   END,
   END_OF_ELEMENT,
+  gdsFile,
   HEADER,
   integers,
   nameOf,
+  polygon,
   record,
+  rect,
+  reference,
   UNITS,
   xy,
 } from "./test-file";
 
 const CELL = cellStart("INV");
-const file = (...records: number[][]) => bytesOf(HEADER, ...records).buffer;
+const file = (...records: number[][]) => bytesOf(HEADER, ...records);
+const numbersIn = (list: RecordList) => [...list.chunks()].flatMap((chunk) => [...chunk]);
+/** What a cell has, as plain numbers. */
+const contentOf = ({ shapes, references, skippedPaths }: GdsCell) => ({
+  shapes: Object.fromEntries(
+    [...shapes].map(([key, { count, rects, outlines }]) => [
+      key,
+      { count, rects: numbersIn(rects), outlines: numbersIn(outlines) },
+    ]),
+  ),
+  single: numbersIn(references.single),
+  grids: numbersIn(references.grids),
+  skippedPaths,
+});
 
 test("reads units, cell names and polygons", () => {
   const { nmPerUnit, cells } = parseGds(
@@ -31,11 +49,27 @@ test("reads units, cell names and polygons", () => {
     ),
   );
   expect(nmPerUnit).toBeCloseTo(1, 9);
-  expect(cells.get("INV")).toEqual({
-    polygons: [{ layer: 19, datatype: 251, points: new Int32Array([-1, 0, 5, 0, 5, 7]) }],
-    references: [],
-    skippedPaths: 0,
+  expect(contentOf(cells.get("INV")!)).toEqual({
+    shapes: { [layerKey(19, 251)]: { count: 1, rects: [], outlines: [6, -1, 0, 5, 0, 5, 7] } },
+    ...{ single: [], grids: [], skippedPaths: 0 },
   });
+});
+
+test("keeps rectangles by their corners, wherever they start", () => {
+  const corners = [
+    [2, 1],
+    [9, 1],
+    [9, 5],
+    [2, 5],
+  ];
+  const rects = [0, 1, 2, 3].flatMap((first) => {
+    const points = [...corners.slice(first), ...corners.slice(0, first)];
+    return [polygon(7, 0, points.flat()), polygon(7, 0, points.toReversed().flat())];
+  });
+  const cell = parseGds(gdsFile({ INV: rects })).cells.get("INV")!;
+  const { count, rects: numbers } = contentOf(cell).shapes[layerKey(7, 0)];
+  expect(count).toBe(8);
+  expect(numbers).toEqual(Array.from({ length: 8 }, () => [2, 1, 9, 5]).flat());
 });
 
 test("reads references, with their orientation and grid", () => {
@@ -46,12 +80,15 @@ test("reads references, with their orientation and grid", () => {
   const single = [record(0x0a00), name, mirrored, halfTurn, xy(-7, 9), END_OF_ELEMENT];
   const size = record(0x1302, 0, 3, 0, 2);
   const grid = [record(0x0b00), name, size, xy(10, 20, 310, 20, 10, 60), END_OF_ELEMENT];
-  const { cells } = parseGds(file(UNITS, CELL, ...single, ...grid, END));
-  const plain = { name: "VIA1", mirrored: false, angle: 0, scale: 1, columns: 1, rows: 1 };
-  expect(cells.get("INV")!.references).toEqual([
-    { ...plain, mirrored: true, angle: 180, x: -7, y: 9, columnStep: [0, 0], rowStep: [0, 0] },
-    { ...plain, x: 10, y: 20, columns: 3, rows: 2, columnStep: [100, 0], rowStep: [0, 20] },
-  ]);
+  const { cells, names } = parseGds(file(UNITS, CELL, ...single, ...grid, END));
+  const { single: placed, grids } = contentOf(cells.get("INV")!);
+  expect(placed.slice(1)).toEqual([-7, 9]);
+  expect(unpackReference(placed[0])).toEqual({
+    name: names.indexOf("VIA1"),
+    orientation: { mirrored: true, quarterTurns: 2 },
+  });
+  expect(grids.slice(1)).toEqual([10, 20, 3, 2, 300, 0, 0, 40]);
+  expect(unpackReference(grids[0]).orientation).toEqual({ mirrored: false, quarterTurns: 0 });
 });
 
 describe("paths", () => {
@@ -59,10 +96,13 @@ describe("paths", () => {
     const start = [record(0x0900), record(0x0d02, 0, 20), record(0x0e02, 0, 0)];
     const shape = [record(0x2102, 0, type), record(0x0f03, ...integers(8)), ...extensions];
     const elements = [...start, ...shape, xy(...points), END_OF_ELEMENT];
-    const { polygons, skippedPaths } = parseGds(file(UNITS, CELL, ...elements, END)).cells.get(
-      "INV",
-    )!;
-    return { skippedPaths, rects: polygons.map(({ points: p }) => [p[0], p[1], p[4], p[5]]) };
+    const cell = parseGds(file(UNITS, CELL, ...elements, END)).cells.get("INV")!;
+    const { shapes, skippedPaths } = contentOf(cell);
+    const numbers = shapes[layerKey(20, 0)]?.rects ?? [];
+    const rects = Array.from({ length: numbers.length / 4 }, (_, i) =>
+      numbers.slice(i * 4, i * 4 + 4),
+    );
+    return { skippedPaths, rects };
   };
 
   test("end flat, half a width further out, or as given", () => {
@@ -87,12 +127,48 @@ describe("paths", () => {
 
 test("notices a file that is cut off", () => {
   expect(() => parseGds(file(UNITS, CELL))).toThrow("cut off");
-  expect(() => parseGds(file(UNITS, [0, 40, 6, 6]))).toThrow("damaged");
+  expect(() => parseGds(file(UNITS, [0, 40, 6, 6]))).toThrow("cut off");
+  expect(() => parseGds(file(UNITS, [0, 2, 6, 6]))).toThrow("damaged");
 });
 
 test("recognizes other files", () => {
-  const parse = (text: string) => () => parseGds(new TextEncoder().encode(text).buffer);
+  const parse = (text: string) => () => parseGds(new TextEncoder().encode(text));
   expect(parse("Hello")).toThrow("not a GDSII file");
   expect(parse("")).toThrow("not a GDSII file");
   expect(parse("%SEMI-OASIS\r\n")).toThrow("OASIS files are not supported");
+});
+
+test("reads files in pieces of any size", () => {
+  const outline = Array.from({ length: 40 }, (_, i) => [i, i % 2 ? 9 : i]).flat();
+  const bytes = gdsFile({
+    INV: [rect(7, 0, 0, 5, 5), polygon(8, 1, outline)],
+    top: [reference("INV", 3, 4), reference("INV", 1, 2, { grid: [3, 300, 10, 20] })],
+  });
+  const whole = parseGds(bytes);
+  for (const size of [1, 2, 3, 5, 7, 64, 1000]) {
+    const parser = new GdsParser();
+    for (let i = 0; i < bytes.length; i += size) {
+      // The parser must not keep the piece.
+      const piece = bytes.slice(i, i + size);
+      parser.push(piece);
+      piece.fill(0xff);
+    }
+    const { nmPerUnit, cells, names } = parser.finish();
+    expect({ nmPerUnit, names }).toEqual({ nmPerUnit: whole.nmPerUnit, names: whole.names });
+    expect([...cells.keys()]).toEqual(["INV", "top"]);
+    for (const [name, cell] of cells) {
+      expect(contentOf(cell)).toEqual(contentOf(whole.cells.get(name)!));
+    }
+  }
+});
+
+test("joins outlines that are spread over several records", () => {
+  const [first, second] = [xy(0, 0, 9, 0, 9, 9), xy(5, 9, 5, 5, 0, 5, 0, 0)];
+  const elements = [record(0x0800), record(0x0d02, 0, 3), first, second, END_OF_ELEMENT];
+  const cell = parseGds(file(UNITS, CELL, ...elements, END)).cells.get("INV")!;
+  const [key] = Object.keys(contentOf(cell).shapes);
+  expect(contentOf(cell).shapes[key].outlines).toEqual([
+    ...[12, 0, 0, 9, 0, 9, 9],
+    ...[5, 9, 5, 5, 0, 5],
+  ]);
 });

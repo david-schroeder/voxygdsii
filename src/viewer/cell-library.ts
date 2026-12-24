@@ -1,5 +1,5 @@
 import { loadGds } from "@/gds/load";
-import type { GdsFile, GdsPolygon } from "@/gds/parse";
+import { layerKey, type GdsCell, type GdsFile } from "@/gds/parse";
 import { isRectilinear, toRects, type Rect } from "@/gds/rects";
 import { place, walk } from "@/gds/walk";
 import type { Pdk } from "@/pdk";
@@ -23,6 +23,12 @@ export const COLUMN_BYTES = 52;
 
 /** Cells are at most this wide and high, in grid units. */
 const MAX_EXTENT = 0xffff;
+
+/** Standard cells have one outline, or a few that make it up. */
+const MAX_BOUNDARIES = 100;
+
+/** What a cell draws, as closed outlines. The keys come from `layerKey`. */
+type Outlines = Map<number, Int32Array[]>;
 
 /** Where to find a cell in the library, and its extent. */
 export interface CellInfo {
@@ -120,12 +126,12 @@ export function packCells(
   let columnCount = 0;
 
   for (const name of names) {
-    const polygons = polygonsOf(gds, name);
-    if (!polygons) {
+    const outlines = outlinesOf(gds, name);
+    if (!outlines) {
       throw new Error(`Cell ${name} has paths or cells at an angle, which is not supported yet`);
     }
     const runs = lowestFirst
-      .map((layer) => ({ layer, rects: layerRects(polygons, tech, layer, nmPerUnit) }))
+      .map((layer) => ({ layer, rects: layerRects(outlines, tech, layer, nmPerUnit) }))
       .filter(({ rects }) => rects.length > 0);
     if (runs.length === 0) continue;
 
@@ -138,7 +144,7 @@ export function packCells(
       ...runs.map(({ layer }) => tech.layers[layer].bottom + tech.layers[layer].thickness),
     );
 
-    const space = cellSpace(polygons, tech, name);
+    const space = cellSpace(outlines, tech, name);
     const offset = { x: bounds.x0 - space.x0, y: bounds.y0 - space.y0 };
     overhang.x = Math.max(overhang.x, -offset.x, bounds.x1 - space.x1);
     overhang.y = Math.max(overhang.y, -offset.y, bounds.y1 - space.y1);
@@ -252,56 +258,85 @@ function pack(x: number, y: number): number {
  * sites wide, and it has no slanted edges on the layers that are drawn.
  */
 export function isStandardCell(gds: GdsFile, tech: Tech, name: string): boolean {
-  const { polygons } = gds.cells.get(name)!;
-  const outline = outlines(polygons, tech.boundary);
-  if (outline.length === 0 || !outline.every(isRectilinear)) return false;
-  if (sitesOf(cellSpace(polygons, tech, name), tech, gds.nmPerUnit) === null) return false;
-
-  const all = polygonsOf(gds, name);
-  if (!all) return false;
+  const boundary = gds.cells.get(name)!.shapes.get(layerKey(...tech.boundary));
+  // The top cell can have millions of shapes, so rule it out before collecting them.
+  if (!boundary || boundary.count > MAX_BOUNDARIES) return false;
+  const outlines = outlinesOf(gds, name);
+  if (!outlines || sitesOf(cellSpace(outlines, tech, name), tech, gds.nmPerUnit) === null) {
+    return false;
+  }
   const shapes = tech.layers.flatMap(({ gds, keepInside, cutBy }) =>
-    [gds, keepInside?.gds, cutBy?.gds].flatMap((layer) => (layer ? outlines(all, layer) : [])),
+    [gds, keepInside?.gds, cutBy?.gds].flatMap((layer) => (layer ? on(outlines, layer) : [])),
   );
   if (shapes.length === 0 || !shapes.every(isRectilinear)) return false;
-  const [low, high] = [[Infinity, Infinity], [-Infinity, -Infinity]]; // prettier-ignore
-  for (const points of shapes) {
-    for (const [i, v] of points.entries()) {
-      low[i % 2] = Math.min(low[i % 2], v);
-      high[i % 2] = Math.max(high[i % 2], v);
-    }
-  }
-  return high[0] - low[0] <= MAX_EXTENT && high[1] - low[1] <= MAX_EXTENT;
+  const { x0, y0, x1, y1 } = extentOf(shapes);
+  return x1 - x0 <= MAX_EXTENT && y1 - y0 <= MAX_EXTENT;
 }
 
 /**
- * All polygons of a cell, including those of the cells in it. Returns null if some can't be
- * placed, because of odd angles.
+ * Collects everything in a cell, including the cells in it. Returns null if some of it is missing
+ * or can't be placed, because of odd angles.
  */
-function polygonsOf(gds: GdsFile, name: string): GdsPolygon[] | null {
-  const { polygons, references, skippedPaths } = gds.cells.get(name)!;
-  if (references.length === 0 && skippedPaths === 0) return polygons;
-  const all: GdsPolygon[] = [];
+function outlinesOf(gds: GdsFile, name: string): Outlines | null {
+  const outlines: Outlines = new Map();
   let isComplete = true;
   walk(gds, name, {
-    polygons(polygons, placement) {
-      for (const { layer, datatype, points } of polygons) {
+    draw(cell, placement) {
+      for (const [key, points] of eachOutline(cell)) {
         const moved = new Int32Array(points.length);
         for (let i = 0; i < points.length; i += 2) {
-          moved.set(place(placement, points[i], points[i + 1]), i);
+          [moved[i], moved[i + 1]] = place(placement, points[i], points[i + 1]);
         }
-        all.push({ layer, datatype, points: moved });
+        const known = outlines.get(key);
+        if (known) known.push(moved);
+        else outlines.set(key, [moved]);
       }
     },
     skip: () => (isComplete = false),
+    miss: () => (isComplete = false),
   });
-  return isComplete ? all : null;
+  return isComplete ? outlines : null;
+}
+
+/** All shapes that a cell draws itself, with the key of their layer. */
+function* eachOutline({ shapes }: GdsCell): Generator<[key: number, points: ArrayLike<number>]> {
+  for (const [key, { rects, outlines }] of shapes) {
+    for (const chunk of rects.chunks()) {
+      for (let i = 0; i < chunk.length; i += 4) {
+        const [x0, y0, x1, y1] = chunk.subarray(i, i + 4);
+        yield [key, [x0, y0, x1, y0, x1, y1, x0, y1]];
+      }
+    }
+    for (const chunk of outlines.chunks()) {
+      for (let i = 0; i < chunk.length; i += 1 + chunk[i]) {
+        yield [key, chunk.subarray(i + 1, i + 1 + chunk[i])];
+      }
+    }
+  }
+}
+
+function on(outlines: Outlines, layer: GdsLayer): Int32Array[] {
+  return outlines.get(layerKey(...layer)) ?? [];
 }
 
 /** The space that a cell takes up in its row. */
-function cellSpace(polygons: GdsPolygon[], tech: Tech, name: string): Rect {
-  const rects = toRects({ shapes: outlines(polygons, tech.boundary) });
-  if (rects.length === 0) throw new Error(`Cell ${name} has no boundary`);
-  return boundsOf(rects);
+function cellSpace(outlines: Outlines, tech: Tech, name: string): Rect {
+  const boundary = on(outlines, tech.boundary);
+  if (boundary.length === 0) throw new Error(`Cell ${name} has no boundary`);
+  return extentOf(boundary);
+}
+
+function extentOf(outlines: Int32Array[]): Rect {
+  const extent = { x0: Infinity, y0: Infinity, x1: -Infinity, y1: -Infinity };
+  for (const points of outlines) {
+    for (let i = 0; i < points.length; i += 2) {
+      extent.x0 = Math.min(extent.x0, points[i]);
+      extent.y0 = Math.min(extent.y0, points[i + 1]);
+      extent.x1 = Math.max(extent.x1, points[i]);
+      extent.y1 = Math.max(extent.y1, points[i + 1]);
+    }
+  }
+  return extent;
 }
 
 /** The width of a space in sites, or null if it does not fit a row. */
@@ -313,25 +348,19 @@ function sitesOf({ x0, y0, x1, y1 }: Rect, { site }: Tech, nmPerUnit: number): n
 }
 
 /** The rectangles of one layer, after applying the tech file's rules for it. */
-function layerRects(polygons: GdsPolygon[], tech: Tech, layer: number, nmPerUnit: number): Rect[] {
+function layerRects(outlines: Outlines, tech: Tech, layer: number, nmPerUnit: number): Rect[] {
   const { gds, keepInside, cutBy } = tech.layers[layer];
-  const shapes = outlines(polygons, gds);
+  const shapes = on(outlines, gds);
   if (shapes.length === 0) return [];
   return toRects({
     shapes,
-    keep: keepInside && grown(polygons, keepInside, nmPerUnit),
-    cut: cutBy && grown(polygons, cutBy, nmPerUnit),
+    keep: keepInside && grown(outlines, keepInside, nmPerUnit),
+    cut: cutBy && grown(outlines, cutBy, nmPerUnit),
   });
 }
 
-function outlines(polygons: GdsPolygon[], [layer, datatype]: GdsLayer): Int32Array[] {
-  return polygons
-    .filter((polygon) => polygon.layer === layer && polygon.datatype === datatype)
-    .map(({ points }) => points);
-}
-
-function grown(polygons: GdsPolygon[], { gds, growX = 0 }: LayerRule, nmPerUnit: number) {
-  const shapes = outlines(polygons, gds);
+function grown(outlines: Outlines, { gds, growX = 0 }: LayerRule, nmPerUnit: number) {
+  const shapes = on(outlines, gds);
   const grow = Math.round(growX / nmPerUnit);
   if (grow === 0) return shapes;
   return toRects({ shapes }).map(({ x0, y0, x1, y1 }) => {

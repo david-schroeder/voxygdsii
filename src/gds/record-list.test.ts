@@ -1,0 +1,36 @@
+import { expect, test } from "vitest";
+
+import { RecordList } from "./record-list";
+
+test("keeps records of any size whole and in order", () => {
+  const list = new RecordList();
+  let expected = 0;
+  for (let i = 0; i < 40_000; i++) {
+    // Mostly small ones, and some that are longer than a chunk.
+    const size = i % 9_000 === 8_999 ? 100_000 : 1 + (i % 11);
+    const start = list.reserve(1 + size);
+    list.current[start] = size;
+    list.current.fill(i, start + 1, start + 1 + size);
+    expected += 1 + size;
+  }
+  expect(list.length).toBe(expected);
+  let record = 0;
+  let length = 0;
+  for (const chunk of list.chunks()) {
+    length += chunk.length;
+    for (let i = 0; i < chunk.length; i += 1 + chunk[i]) {
+      const numbers = chunk.subarray(i + 1, i + 1 + chunk[i]);
+      expect([numbers[0], numbers[numbers.length - 1]]).toEqual([record, record]);
+      record++;
+    }
+  }
+  expect([record, length]).toEqual([40_000, expected]);
+});
+
+test("adds records that need more room than there is", () => {
+  const list = new RecordList();
+  for (let i = 0; i < 20; i++) list.append([i, i, i]);
+  expect([...list.chunks()].flatMap((chunk) => [...chunk])).toEqual(
+    Array.from({ length: 60 }, (_, i) => Math.floor(i / 3)),
+  );
+});

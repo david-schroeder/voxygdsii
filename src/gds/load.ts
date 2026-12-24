@@ -1,4 +1,4 @@
-import { parseGds, type GdsFile } from "./parse";
+import { GdsParser, type GdsFile } from "./parse";
 
 /** Loads a GDSII file, which can be gzipped. Those on the server always are. */
 export async function loadGds(source: string | File): Promise<GdsFile> {
@@ -11,7 +11,14 @@ export async function loadGds(source: string | File): Promise<GdsFile> {
   return read(response.body, true);
 }
 
+/** Reads the file while it is coming in, because large ones don't fit in memory. */
 async function read(stream: ReadableStream<Uint8Array<ArrayBuffer>>, isZipped: boolean) {
   const bytes = isZipped ? stream.pipeThrough(new DecompressionStream("gzip")) : stream;
-  return parseGds(await new Response(bytes).arrayBuffer());
+  const reader = bytes.getReader();
+  const parser = new GdsParser();
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) return parser.finish();
+    parser.push(value);
+  }
 }

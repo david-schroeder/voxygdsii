@@ -9,7 +9,7 @@ import { CELL_BYTES, columnsOf, GROUP_SIZE, packCells, type CellLibrary } from "
 
 const [asap7, sg13g2] = PDKS.map(({ cells, tech }) => {
   const file = gunzipSync(readFileSync(`public${cells}`));
-  return packCells(parseGds(new Uint8Array(file).buffer), tech);
+  return packCells(parseGds(file), tech);
 });
 
 /** Reads a cell back the way the shader does. Lengths are in nm. */

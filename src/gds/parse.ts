@@ -1,31 +1,42 @@
-/** A closed outline as x, y pairs in grid units. The first point is not repeated. */
-export interface GdsPolygon {
-  layer: number;
-  datatype: number;
-  points: Int32Array;
+import { RecordList } from "./record-list";
+
+/**
+ * What a cell draws on one layer, in grid units. This is by far the largest part of a flat
+ * design, so it is kept as plain numbers.
+ */
+export interface Shapes {
+  count: number;
+  /** x0, y0, x1, y1. Most shapes are rectangles, including the segments of paths. */
+  rects: RecordList;
+  /** All others: how many numbers follow, and x, y of each corner. */
+  outlines: RecordList;
 }
 
-/** A cell placed inside another one: once, or as a grid. */
-export interface GdsReference {
-  name: string;
-  /** Mirrored upside down. This happens before the rotation. */
+/** Cells that are placed inside another one. */
+export interface References {
+  /** Index into `GdsFile.names` and orientation as one number, x, y. */
+  single: RecordList;
+  /**
+   * Grids of cells: the same three numbers, columns, rows, and how far the grid reaches: x and
+   * y after all columns, x and y after all rows.
+   */
+  grids: RecordList;
+}
+
+export const SINGLE_NUMBERS = 3;
+export const GRID_NUMBERS = 9;
+
+/** How a cell is turned. It is mirrored upside down before the rotation. */
+export interface Orientation {
   mirrored: boolean;
-  /** Counterclockwise, in degrees. */
-  angle: number;
-  scale: number;
-  x: number;
-  y: number;
-  columns: number;
-  rows: number;
-  /** From one column to the next, and from one row to the next. */
-  columnStep: [x: number, y: number];
-  rowStep: [x: number, y: number];
+  /** Counterclockwise, in steps of 90°. */
+  quarterTurns: number;
 }
 
 export interface GdsCell {
-  /** Includes the paths, as one rectangle per segment. */
-  polygons: GdsPolygon[];
-  references: GdsReference[];
+  /** By layer. `layerKey` gives the key. */
+  shapes: Map<number, Shapes>;
+  references: References;
   /** Number of paths that are missing, because they are diagonal or have round ends. */
   skippedPaths: number;
 }
@@ -34,14 +45,25 @@ export interface GdsFile {
   /** Size of one grid unit in nm. */
   nmPerUnit: number;
   cells: Map<string, GdsCell>;
+  /** Of all cells that are placed. They can be missing in the file. */
+  names: string[];
 }
 
-/** A path that is being read. */
-interface Path {
-  width: number;
-  type: number;
-  /** How far the path reaches beyond its first and last point, for type 4. */
-  extensions: [begin: number, end: number];
+/** GDSII layer number and datatype as one number. */
+export function layerKey(layer: number, datatype: number): number {
+  return layer * 0x10000 + datatype;
+}
+
+// The first number of a reference, from the lowest bit: quarter turns, whether it is mirrored,
+// whether it is at an odd angle or scaled, and the index of the name.
+const MIRRORED = 4;
+const ODD = 8;
+const NAME_SHIFT = 4;
+
+/** Takes the first number of a reference apart. The orientation is null if it is an odd one. */
+export function unpackReference(bits: number): { name: number; orientation: Orientation | null } {
+  const orientation = { mirrored: (bits & MIRRORED) !== 0, quarterTurns: bits & 3 };
+  return { name: bits >>> NAME_SHIFT, orientation: (bits & ODD) !== 0 ? null : orientation };
 }
 
 // Record type and data type, as they appear in the file.
@@ -69,150 +91,337 @@ const BOX = 0x2d00;
 const BOXTYPE = 0x2e02;
 const ENDLIB = 0x0400;
 
-/** How files in the newer OASIS format start. */
-const OASIS = "%SEMI-OASIS";
+/** Files in the newer OASIS format start with "%SEMI-OASIS". */
+const OASIS = [0x25, 0x53, 0x45, 0x4d];
+const LONGEST_RECORD = 0xffff;
 
-/** Reads all cells with their polygons, paths and references to other cells. Skips labels. */
-export function parseGds(buffer: ArrayBuffer): GdsFile {
-  const view = new DataView(buffer);
-  const decoder = new TextDecoder();
-  const readText = (start: number, end: number) =>
-    decoder.decode(new Uint8Array(buffer, start, end - start)).replace(/\0+$/, "");
-  if (readText(0, Math.min(OASIS.length, view.byteLength)) === OASIS) {
-    throw new Error("OASIS files are not supported yet. Convert it to GDSII first");
+/** What is being read. The others, such as labels, are skipped. */
+type Element = "other" | "outline" | "path" | "reference";
+
+/**
+ * Reads all cells with their polygons, paths and references to other cells. Takes the file in
+ * pieces of any size, so that it doesn't have to be in memory as a whole.
+ */
+export class GdsParser {
+  private readonly cells: GdsFile["cells"] = new Map();
+  private readonly names = new NameTable();
+  private nmPerUnit = 0;
+  private cell = emptyCell();
+  /** The start of a record that goes on in the next piece. */
+  private readonly rest = new Uint8Array(LONGEST_RECORD);
+  private restLength = 0;
+  private hasStarted = false;
+  private hasEnded = false;
+
+  // The element that is being read.
+  private element: Element = "other";
+  private layer = 0;
+  private datatype = 0;
+  private points = new Int32Array(64);
+  private pointNumbers = 0;
+  private width = 0;
+  private pathType = 0;
+  private readonly extensions: [begin: number, end: number] = [0, 0];
+  private name = 0;
+  private mirrored = false;
+  private angle = 0;
+  private scale = 1;
+  private columns = 1;
+  private rows = 1;
+
+  push(piece: Uint8Array): void {
+    let bytes = piece;
+    // Complete the record that began in the last piece: first its length, then all of it.
+    while (this.restLength > 0 && bytes.length > 0) {
+      const known = this.restLength >= 4 ? (this.rest[0] << 8) | this.rest[1] : 4;
+      const taken = bytes.subarray(0, Math.max(known - this.restLength, 0));
+      this.rest.set(taken, this.restLength);
+      this.restLength += taken.length;
+      bytes = bytes.subarray(taken.length);
+      if (this.restLength < 4) return;
+      const done = this.read(this.rest.subarray(0, this.restLength));
+      if (done > 0) this.restLength = 0;
+    }
+    if (bytes.length === 0) return;
+    const done = this.read(bytes);
+    if (this.hasEnded) return;
+    this.rest.set(bytes.subarray(done));
+    this.restLength = bytes.length - done;
   }
-  if (view.byteLength < 4 || view.getUint16(2) !== HEADER) {
-    throw new Error("This is not a GDSII file");
+
+  finish(): GdsFile {
+    if (!this.hasStarted) throw new Error("This is not a GDSII file");
+    if (!this.hasEnded) throw new Error("The GDS file is cut off");
+    if (!this.nmPerUnit) throw new Error("The GDS file does not state its units");
+    return { nmPerUnit: this.nmPerUnit, cells: this.cells, names: this.names.names };
   }
-  const cells: GdsFile["cells"] = new Map();
-  let nmPerUnit = 0;
-  let cell: GdsCell = { polygons: [], references: [], skippedPaths: 0 };
-  // The element that is being read. Paths use both `polygon` and `path`.
-  let polygon: GdsPolygon | null = null;
-  let path: Path | null = null;
-  let reference: GdsReference | null = null;
 
-  for (let offset = 0; offset + 4 <= view.byteLength;) {
-    const length = view.getUint16(offset);
-    const record = view.getUint16(offset + 2);
-    const start = offset + 4;
-    const end = offset + length;
-    if (length < 4 || end > view.byteLength) throw new Error("The GDS file is damaged");
-    offset = end;
+  /** Reads all complete records and returns how many bytes that were. */
+  private read(bytes: Uint8Array): number {
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    let offset = 0;
+    while (!this.hasEnded && offset + 4 <= bytes.length) {
+      const length = view.getUint16(offset);
+      const record = view.getUint16(offset + 2);
+      if (!this.hasStarted) this.checkStart(bytes, record);
+      if (length < 4) throw new Error("The GDS file is damaged");
+      if (offset + length > bytes.length) break;
+      this.readRecord(record, bytes, view, offset + 4, offset + length);
+      offset += length;
+    }
+    return offset;
+  }
 
+  private checkStart(bytes: Uint8Array, record: number): void {
+    if (OASIS.every((byte, i) => bytes[i] === byte)) {
+      throw new Error("OASIS files are not supported yet. Convert it to GDSII first");
+    }
+    if (record !== HEADER) throw new Error("This is not a GDSII file");
+    this.hasStarted = true;
+  }
+
+  private readRecord(
+    record: number,
+    bytes: Uint8Array,
+    view: DataView,
+    start: number,
+    end: number,
+  ): void {
     switch (record) {
       case UNITS:
-        nmPerUnit = readReal(view, start + 8) * 1e9;
+        this.nmPerUnit = readReal(view, start + 8) * 1e9;
         break;
       case STRNAME:
-        cell = { polygons: [], references: [], skippedPaths: 0 };
-        cells.set(readText(start, end), cell);
+        this.cell = emptyCell();
+        this.cells.set(readText(bytes, start, end), this.cell);
         break;
       case BOUNDARY:
       case BOX:
-        polygon = { layer: 0, datatype: 0, points: new Int32Array() };
+        this.begin("outline");
         break;
       case PATH:
-        polygon = { layer: 0, datatype: 0, points: new Int32Array() };
-        path = { width: 0, type: 0, extensions: [0, 0] };
+        this.begin("path");
         break;
       case SREF:
       case AREF:
-        reference = {
-          ...{ name: "", mirrored: false, angle: 0, scale: 1, x: 0, y: 0, columns: 1, rows: 1 },
-          ...{ columnStep: [0, 0], rowStep: [0, 0] },
-        };
+        this.begin("reference");
         break;
       case SNAME:
-        if (reference) reference.name = readText(start, end);
+        this.name = this.names.indexOf(bytes, start, end);
         break;
       case COLROW:
-        if (reference) reference.columns = view.getInt16(start);
-        if (reference) reference.rows = view.getInt16(start + 2);
+        this.columns = view.getInt16(start);
+        this.rows = view.getInt16(start + 2);
         break;
       case STRANS:
-        if (reference) reference.mirrored = (view.getUint8(start) & 0x80) !== 0;
+        this.mirrored = (bytes[start] & 0x80) !== 0;
         break;
       case MAG:
-        if (reference) reference.scale = readReal(view, start);
+        this.scale = readReal(view, start);
         break;
       case ANGLE:
-        if (reference) reference.angle = readReal(view, start);
+        this.angle = readReal(view, start);
         break;
       case WIDTH:
-        if (path) path.width = view.getInt32(start);
+        this.width = view.getInt32(start);
         break;
       case PATHTYPE:
-        if (path) path.type = view.getInt16(start);
+        this.pathType = view.getInt16(start);
         break;
       case BGNEXTN:
-        if (path) path.extensions[0] = view.getInt32(start);
+        this.extensions[0] = view.getInt32(start);
         break;
       case ENDEXTN:
-        if (path) path.extensions[1] = view.getInt32(start);
+        this.extensions[1] = view.getInt32(start);
         break;
       case LAYER:
-        if (polygon) polygon.layer = view.getInt16(start);
+        this.layer = view.getInt16(start);
         break;
       case DATATYPE:
       case BOXTYPE:
-        if (polygon) polygon.datatype = view.getInt16(start);
+        this.datatype = view.getInt16(start);
         break;
-      case XY: {
-        const points = new Int32Array((end - start) / 4);
-        for (let i = 0; i < points.length; i++) points[i] = view.getInt32(start + i * 4);
-        // In an outline, the last point repeats the first one.
-        if (polygon) polygon.points = path ? points : points.subarray(0, -2);
-        if (reference) setPosition(reference, points);
+      case XY:
+        this.readPoints(view, start, end);
         break;
-      }
       case ENDEL:
-        if (path && polygon) addPath(cell, polygon, path);
-        else if (polygon) cell.polygons.push(polygon);
-        if (reference) cell.references.push(reference);
-        polygon = null;
-        path = null;
-        reference = null;
+        if (this.element === "outline") this.addOutline();
+        else if (this.element === "path") this.addPath();
+        else if (this.element === "reference") this.addReference();
+        this.element = "other";
         break;
       case ENDLIB:
-        if (!nmPerUnit) throw new Error("The GDS file does not state its units");
-        return { nmPerUnit, cells };
+        this.hasEnded = true;
+        break;
     }
   }
-  throw new Error("The GDS file is cut off");
-}
 
-/** Takes the points of a reference: where it is and, for a grid, where the grid ends. */
-function setPosition(reference: GdsReference, points: Int32Array): void {
-  const [x, y, columnsX = x, columnsY = y, rowsX = x, rowsY = y] = points;
-  const { columns, rows } = reference;
-  Object.assign(reference, { x, y });
-  reference.columnStep = [(columnsX - x) / columns, (columnsY - y) / columns];
-  reference.rowStep = [(rowsX - x) / rows, (rowsY - y) / rows];
-}
-
-/** Adds a path to a cell as one rectangle per segment. */
-function addPath(cell: GdsCell, { layer, datatype, points }: GdsPolygon, path: Path): void {
-  const half = path.width / 2;
-  const last = points.length - 4;
-  const [begin, end] = path.type === 4 ? path.extensions : path.type === 2 ? [half, half] : [0, 0];
-  const rectangles: Int32Array[] = [];
-  let supported = path.type !== 1 && path.width > 0;
-  for (let i = 0; i <= last; i += 2) {
-    const [x0, y0, x1, y1] = points.subarray(i, i + 4);
-    if (x0 !== x1 && y0 !== y1) supported = false;
-    // Segments that meet in a corner overlap there.
-    const before = i === 0 ? begin : half;
-    const after = i === last ? end : half;
-    const [dx, dy] = [Math.sign(x1 - x0), Math.sign(y1 - y0)];
-    const xs = [x0 - dx * before - Math.abs(dy) * half, x1 + dx * after + Math.abs(dy) * half];
-    const ys = [y0 - dy * before - Math.abs(dx) * half, y1 + dy * after + Math.abs(dx) * half];
-    const [left, right] = xs.sort((a, b) => a - b);
-    const [bottom, top] = ys.sort((a, b) => a - b);
-    rectangles.push(Int32Array.of(left, bottom, right, bottom, right, top, left, top));
+  private begin(element: Element): void {
+    this.element = element;
+    this.pointNumbers = 0;
+    this.layer = 0;
+    this.datatype = 0;
+    this.width = 0;
+    this.pathType = 0;
+    this.extensions.fill(0);
+    this.mirrored = false;
+    this.angle = 0;
+    this.scale = 1;
+    this.columns = 1;
+    this.rows = 1;
   }
-  if (supported) rectangles.forEach((points) => cell.polygons.push({ layer, datatype, points }));
-  else cell.skippedPaths++;
+
+  /** Some tools spread the points of large polygons over several records. */
+  private readPoints(view: DataView, start: number, end: number): void {
+    if (this.element === "other") return;
+    const count = (end - start) >> 2;
+    if (this.pointNumbers + count > this.points.length) {
+      const larger = new Int32Array((this.pointNumbers + count) * 2);
+      larger.set(this.points);
+      this.points = larger;
+    }
+    for (let i = 0; i < count; i++) {
+      this.points[this.pointNumbers + i] = view.getInt32(start + i * 4);
+    }
+    this.pointNumbers += count;
+  }
+
+  private shapes(): Shapes {
+    const key = layerKey(this.layer, this.datatype);
+    let shapes = this.cell.shapes.get(key);
+    if (!shapes) {
+      shapes = { count: 0, rects: new RecordList(), outlines: new RecordList() };
+      this.cell.shapes.set(key, shapes);
+    }
+    shapes.count++;
+    return shapes;
+  }
+
+  private addRect(x0: number, y0: number, x1: number, y1: number): void {
+    const { rects } = this.shapes();
+    const at = rects.reserve(4);
+    rects.current[at] = x0;
+    rects.current[at + 1] = y0;
+    rects.current[at + 2] = x1;
+    rects.current[at + 3] = y1;
+  }
+
+  private addOutline(): void {
+    const { points } = this;
+    // The last point repeats the first one.
+    const numbers = this.pointNumbers - 2;
+    if (numbers === 8) {
+      const [ax, ay, bx, by, cx, cy, dx, dy] = points;
+      const isRect =
+        (ay === by && bx === cx && cy === dy && dx === ax) ||
+        (ax === bx && by === cy && cx === dx && dy === ay);
+      if (isRect && ax !== cx && ay !== cy) {
+        this.addRect(Math.min(ax, cx), Math.min(ay, cy), Math.max(ax, cx), Math.max(ay, cy));
+        return;
+      }
+    }
+    if (numbers <= 0) return;
+    const { outlines } = this.shapes();
+    const at = outlines.reserve(1 + numbers);
+    outlines.current[at] = numbers;
+    outlines.current.set(points.subarray(0, numbers), at + 1);
+  }
+
+  /** Adds a path as one rectangle per segment. */
+  private addPath(): void {
+    const { points, width, pathType, extensions } = this;
+    const half = width / 2;
+    const last = this.pointNumbers - 4;
+    let supported = pathType !== 1 && width > 0;
+    for (let i = 0; i <= last; i += 2) {
+      if (points[i] !== points[i + 2] && points[i + 1] !== points[i + 3]) supported = false;
+    }
+    if (!supported) {
+      this.cell.skippedPaths++;
+      return;
+    }
+    const [begin, end] = pathType === 4 ? extensions : pathType === 2 ? [half, half] : [0, 0];
+    for (let i = 0; i <= last; i += 2) {
+      const [x0, y0, x1, y1] = points.subarray(i, i + 4);
+      // Segments that meet in a corner overlap there.
+      const before = i === 0 ? begin : half;
+      const after = i === last ? end : half;
+      const [dx, dy] = [Math.sign(x1 - x0), Math.sign(y1 - y0)];
+      const xs = [x0 - dx * before - Math.abs(dy) * half, x1 + dx * after + Math.abs(dy) * half];
+      const ys = [y0 - dy * before - Math.abs(dx) * half, y1 + dy * after + Math.abs(dx) * half];
+      this.addRect(Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys));
+    }
+  }
+
+  private addReference(): void {
+    const { angle, scale, points, columns, rows } = this;
+    const quarterTurns = Math.round(angle / 90);
+    const isOdd = Math.abs(angle - quarterTurns * 90) > 1e-6 || Math.abs(scale - 1) > 1e-9;
+    const bits =
+      (this.name << NAME_SHIFT) |
+      (isOdd ? ODD : 0) |
+      (this.mirrored ? MIRRORED : 0) |
+      (((quarterTurns % 4) + 4) % 4);
+    const [x, y] = points;
+    if (columns === 1 && rows === 1) {
+      const { single } = this.cell.references;
+      const at = single.reserve(SINGLE_NUMBERS);
+      single.current[at] = bits;
+      single.current[at + 1] = x;
+      single.current[at + 2] = y;
+      return;
+    }
+    const { grids } = this.cell.references;
+    const reach = [points[2] - x, points[3] - y, points[4] - x, points[5] - y];
+    grids.append([bits, x, y, columns, rows, ...reach]);
+  }
+}
+
+/** Reads a file that is in memory. */
+export function parseGds(bytes: Uint8Array): GdsFile {
+  const parser = new GdsParser();
+  parser.push(bytes);
+  return parser.finish();
+}
+
+function emptyCell(): GdsCell {
+  const references = { single: new RecordList(), grids: new RecordList() };
+  return { shapes: new Map(), references, skippedPaths: 0 };
+}
+
+const decoder = new TextDecoder();
+
+/** Names can be padded with a zero. */
+function readText(bytes: Uint8Array, start: number, end: number): string {
+  let last = end;
+  while (last > start && bytes[last - 1] === 0) last--;
+  return decoder.decode(bytes.slice(start, last));
+}
+
+/** Numbers the names of placed cells. The same few names come millions of times. */
+class NameTable {
+  readonly names: string[] = [];
+  private readonly bytes: Uint8Array[] = [];
+  /** The names with the same hash. */
+  private readonly byHash = new Map<number, number[]>();
+
+  indexOf(bytes: Uint8Array, start: number, end: number): number {
+    let hash = end - start;
+    for (let i = start; i < end; i++) hash = (Math.imul(hash, 31) + bytes[i]) | 0;
+    let candidates = this.byHash.get(hash);
+    if (!candidates) this.byHash.set(hash, (candidates = []));
+    for (const index of candidates) if (this.isEqual(index, bytes, start, end)) return index;
+    candidates.push(this.names.length);
+    this.bytes.push(bytes.slice(start, end));
+    return this.names.push(readText(bytes, start, end)) - 1;
+  }
+
+  private isEqual(index: number, bytes: Uint8Array, start: number, end: number): boolean {
+    const known = this.bytes[index];
+    if (known.length !== end - start) return false;
+    for (let i = 0; i < known.length; i++) if (known[i] !== bytes[start + i]) return false;
+    return true;
+  }
 }
 
 /** Reads GDS's own floating point format: sign, base-16 exponent, 56-bit fraction. */
