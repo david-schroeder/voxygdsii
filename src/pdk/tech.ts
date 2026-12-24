@@ -32,6 +32,8 @@ export const MAX_OFFSETS = 16;
 export interface TechLayer {
   name: string;
   gds: GdsLayer;
+  /** Metal fill is often drawn separately, to tell it from what the circuit needs. */
+  fill?: GdsLayer;
   bottom: number;
   thickness: number;
   /** As `#rrggbb`. */
@@ -112,8 +114,9 @@ export function parseTech(json: unknown): Tech {
 
 function checkLayer(layer: Json, where: string) {
   const required = ["name", "gds", "bottom", "thickness", "color", "material", "source"];
-  onlyKeys(layer, [...required, "keepInside", "cutBy", "tracks"], where);
+  onlyKeys(layer, [...required, "fill", "keepInside", "cutBy", "tracks"], where);
   gdsLayer(layer, "gds", where);
+  if (layer.fill !== undefined) gdsLayer(layer, "fill", where);
   number(layer, "bottom", where);
   if (number(layer, "thickness", where) <= 0) {
     throw new Error(`${where}: thickness must be positive`);

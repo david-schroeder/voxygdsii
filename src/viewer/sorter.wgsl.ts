@@ -3,6 +3,19 @@ export const BLOCK_SIZE = 256;
 /** Workgroups along x. Longer lists continue along y, because WebGPU limits both. */
 export const DISPATCH_WIDTH = 16384;
 
+/** Reads bits of a 64-bit number, like `bitsOf` in `loose-layers.ts`. */
+export const BITS_OF = /* wgsl */ `
+fn bitsOf(value: vec2u, first: u32, count: u32) -> u32 {
+  var bits = value.x;
+  if (first >= 32) {
+    bits = value.y >> (first - 32);
+  } else if (first > 0) {
+    bits = (value.x >> first) | (value.y << (32 - first));
+  }
+  return select(bits & ((1u << (count & 31)) - 1), bits, count >= 32);
+}
+`;
+
 const BLOCK_INDEX = /* wgsl */ `
 fn blockIndex(workgroup: vec3u) -> u32 { return workgroup.y * ${DISPATCH_WIDTH} + workgroup.x; }
 `;
@@ -17,7 +30,7 @@ struct Size { count: u32 }
 @group(0) @binding(0) var<uniform> size: Size;
 @group(0) @binding(1) var<storage, read_write> values: array<${type}>;
 @group(0) @binding(2) var<storage, read_write> blocks: array<${type}>;
-
+${BLOCK_INDEX}
 var<workgroup> sums: array<array<${type}, ${BLOCK_SIZE}>, 2>;
 
 fn combine(a: ${type}, b: ${type}) -> ${type} { ${combine} }
@@ -37,19 +50,23 @@ fn runningTotal(i: u32) -> ${type} {
 
 @compute @workgroup_size(${BLOCK_SIZE})
 fn up(@builtin(local_invocation_index) i: u32, @builtin(workgroup_id) workgroup: vec3u) {
-  let at = workgroup.x * ${BLOCK_SIZE} + i;
+  let block = blockIndex(workgroup);
+  if (block * ${BLOCK_SIZE} >= size.count) { return; }
+  let at = block * ${BLOCK_SIZE} + i;
   var value = ${zero};
   if (at < size.count) { value = values[at]; }
   sums[0][i] = value;
   workgroupBarrier();
   let total = runningTotal(i);
-  if (i == ${BLOCK_SIZE - 1}) { blocks[workgroup.x] = total; }
+  if (i == ${BLOCK_SIZE - 1}) { blocks[block] = total; }
 }
 
 @compute @workgroup_size(${BLOCK_SIZE})
 fn down(@builtin(local_invocation_index) i: u32, @builtin(workgroup_id) workgroup: vec3u) {
-  let at = workgroup.x * ${BLOCK_SIZE} + i;
-  var value = blocks[workgroup.x];
+  let block = blockIndex(workgroup);
+  if (block * ${BLOCK_SIZE} >= size.count) { return; }
+  let at = block * ${BLOCK_SIZE} + i;
+  var value = blocks[block];
   if (i > 0) {
     value = ${zero};
     if (at - 1 < size.count) { value = values[at - 1]; }
@@ -153,45 +170,56 @@ fn findRows(@builtin(local_invocation_index) i: u32, @builtin(workgroup_id) work
 
 /**
  * Turns the sorted shapes of a layer into wires, by merging those that touch or overlap, and
- * finds out where each track starts in the list of wires.
+ * finds out where each track starts in the list of wires. `PackedWires` describes the shapes.
  *
  * A shape begins a new wire if it starts after the end of all shapes before it on its track.
  * How far those reach is a running maximum, and the number of a wire is a running total.
+ *
+ * Runs are merged if the next one goes on at the same step. If a run overlaps anything else, the
+ * result can't hold both, so this notes the tracks where that happens.
  */
 export const MERGE_SHADER = /* wgsl */ `
-struct Sizes { count: u32, blocks: u32, tracks: u32, lengthBits: u32, startBits: u32 }
+struct Sizes {
+  count: u32,
+  blocks: u32,
+  tracks: u32,
+  lengthBits: u32,
+  startBits: u32,
+  // What runs repeat.
+  repeatLength: u32,
+  repeatStep: u32,
+}
 @group(0) @binding(0) var<uniform> sizes: Sizes;
 @group(0) @binding(1) var<storage, read> sorted: array<vec2u>;
 // Per block: how far the shapes before it reach. See Reach.
 @group(0) @binding(2) var<storage, read_write> reaches: array<vec2u>;
 // Per block: how many wires begin before it.
 @group(0) @binding(3) var<storage, read_write> begun: array<u32>;
-@group(0) @binding(4) var<storage, read_write> wires: array<vec2u>;
+// Per wire: its start and end. The highest bit of the start is set unless all of it is fill,
+// and that of the end if it is a run.
+@group(0) @binding(4) var<storage, read_write> wires: array<atomic<u32>>;
 @group(0) @binding(5) var<storage, read_write> starts: array<u32>;
+// One bit per track, for those where a run overlaps something else.
+@group(0) @binding(6) var<storage, read_write> conflicts: array<atomic<u32>>;
 ${BLOCK_INDEX}
-// Bits of a 64-bit number.
-fn bitsOf(value: vec2u, first: u32, count: u32) -> u32 {
-  var bits = value.x;
-  if (first >= 32) {
-    bits = value.y >> (first - 32);
-  } else if (first > 0) {
-    bits = (value.x >> first) | (value.y << (32 - first));
-  }
-  return select(bits & ((1u << (count & 31)) - 1), bits, count >= 32);
-}
-
-struct Shape { track: u32, start: u32, end: u32 }
+${BITS_OF}
+struct Shape { track: u32, start: u32, end: u32, isFill: bool, isRun: bool }
 
 fn shapeAt(at: u32) -> Shape {
-  let start = bitsOf(sorted[at], sizes.lengthBits, sizes.startBits);
-  let trackBits = 64 - sizes.lengthBits - sizes.startBits;
-  let track = bitsOf(sorted[at], sizes.lengthBits + sizes.startBits, trackBits);
-  return Shape(track, start, start + bitsOf(sorted[at], 0, sizes.lengthBits));
+  let firstStart = 2 + sizes.lengthBits;
+  let firstTrack = firstStart + sizes.startBits;
+  let value = sorted[at];
+  let start = bitsOf(value, firstStart, sizes.startBits);
+  return Shape(bitsOf(value, firstTrack, 64 - firstTrack), start,
+               start + bitsOf(value, 2, sizes.lengthBits), (value.x & 1) != 0,
+               (value.x & 2) != 0);
 }
 
-// How far shapes reach: the number of the last track + 1, and the furthest end on it. Zero
-// means that there are none.
-fn reachOf(shape: Shape) -> vec2u { return vec2u(shape.track + 1, shape.end); }
+// How far shapes reach: the number of the last track + 1, and the furthest end on it * 2, plus 1
+// if that belongs to a run. Zero means that there are none.
+fn reachOf(shape: Shape) -> vec2u {
+  return vec2u(shape.track + 1, shape.end * 2 + select(0u, 1u, shape.isRun));
+}
 
 fn furthest(a: vec2u, b: vec2u) -> vec2u {
   if (a.x != b.x) { return select(a, b, b.x > a.x); }
@@ -199,7 +227,27 @@ fn furthest(a: vec2u, b: vec2u) -> vec2u {
 }
 
 fn beginsWire(shape: Shape, before: vec2u) -> bool {
-  return before.x != shape.track + 1 || shape.start > before.y;
+  if (before.x != shape.track + 1) { return true; }
+  let end = before.y / 2;
+  if (!shape.isRun && !isRun(before)) { return shape.start > end; }
+  // Runs go on after a gap, if the step is right.
+  let gap = sizes.repeatStep - sizes.repeatLength;
+  return shape.start >= end && !(shape.start <= end + gap && isInStep(shape, before));
+}
+
+fn isRun(before: vec2u) -> bool { return before.y % 2 == 1; }
+
+// Whether two runs have their shapes in the same places. The second one must not start later
+// than one step after the end of the first.
+fn isInStep(shape: Shape, before: vec2u) -> bool {
+  if (!shape.isRun || !isRun(before)) { return false; }
+  let distance = before.y / 2 + sizes.repeatStep - sizes.repeatLength - shape.start;
+  return distance % sizes.repeatStep == 0;
+}
+
+// Whether a shape overlaps the ones before it, but can't be merged with them.
+fn isConflict(shape: Shape, before: vec2u) -> bool {
+  return !beginsWire(shape, before) && (shape.isRun || isRun(before)) && !isInStep(shape, before);
 }
 
 var<workgroup> reach: array<array<vec2u, ${BLOCK_SIZE}>, 2>;
@@ -262,7 +310,13 @@ fn countWires(@builtin(local_invocation_index) i: u32, @builtin(workgroup_id) wo
   if (block >= sizes.blocks) { return; }
   let before = reachBefore(i, block);
   let at = block * ${BLOCK_SIZE} + i;
-  if (at < sizes.count && beginsWire(shapeAt(at), before)) { atomicAdd(&total, 1); }
+  if (at < sizes.count) {
+    let shape = shapeAt(at);
+    if (beginsWire(shape, before)) { atomicAdd(&total, 1); }
+    if (isConflict(shape, before)) {
+      atomicOr(&conflicts[shape.track / 32], 1u << (shape.track % 32));
+    }
+  }
   workgroupBarrier();
   if (i == 0) { begun[block] = atomicLoad(&total); }
 }
@@ -285,15 +339,125 @@ fn writeWires(@builtin(local_invocation_index) i: u32, @builtin(workgroup_id) wo
   if (at >= sizes.count) { return; }
 
   if (isFirst) {
-    wires[wire].x = shape.start;
+    atomicOr(&wires[wire * 2], shape.start);
     // The first wire of a track. Tracks without wires start where the next one does.
     for (var next = before.x; next <= shape.track; next++) { starts[next] = wire; }
   }
+  if (!shape.isFill) { atomicOr(&wires[wire * 2], 0x80000000); }
   let after = furthest(before, reachOf(shape));
   let isLast = at == sizes.count - 1;
-  if (isLast || beginsWire(shapeAt(at + 1), after)) { wires[wire].y = after.y; }
+  if (isLast || beginsWire(shapeAt(at + 1), after)) {
+    atomicOr(&wires[wire * 2 + 1], (after.y / 2) | (after.y << 31));
+  }
   if (isLast) {
     for (var next = shape.track + 1; next <= sizes.tracks; next++) { starts[next] = wire + 1; }
   }
+}
+`;
+
+/**
+ * Puts the pieces of boxes in the order of their sorted keys, and finds out where each row of
+ * bins starts. `PackedBoxes` describes both.
+ */
+export const GATHER_SHADER = /* wgsl */ `
+struct Sizes { count: u32, blocks: u32, rows: u32, indexBits: u32, columnBits: u32 }
+@group(0) @binding(0) var<uniform> sizes: Sizes;
+@group(0) @binding(1) var<storage, read> keys: array<vec2u>;
+@group(0) @binding(2) var<storage, read> pieces: array<vec2u>;
+@group(0) @binding(3) var<storage, read_write> gathered: array<vec2u>;
+@group(0) @binding(4) var<storage, read_write> starts: array<u32>;
+${BLOCK_INDEX}
+${BITS_OF}
+fn rowOf(key: vec2u) -> u32 {
+  let first = sizes.indexBits + sizes.columnBits;
+  return bitsOf(key, first, 64 - first);
+}
+
+@compute @workgroup_size(${BLOCK_SIZE})
+fn gather(@builtin(local_invocation_index) i: u32, @builtin(workgroup_id) workgroup: vec3u) {
+  let at = blockIndex(workgroup) * ${BLOCK_SIZE} + i;
+  if (at >= sizes.count) { return; }
+  gathered[at] = pieces[bitsOf(keys[at], 0, sizes.indexBits)];
+  let row = rowOf(keys[at]);
+  // Rows without pieces start where the next row does.
+  var next = 0u;
+  if (at > 0) { next = rowOf(keys[at - 1]) + 1; }
+  for (; next <= row; next++) { starts[next] = at; }
+  if (at == sizes.count - 1) {
+    for (next = row + 1; next <= sizes.rows; next++) { starts[next] = sizes.count; }
+  }
+}
+`;
+
+/**
+ * Draws a map of a layer, with one bit per bin that tells whether there is anything in it. If
+ * the layer has both wires and boxes, they have separate maps, whose numbers take turns.
+ */
+export const MAP_SHADER = /* wgsl */ `
+struct Grid {
+  count: u32,
+  blocks: u32,
+  // Numbers per row of bins.
+  words: u32,
+  // Bins are 2 ** bits units wide.
+  bits: u32,
+  // How the shapes are packed: the bits before the start or column, and its own number of bits.
+  firstBit: u32,
+  bitCount: u32,
+  // For wires: the axis they run along, and where they are, from the corner of the first bin.
+  along: u32,
+  start: i32,
+  period: i32,
+  width: i32,
+  offsetCount: u32,
+  // How many maps there are. The one for wires comes first.
+  maps: u32,
+  // The lower edges of the tracks in a period.
+  edges: array<vec4i, 4>,
+}
+@group(0) @binding(0) var<uniform> grid: Grid;
+@group(0) @binding(1) var<storage, read> shapes: array<vec2u>;
+@group(0) @binding(2) var<storage, read_write> map: array<atomic<u32>>;
+${BLOCK_INDEX}
+${BITS_OF}
+@compute @workgroup_size(${BLOCK_SIZE})
+fn markWires(@builtin(local_invocation_index) i: u32, @builtin(workgroup_id) workgroup: vec3u) {
+  let at = blockIndex(workgroup) * ${BLOCK_SIZE} + i;
+  if (at >= grid.count) { return; }
+  let shape = shapes[at];
+  let firstTrack = grid.firstBit + grid.bitCount;
+  let track = bitsOf(shape, firstTrack, 64 - firstTrack);
+  let offset = track % grid.offsetCount;
+  let edge = i32(track / grid.offsetCount) * grid.period + grid.edges[offset / 4][offset % 4];
+  let start = grid.start + i32(bitsOf(shape, grid.firstBit, grid.bitCount));
+  let end = start + i32(bitsOf(shape, 2, grid.firstBit - 2));
+
+  var low = vec2i(start, edge);
+  var high = vec2i(end, edge + grid.width) - 1;
+  if (grid.along == 1) {
+    low = low.yx;
+    high = high.yx;
+  }
+  let first = vec2u(low) >> vec2u(grid.bits);
+  let last = vec2u(high) >> vec2u(grid.bits);
+  for (var row = first.y; row <= last.y; row++) {
+    for (var word = first.x / 32; word <= last.x / 32; word++) {
+      var marks = 0xffffffffu;
+      if (word == first.x / 32) { marks &= 0xffffffffu << (first.x % 32); }
+      if (word == last.x / 32) { marks &= 0xffffffffu >> (31 - last.x % 32); }
+      atomicOr(&map[(row * grid.words + word) * grid.maps], marks);
+    }
+  }
+}
+
+@compute @workgroup_size(${BLOCK_SIZE})
+fn markBoxes(@builtin(local_invocation_index) i: u32, @builtin(workgroup_id) workgroup: vec3u) {
+  let at = blockIndex(workgroup) * ${BLOCK_SIZE} + i;
+  if (at >= grid.count) { return; }
+  let column = bitsOf(shapes[at], grid.firstBit, grid.bitCount);
+  let firstRow = grid.firstBit + grid.bitCount;
+  let row = bitsOf(shapes[at], firstRow, 64 - firstRow);
+  let place = (row * grid.words + column / 32) * grid.maps + grid.maps - 1;
+  atomicOr(&map[place], 1u << (column % 32));
 }
 `;

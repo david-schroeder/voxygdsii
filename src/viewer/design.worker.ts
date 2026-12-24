@@ -19,9 +19,16 @@ self.onmessage = async ({ data }: MessageEvent<DesignRequest>) => {
   try {
     const layout = readDesign(await fetchGds(data.url, data.name), data.tech);
     reply = { layout };
-    transfer = [layout.cells.buffer, ...layout.wires.map(({ shapes }) => shapes.buffer)];
+    transfer = [layout.cells.buffer, ...looseBuffers(layout)];
   } catch (error) {
     reply = { error: error instanceof Error ? error.message : String(error) };
   }
   self.postMessage(reply, { transfer });
 };
+
+function looseBuffers({ loose }: Layout): ArrayBuffer[] {
+  return loose.flatMap(({ wires, boxes }) => [
+    ...(wires ? [wires.shapes.buffer] : []),
+    ...(boxes ? [boxes.pieces.buffer, boxes.keys.buffer] : []),
+  ]);
+}

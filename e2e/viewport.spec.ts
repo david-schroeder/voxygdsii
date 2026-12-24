@@ -150,8 +150,8 @@ test("shows a layout, switches layouts and PDKs, loads each file once, rests whe
   await expect(page.getByRole("listitem").filter({ hasText: "LISD" })).toContainText("77 to 104");
   const summary = page.locator("footer");
   await expect(summary).toContainText(hasGcd ? "1,432 cells in 52 rows" : "cells in 10 rows");
-  // The GPU merges the wires. The unit tests get the same number.
-  if (hasGcd) await expect(summary).toContainText("26,969 wires and vias");
+  if (hasGcd) await expect(summary).toContainText("33,861 wires and vias");
+  await expect(summary).not.toContainText("not shown");
   await settle(page);
   await page.evaluate(async () => {
     window.savedFrame = await window.readFrame();

@@ -14,7 +14,10 @@ export const UNMOVED: Placement = { mirrored: false, quarterTurns: 0, x: 0, y: 0
 interface Visitor {
   /** Called for every cell that is placed. Return false to not look inside. */
   enter?: (name: string, placement: Placement) => boolean;
-  polygon: (polygon: GdsPolygon, placement: Placement) => void;
+  /**
+   * Called with what every placed cell draws itself. Copies of a cell pass the same array.
+   */
+  polygons: (polygons: GdsPolygon[], placement: Placement) => void;
   /** Called for everything that can't be placed: odd angles, scaled or missing cells, paths. */
   skip: (count: number) => void;
 }
@@ -23,7 +26,7 @@ interface Visitor {
 export function walk(gds: GdsFile, name: string, visitor: Visitor, placement = UNMOVED): void {
   const cell = gds.cells.get(name);
   if (!cell) return visitor.skip(1);
-  for (const polygon of cell.polygons) visitor.polygon(polygon, placement);
+  if (cell.polygons.length > 0) visitor.polygons(cell.polygons, placement);
   if (cell.skippedPaths) visitor.skip(cell.skippedPaths);
 
   for (const reference of cell.references) {

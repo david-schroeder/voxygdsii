@@ -5,10 +5,8 @@ import { describe, expect, test } from "vitest";
 import { parseGds } from "@/gds/parse";
 import { PDKS } from "@/pdk";
 
-import type { Tracks } from "@/pdk/tech";
-
 import { packCells } from "./cell-library";
-import { LayoutBuilder, randomRows, singleCell, unpackShape, type Layout } from "./layout";
+import { LayoutBuilder, randomRows, singleCell, unpackCell, type Layout } from "./layout";
 
 const libraries = PDKS.map(({ cells, tech }) => {
   const file = gunzipSync(readFileSync(`public${cells}`));
@@ -26,7 +24,6 @@ const rowsOf = ({ cells, rowCount }: Layout) => {
 
 describe("LayoutBuilder", () => {
   const cell = asap7.cells.get(INVERTER)!;
-  const tracks: Tracks = { direction: "vertical", width: 4, period: 20, offsets: [2, 13] };
 
   test("packs cells so that sorting puts them in order", () => {
     const builder = new LayoutBuilder(asap7);
@@ -35,15 +32,13 @@ describe("LayoutBuilder", () => {
     builder.addCell(cell, 0, 0, false, false);
     const layout = builder.finish();
     expect(layout.cellCount).toBe(3);
-    // The shader takes them apart like this.
-    const unpack = (v: number) => [v >>> 14, (v >>> 2) & 0xfff, v & 2, v & 1];
-    expect(rowsOf(layout).map((row) => row.map(unpack))).toEqual([
-      [
-        [0, cell.index, 0, 0],
-        [7, cell.index, 0, 1],
-      ],
+    const at = (site: number, flipX: boolean, flipY: boolean) => ({
+      ...{ site, index: cell.index, flipX, flipY },
+    });
+    expect(rowsOf(layout).map((row) => row.map(unpackCell))).toEqual([
+      [at(0, false, false), at(7, true, false)],
       [],
-      [[200_000, cell.index, 2, 0]],
+      [at(200_000, false, true)],
     ]);
   });
 
@@ -56,46 +51,6 @@ describe("LayoutBuilder", () => {
     expect(max).toEqual([270, 549, 179.6]);
     expect(singleCell(asap7, INVERTER).max).toEqual([162, 279, 179.6]);
     expect(() => singleCell(asap7, "NOPE")).toThrow("no cell called NOPE");
-  });
-
-  test("packs wires relative to the first period and the first site", () => {
-    const builder = new LayoutBuilder(asap7);
-    builder.addCell(cell, 0, 0, false, false);
-    const layer = asap7.tech.layers.findIndex(({ name }) => name === "M3");
-    builder.addWire(layer, tracks, 5, -30, 70);
-    builder.addWire(layer, tracks, 8, 100, 101);
-    const { wires, max } = builder.finish({ x: 15, y: -5 });
-    expect(wires).toHaveLength(1);
-    const [{ origin, trackCount, length, shapes, lengthBits, startBits }] = wires;
-    // Track 5 is the second one of the period that starts at 40.
-    expect({ origin, trackCount, length }).toEqual({
-      ...{ origin: { across: 40 - 15, along: -30 + 5 } },
-      ...{ trackCount: 5, length: 131 },
-    });
-    expect(unpackShape(shapes[0], shapes[1], lengthBits, startBits)).toEqual([1, 0, 100]);
-    expect(unpackShape(shapes[2], shapes[3], lengthBits, startBits)).toEqual([4, 130, 1]);
-    expect(max[1]).toBeCloseTo(279, 6);
-    const { bottom, thickness } = asap7.tech.layers[layer];
-    expect(max[2]).toBe(bottom + thickness);
-  });
-
-  test("splits wires that are too long to pack", () => {
-    const builder = new LayoutBuilder(asap7);
-    builder.addCell(cell, 0, 0, false, false);
-    // These need 31 bits for the start and 21 for the track, which leaves 12.
-    builder.addWire(20, tracks, 2 ** 21 - 1, 2 ** 30, 2 ** 30 + 10_000);
-    builder.addWire(20, tracks, 0, 0, 1);
-    const [{ shapes, lengthBits, startBits }] = builder.finish().wires;
-    expect(lengthBits).toBe(12);
-    const pieces = Array.from({ length: shapes.length / 2 }, (_, i) =>
-      unpackShape(shapes[i * 2], shapes[i * 2 + 1], lengthBits, startBits),
-    );
-    expect(pieces).toEqual([
-      [2 ** 21 - 1, 2 ** 30, 4095],
-      [2 ** 21 - 1, 2 ** 30 + 4095, 4095],
-      [2 ** 21 - 1, 2 ** 30 + 8190, 1810],
-      [0, 0, 1],
-    ]);
   });
 });
 

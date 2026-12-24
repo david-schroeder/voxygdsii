@@ -12,6 +12,7 @@
     {
       "name": "Activ",
       "gds": [1, 0],
+      "fill": [1, 22],
       "bottom": 0,
       "thickness": 400,
       "color": "#00ff00",
@@ -21,6 +22,7 @@
     {
       "name": "GatPoly",
       "gds": [5, 0],
+      "fill": [5, 22],
       "bottom": 400,
       "thickness": 140,
       "color": "#0000ff",
@@ -39,6 +41,7 @@
     {
       "name": "Metal1",
       "gds": [8, 0],
+      "fill": [8, 22],
       "bottom": 1040,
       "thickness": 420,
       "color": "#39bfff",
@@ -62,6 +65,7 @@
     {
       "name": "Metal2",
       "gds": [10, 0],
+      "fill": [10, 22],
       "bottom": 2000,
       "thickness": 490,
       "color": "#ccccd9",
@@ -92,6 +96,7 @@
     {
       "name": "Metal3",
       "gds": [30, 0],
+      "fill": [30, 22],
       "bottom": 3030,
       "thickness": 490,
       "color": "#d80000",
@@ -122,6 +127,7 @@
     {
       "name": "Metal4",
       "gds": [50, 0],
+      "fill": [50, 22],
       "bottom": 4060,
       "thickness": 490,
       "color": "#93e837",
@@ -152,6 +158,7 @@
     {
       "name": "Metal5",
       "gds": [67, 0],
+      "fill": [67, 22],
       "bottom": 5090,
       "thickness": 490,
       "color": "#dcd146",
@@ -200,6 +207,7 @@
     {
       "name": "TopMetal1",
       "gds": [126, 0],
+      "fill": [126, 22],
       "bottom": 6430,
       "thickness": 2000,
       "color": "#ffe6bf",
@@ -230,6 +238,7 @@
     {
       "name": "TopMetal2",
       "gds": [134, 0],
+      "fill": [134, 22],
       "bottom": 11230,
       "thickness": 3000,
       "color": "#ff8000",

@@ -98,12 +98,12 @@ export function Viewer({ designs }: Props) {
   );
 }
 
-function summaryOf({ layout, wireCount, content }: View): string {
+function summaryOf({ layout, content }: View): string {
   const parts = [`${format(layout.boxCount)} boxes`];
   if (content.kind !== "cell") {
     parts[0] = `${format(layout.cellCount)} cells in ${format(layout.rowCount)} rows, ${parts[0]}`;
   }
-  if (wireCount > 0) parts.push(`${format(wireCount)} wires and vias`);
+  if (layout.looseCount > 0) parts.push(`${format(layout.looseCount)} wires and vias`);
   const { cells, shapes, other } = layout.skipped;
   const skipped = [...shapes.values()].reduce((sum, count) => sum + count, cells + other);
   if (skipped > 0) parts.push(`${format(skipped)} not shown`);
@@ -117,7 +117,10 @@ function skippedIn({ layout }: View): string | undefined {
   const { layers } = layout.library.tech;
   const lines = [...shapes]
     .sort(([a], [b]) => layers[a].bottom - layers[b].bottom)
-    .map(([layer, count]) => `${layers[layer].name}: ${format(count)} shapes off the tracks`);
+    .map(
+      ([layer, count]) =>
+        `${layers[layer].name}: ${format(count)} shapes with slanted edges or cut by other layers`,
+    );
   if (cells > 0) lines.push(`${format(cells)} cells off the rows`);
   if (other > 0) lines.push(`${format(other)} paths or cells at odd angles`);
   return lines.length > 0 ? `Not shown yet:\n${lines.join("\n")}` : undefined;

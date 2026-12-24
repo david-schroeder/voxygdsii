@@ -1,40 +1,62 @@
 import type { GdsFile, GdsPolygon } from "@/gds/parse";
-import { toRects } from "@/gds/rects";
+import { toRects, type Rect } from "@/gds/rects";
 import { place, topCells, walk, type Placement } from "@/gds/walk";
 import { tracksOf, type Tech, type Tracks } from "@/pdk/tech";
 
-import { fitsRows, packCells } from "./cell-library";
+import { CellCover } from "./cell-cover";
+import { fitsRows, packCells, type CellLibrary } from "./cell-library";
 import { LayoutBuilder, type Layout } from "./layout";
+import { NumberList } from "./loose-layers";
 
-interface PlacedCell {
-  name: string;
-  /** The lower left corner of the cell's space. */
-  x: number;
-  y: number;
-  flipX: boolean;
-  flipY: boolean;
+/** How a layer of the GDS file is drawn. */
+interface DrawnLayer {
+  /** GDS layer number and datatype as one number. */
+  key: number;
+  /** Index into `Tech.layers`. */
+  index: number;
+  isFill: boolean;
+  isVia: boolean;
+  /** Whether other layers cut this one, which only works within standard cells so far. */
+  hasRules: boolean;
+  /** Whether standard cells have shapes on this layer, too. */
+  inCells: boolean;
+  /** In grid units. */
+  tracks: Tracks | null;
 }
+
+/** The rectangles that a cell draws on one layer, in its own coordinates. */
+interface Drawing {
+  layer: DrawnLayer;
+  /** x0, y0, x1, y1. */
+  boxes: Int32Array;
+  /** Rows of equal boxes as x0, y0, x1, y1, number of boxes, step. */
+  runs: Int32Array;
+  /** Number of shapes that can't be drawn. */
+  skipped: number;
+}
+
+/** Numbers per cell in the list of placed cells: index, x, y, flips. */
+const PLACED_NUMBERS = 4;
 
 /**
  * Turns a placed and routed design into a layout. Standard cells are recognized by their
- * outline, which has to fit a row. Everything else becomes wires and vias, as far as it lies
- * on the tracks of its layer. The rest is counted in `skipped`.
+ * outline, which has to fit a row. Everything else becomes wires where it lies on the tracks
+ * of its layer, and boxes where it doesn't. What can't be drawn is counted in `skipped`.
  */
 export function readDesign(gds: GdsFile, tech: Tech): Layout {
   const names = [...gds.cells.keys()].filter((name) => fitsRows(gds, tech, name));
   const library = packCells(gds, tech, names);
   const { cells } = library;
+  const infos = [...cells.values()];
   const top = topCells(gds).sort((a, b) => sizeOf(gds, b) - sizeOf(gds, a))[0];
   if (top === undefined || cells.has(top)) throw new Error("The file has no placed cells");
 
   const builder = new LayoutBuilder(library);
-  const layers = new Map(
-    tech.layers.map((layer, index) => {
-      const tracks = tracksOf(tech, layer);
-      return [keyOf(...layer.gds), { index, tracks: tracks && toUnits(tracks, gds.nmPerUnit) }];
-    }),
-  );
-  const placed: PlacedCell[] = [];
+  const layers = drawnLayers(library);
+  const placed = new NumberList();
+  // Shapes that cells might hide, until all cells are known: key of the layer, x0, y0, x1, y1.
+  const maybeHidden = new NumberList();
+  const drawings = new Map<GdsPolygon[], Drawing[][]>();
 
   walk(gds, top, {
     enter(name, placement) {
@@ -50,80 +72,210 @@ export function readDesign(gds: GdsFile, tech: Tech): Layout {
       const [x1, y1] = place(placement, left + cell.space[0], bottom + cell.space[1]);
       // Half a turn flips both ways, and mirroring flips once more upside down.
       const flipX = quarterTurns === 2;
-      placed.push({
-        name,
-        x: Math.min(x0, x1),
-        y: Math.min(y0, y1),
-        flipX,
-        flipY: flipX !== mirrored,
-      });
+      const flipY = flipX !== mirrored;
+      const flips = (flipX ? 1 : 0) + (flipY ? 2 : 0);
+      for (const v of [cell.index, Math.min(x0, x1), Math.min(y0, y1), flips]) placed.push(v);
       return false;
     },
-    polygon(polygon, placement) {
-      const layer = layers.get(keyOf(polygon.layer, polygon.datatype));
-      // Labels, outlines and other drawings that aren't part of the chip.
-      if (!layer) return;
-      const added = layer.tracks && addWire(builder, layer.index, layer.tracks, polygon, placement);
-      if (!added) builder.skipShapes(layer.index, 1);
+    polygons(polygons, placement) {
+      // Vias are placed millions of times, so only sort out once what is in them.
+      const turned = placement.quarterTurns % 2;
+      const known = drawings.get(polygons) ?? [];
+      const drawn = (known[turned] ??= drawingsOf(polygons, layers, turned === 1));
+      drawings.set(polygons, known);
+      for (const drawing of drawn) {
+        const { layer, boxes, skipped } = drawing;
+        if (skipped > 0) builder.skipShapes(layer.index, skipped);
+        addRuns(builder, drawing, placement);
+        for (let i = 0; i < boxes.length; i += 4) {
+          const box = placeBox(placement, boxes, i);
+          if (!layer.inCells) addShape(builder, layer, box);
+          else for (const v of [layer.key, ...box]) maybeHidden.push(v);
+        }
+      }
     },
     skip: (count) => builder.skipShapes(null, count),
   });
 
   const site = { x: tech.site.width / gds.nmPerUnit, y: tech.site.height / gds.nmPerUnit };
-  const origin = { x: firstLine(placed, "x", site.x), y: firstLine(placed, "y", site.y) };
-  for (const { name, x, y, flipX, flipY } of placed) {
+  const positions = placed.values;
+  const origin = { x: firstLine(positions, 1, site.x), y: firstLine(positions, 2, site.y) };
+  for (let i = 0; i < positions.length; i += PLACED_NUMBERS) {
+    const [index, x, y, flips] = positions.subarray(i, i + PLACED_NUMBERS);
     const column = nearInteger((x - origin.x) / site.x);
     const row = nearInteger((y - origin.y) / site.y);
     if (column === null || row === null) builder.skipped.cells++;
-    else builder.addCell(cells.get(name)!, row, column, flipX, flipY);
+    else builder.addCell(infos[index], row, column, (flips & 1) !== 0, (flips & 2) !== 0);
+  }
+
+  const cover = new CellCover(library, builder.placedCells);
+  const waiting = maybeHidden.values;
+  for (let i = 0; i < waiting.length; i += 5) {
+    const [key, x0, y0, x1, y1] = waiting.subarray(i, i + 5);
+    const layer = layers.get(key)!;
+    const [left, right] = [x0 - origin.x, x1 - origin.x];
+    const [low, high] = [y0 - origin.y, y1 - origin.y];
+    if (cover.hides(layer.index, { x0: left, y0: low, x1: right, y1: high })) builder.hiddenCount++;
+    else addShape(builder, layer, [x0, y0, x1, y1]);
   }
   return builder.finish(origin);
 }
 
-/** Adds a shape as a wire if it is a rectangle that lies on a track. */
-function addWire(
-  builder: LayoutBuilder,
-  layer: number,
-  tracks: Tracks,
-  { points }: GdsPolygon,
-  placement: Placement,
-): boolean {
-  const rect = rectangleOf(points);
-  if (!rect) return false;
-  const [x0, y0] = place(placement, rect[0], rect[1]);
-  const [x1, y1] = place(placement, rect[2], rect[3]);
-  const horizontal = tracks.direction === "horizontal";
-  const [across0, across1, along0, along1] = horizontal ? [y0, y1, x0, x1] : [x0, x1, y0, y1];
-  if (Math.abs(across1 - across0) !== tracks.width) return false;
-
-  const { period, offsets } = tracks;
-  const center = (across0 + across1) / 2;
-  const repeat = Math.floor(center / period);
-  const track = offsets.indexOf(center - repeat * period);
-  if (track < 0) return false;
-  const [start, end] = along0 < along1 ? [along0, along1] : [along1, along0];
-  builder.addWire(layer, tracks, repeat * offsets.length + track, start, end);
-  return true;
+function drawnLayers({ tech, nmPerUnit, cells }: CellLibrary): Map<number, DrawnLayer> {
+  const inCells = new Set([...cells.values()].flatMap(({ layers }) => [...layers]));
+  const layers = new Map<number, DrawnLayer>();
+  for (const [index, layer] of tech.layers.entries()) {
+    const tracks = tracksOf(tech, layer);
+    const drawn = {
+      key: keyOf(...layer.gds),
+      index,
+      isFill: false,
+      isVia: layer.tracks !== undefined && "of" in layer.tracks,
+      hasRules: layer.keepInside !== undefined || layer.cutBy !== undefined,
+      inCells: inCells.has(index),
+      tracks: tracks && toUnits(tracks, nmPerUnit),
+    };
+    layers.set(drawn.key, drawn);
+    if (!layer.fill) continue;
+    const key = keyOf(...layer.fill);
+    layers.set(key, { ...drawn, key, isFill: true });
+  }
+  return layers;
 }
 
-/** The corners of a rectangle, or null for other shapes. */
-function rectangleOf(points: Int32Array): [x0: number, y0: number, x1: number, y1: number] | null {
+/** Splits the polygons of a cell into boxes, and finds evenly spaced rows among them. */
+function drawingsOf(
+  polygons: GdsPolygon[],
+  layers: Map<number, DrawnLayer>,
+  turned: boolean,
+): Drawing[] {
+  const byLayer = new Map<DrawnLayer, { boxes: NumberList; skipped: number }>();
+  for (const { layer, datatype, points } of polygons) {
+    const drawn = layers.get(keyOf(layer, datatype));
+    // Labels, outlines and other drawings that aren't part of the chip.
+    if (!drawn) continue;
+    let entry = byLayer.get(drawn);
+    if (!entry) byLayer.set(drawn, (entry = { boxes: new NumberList(), skipped: 0 }));
+    const rects = drawn.hasRules ? null : rectsOf(points);
+    if (!rects) entry.skipped++;
+    else
+      for (const { x0, y0, x1, y1 } of rects) [x0, y0, x1, y1].forEach((v) => entry.boxes.push(v));
+  }
+  return [...byLayer].map(([layer, { boxes, skipped }]) => {
+    // Metal that standard cells have, too, stays apart until it is clear what they hide.
+    const canJoin = layer.tracks && !layer.isFill && (layer.isVia || !layer.inCells);
+    if (!layer.tracks || !canJoin) {
+      return { layer, boxes: boxes.values.slice(), runs: new Int32Array(0), skipped };
+    }
+    const alongX = (layer.tracks.direction === "horizontal") !== turned;
+    return { layer, ...joinBoxes(boxes.values, alongX), skipped };
+  });
+}
+
+/** Joins boxes of the same size that follow each other at even distances. */
+function joinBoxes(boxes: Int32Array, alongX: boolean): Pick<Drawing, "boxes" | "runs"> {
+  // Where the numbers across and along the row are.
+  const [across, along] = alongX ? [1, 0] : [0, 1];
+  const order = Array.from({ length: boxes.length / 4 }, (_, i) => i * 4).sort(
+    (a, b) => boxes[a + across] - boxes[b + across] || boxes[a + along] - boxes[b + along],
+  );
+  const single = new NumberList();
+  const runs = new NumberList();
+  const isAlike = (a: number, b: number) =>
+    boxes[a + across] === boxes[b + across] &&
+    boxes[a + across + 2] === boxes[b + across + 2] &&
+    boxes[a + along + 2] - boxes[a + along] === boxes[b + along + 2] - boxes[b + along];
+  for (let first = 0; first < order.length;) {
+    const at = order[first];
+    let last = first;
+    let step = 0;
+    while (last + 1 < order.length && isAlike(at, order[last + 1])) {
+      const next = boxes[order[last + 1] + along] - boxes[order[last] + along];
+      if (last > first && next !== step) break;
+      // Those that touch are not a row.
+      if (next <= boxes[at + along + 2] - boxes[at + along]) break;
+      step = next;
+      last++;
+    }
+    const count = last - first + 1;
+    const corners = [
+      ...boxes.subarray(at, at + 2),
+      ...boxes.subarray(order[last] + 2, order[last] + 4),
+    ];
+    if (count === 1) corners.forEach((v) => single.push(v));
+    else [...corners, count, step].forEach((v) => runs.push(v));
+    first = last + 1;
+  }
+  return { boxes: single.values.slice(), runs: runs.values.slice() };
+}
+
+/** Adds a cell's rows of boxes. Those that are off the tracks are taken apart again. */
+function addRuns(builder: LayoutBuilder, { layer, runs }: Drawing, placement: Placement): void {
+  for (let i = 0; i < runs.length; i += 6) {
+    const box = placeBox(placement, runs, i);
+    const [count, step] = runs.subarray(i + 4, i + 6);
+    const tracks = layer.tracks!;
+    const along = tracks.direction === "horizontal" ? 0 : 1;
+    const length = box[along + 2] - box[along] - (count - 1) * step;
+    const track = trackOf(tracks, box);
+    if (track !== null) {
+      builder.addRun(layer.index, tracks, track, box[along], count, { length, step });
+      continue;
+    }
+    for (let j = 0; j < count; j++) {
+      const single: Box = [...box];
+      single[along] += j * step;
+      single[along + 2] = single[along] + length;
+      builder.addBox(layer.index, tracks, single);
+    }
+  }
+}
+
+/** Adds a box as a wire if it lies on a track. */
+function addShape(builder: LayoutBuilder, { index, tracks, isFill }: DrawnLayer, box: Box): void {
+  const track = tracks && trackOf(tracks, box);
+  if (!tracks || track === null) return builder.addBox(index, tracks, box, isFill);
+  const along = tracks.direction === "horizontal" ? 0 : 1;
+  builder.addWire(index, tracks, track, box[along], box[along + 2], isFill);
+}
+
+/** The number of the track that a box fills from side to side, or null if there is none. */
+function trackOf({ direction, width, period, offsets }: Tracks, box: Box): number | null {
+  const across = direction === "horizontal" ? 1 : 0;
+  if (box[across + 2] - box[across] !== width) return null;
+  const center = (box[across] + box[across + 2]) / 2;
+  const repeat = Math.floor(center / period);
+  const track = offsets.indexOf(center - repeat * period);
+  return track < 0 ? null : repeat * offsets.length + track;
+}
+
+type Box = [x0: number, y0: number, x1: number, y1: number];
+
+/** Moves the box at a place in a list to where its cell is placed. */
+function placeBox(placement: Placement, boxes: Int32Array, at: number): Box {
+  const [ax, ay] = place(placement, boxes[at], boxes[at + 1]);
+  const [bx, by] = place(placement, boxes[at + 2], boxes[at + 3]);
+  return [Math.min(ax, bx), Math.min(ay, by), Math.max(ax, bx), Math.max(ay, by)];
+}
+
+/** The rectangles that make up a polygon, or null if it has slanted edges. */
+function rectsOf(points: Int32Array): Rect[] | null {
   if (points.length === 8) {
     const [ax, ay, bx, by, cx, cy, dx, dy] = points;
     const isRectangle =
       (ay === by && bx === cx && cy === dy && dx === ax) ||
       (ax === bx && by === cy && cx === dx && dy === ay);
-    if (isRectangle && ax !== cx && ay !== cy) return [ax, ay, cx, cy];
+    if (isRectangle && ax !== cx && ay !== cy) {
+      const [x0, x1] = ax < cx ? [ax, cx] : [cx, ax];
+      const [y0, y1] = ay < cy ? [ay, cy] : [cy, ay];
+      return [{ x0, y0, x1, y1 }];
+    }
   }
-  // Rectangles can have extra points on their edges.
   for (let i = 0; i < points.length; i += 2) {
     const j = (i + 2) % points.length;
     if (points[i] !== points[j] && points[i + 1] !== points[j + 1]) return null;
   }
-  const rects = toRects({ shapes: [points] });
-  if (rects.length !== 1) return null;
-  const [{ x0, y0, x1, y1 }] = rects;
-  return [x0, y0, x1, y1];
+  return toRects({ shapes: [points] });
 }
 
 /** Lengths in a tech file are in nm, and those in a design in grid units. */
@@ -139,19 +291,21 @@ function toUnits(tracks: Tracks, nmPerUnit: number): Tracks {
 }
 
 /** Finds the grid that most cells are on, and the first line of it that has a cell. */
-function firstLine(placed: PlacedCell[], axis: "x" | "y", step: number): number {
+function firstLine(placed: Int32Array, axis: number, step: number): number {
   const counts = new Map<number, number>();
-  const phaseOf = (cell: PlacedCell) => {
-    const phase = cell[axis] - Math.floor(cell[axis] / step + 1e-6) * step;
+  const phaseOf = (position: number) => {
+    const phase = position - Math.floor(position / step + 1e-6) * step;
     return Math.round(phase * 1e3) / 1e3;
   };
-  for (const cell of placed) {
-    const phase = phaseOf(cell);
+  for (let i = axis; i < placed.length; i += PLACED_NUMBERS) {
+    const phase = phaseOf(placed[i]);
     counts.set(phase, (counts.get(phase) ?? 0) + 1);
   }
   const [usual] = [...counts].sort((a, b) => b[1] - a[1])[0] ?? [0];
   let first = Infinity;
-  for (const cell of placed) if (phaseOf(cell) === usual) first = Math.min(first, cell[axis]);
+  for (let i = axis; i < placed.length; i += PLACED_NUMBERS) {
+    if (phaseOf(placed[i]) === usual) first = Math.min(first, placed[i]);
+  }
   return first;
 }
 

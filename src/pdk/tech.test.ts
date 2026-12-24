@@ -42,6 +42,7 @@ describe("parseTech", () => {
     ["a flat layer", { thickness: 0 }, 'Layer "M1": thickness must be positive'],
     ["a bad color", { color: "blue" }, 'Layer "M1": color must look like #39bfff'],
     ["a bad GDS layer", { gds: [19] }, 'Layer "M1": gds must be [layer, datatype]'],
+    ["a bad fill layer", { fill: 7 }, 'Layer "M1": fill must be [layer, datatype]'],
     ["a misspelled field", { cutby: {} }, 'Layer "M1": unknown field "cutby"'],
     ["a bad rule", { cutBy: { gds: 7 } }, 'Layer "M1", cutBy: gds must be [layer, datatype]'],
   ])("names the layer when there is %s", (_, change, message) => {
@@ -134,6 +135,18 @@ test.skipIf(!existsSync(SG13G2_STACK))("SG13G2 heights match the simulation stac
   });
   // The simulation has no polysilicon.
   expect(compared).toHaveLength(sg13g2.layers.length - 1);
+});
+
+const SG13G2_LAYERS = join(
+  process.env.SG13G2_ROOT ?? join(homedir(), "IHP-Open-PDK/ihp-sg13g2"),
+  "libs.tech/klayout/tech/sg13g2.lyp",
+);
+test.skipIf(!existsSync(SG13G2_LAYERS))("SG13G2 fill layers match the PDK", () => {
+  const list = readFileSync(SG13G2_LAYERS, "utf8");
+  const published = [...list.matchAll(/<name>(\w+)\.filler<\/name>\s*<source>(\d+)\/(\d+)/g)];
+  const fill = new Map(published.map(([, name, ...gds]) => [name, gds.map(Number)]));
+  expect(fill.size).toBeGreaterThan(8);
+  for (const layer of sg13g2.layers) expect(layer.fill, layer.name).toEqual(fill.get(layer.name));
 });
 
 const read = (file: string) => readFileSync(file, "utf8");

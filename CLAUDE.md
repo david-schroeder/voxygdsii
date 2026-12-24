@@ -24,8 +24,11 @@ To launch the app and look at it, use the `run-viewer` skill.
   - `viewport.ts` owns the canvas, camera, controls and frame loop.
   - `cell-library.ts` loads a PDK's standard cells once and packs them for the GPU.
   - `design.ts` finds the placed cells and the wires in a GDSII file. It runs in `design.worker.ts`.
-  - `layout.ts` packs placed cells and wires, in any order. It also makes rows of random cells.
-  - `sorter.ts` sorts a layout and merges its wires on the GPU. `sorter.wgsl.ts` has the shaders.
+  - `layout.ts` packs placed cells, in any order. It also makes rows of random cells.
+  - `loose-layers.ts` packs what is outside the cells: wires on tracks, and boxes anywhere.
+  - `cell-cover.ts` finds shapes that cells hide, like the lowest power rails.
+  - `sorter.ts` sorts a layout on the GPU, merges its wires and maps where there is anything.
+    `sorter.wgsl.ts` has the shaders.
   - `raytracer.ts` uploads layouts and runs the passes. `raytracer.wgsl.ts` has the shaders.
 - `src/gds/`: GDSII parser, walking through nested cells, and splitting polygons into rectangles
 - `src/pdk/`: one tech file per PDK (layer heights, colors and tracks) and their validator
@@ -41,20 +44,30 @@ To launch the app and look at it, use the `run-viewer` skill.
 - **WebGPU on real hardware only.** There is no WebGL2 or software fallback. When a browser can't
   provide it, `acquireGpu` throws an error that tells the user why.
 - **three.js only provides the camera, controls and vector math.** Don't draw with it.
-- **`CellLibrary`, `Layout`, `WireLayer` and the WGSL structs describe the same bytes.** Change them
+- **`CellLibrary`, `Layout`, `LooseLayer` and the WGSL structs describe the same bytes.** Change them
   together.
 - **Rays find cells through the rows.** `intersectRows` gets the rows from the ray's path at cell
   height, `intersectRow` finds the first cell by binary search and walks to its neighbors, and
   `intersectCell` finds the shape. Shapes reach out of their row, so keep the overhang margins.
-- **Wires lie on tracks.** Each layer's wires are (start, end) pairs, sorted along their track, and
-  they never touch. `intersectWireLayer` visits the tracks below the ray, and `intersectTrack` finds
-  the wire by binary search. Vias are short wires on the tracks of the metal above. Metal inside
-  cells stays in the cell library.
-- **Wires come first.** Their layers don't overlap in height, so the first hit is the closest. Cells
-  are then only searched up to it.
+- **Everything outside the cells is "loose".** Each layer has two lists: wires, which fill a track
+  from side to side, and boxes for all else. Keep it at two. Every list that a ray has to search
+  costs time, even an empty one.
+- **Wires are (start, end) pairs**, sorted along their track, and they never overlap. `intersectTrack`
+  finds them by binary search. Vias are short wires on the tracks of the metal above.
+- **Repeating wires are stored as runs**, such as the vias of power rails and metal fill. A run is one
+  pair for many equal shapes. Each layer has one length and step for all its runs. Where a run
+  overlaps anything else, `splitRuns` takes the runs on that track apart.
+- **Boxes are cut along a grid of bins** and sorted by row and column. `intersectPieces` finds those in
+  a bin.
+- **Rays step from bin to bin** in `intersectLooseLayer`. A map with one bit per bin and list tells
+  them where there is nothing.
+- **Loose shapes come first.** Some layers overlap in height, so all layers are searched up to the
+  closest hit. Cells are then only searched up to it.
+- **Shapes that cells hide are dropped**, and counted in `Layout.hiddenCount`. Only what lies fully
+  inside the metal of the cells in one row is hidden.
 - **Never drop shapes silently.** Count what can't be drawn in `Layout.skipped`. The status bar
   shows it.
-- **All wire layers share one buffer.** The trace pass uses all 8 storage buffers that WebGPU
+- **All loose shapes share one buffer.** The trace pass uses all 8 storage buffers that WebGPU
   guarantees per stage.
 - **Check WGSL on a GPU.** Type checks and unit tests don't compile the shaders. `move` and `from`
   are reserved words, and `a < b, c > d` is read as a template.
@@ -83,6 +96,7 @@ To launch the app and look at it, use the `run-viewer` skill.
   in `ASAP7_ROOT` and `SG13G2_ROOT`.
 - **Tracks come from the PDK's LEF or its OpenROAD platform**, and name that source as well. The
   unit tests compare directions and widths with the LEF.
+- **Metal fill can have its own datatype**, which goes in `fill`. ASAP7 draws it like other metal.
 - **Layers must not overlap with visible faces in the same plane**, or it is arbitrary which one
   shows. Cut one with the other using `cutBy`, as LISD is cut by LIG. A unit test checks ASAP7.
 - **Tech files for PDKs under NDA** go in `pdks/private/`, which git ignores.

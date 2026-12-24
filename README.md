@@ -3,8 +3,9 @@
 A web-based 3D GDSII renderer for very large designs.
 
 So far it raytraces the standard cells of ASAP7 and IHP SG13G2, and `gcd`, a small placed and routed
-ASAP7 design, if you [add its file](#example-design). Wires and vias are drawn if they lie on the tracks of their layer. The status bar
-counts the rest, such as wide power straps. Opening your own GDSII files is not implemented yet.
+ASAP7 design, if you [add its file](#example-design). Everything in the design is drawn, including
+off-track shapes and metal fill, except for shapes with slanted edges. The status bar counts what is
+missing. Opening your own GDSII files is not implemented yet.
 
 ## Opening the viewer
 

@@ -19,13 +19,15 @@ const gdsOf = (cells: Record<string, GdsReference[]>): GdsFile => ({
 });
 /** Where the point (1, 2) of every cell ends up. */
 function pointsOf(gds: GdsFile, top: string) {
-  const points: number[][] = [];
+  const placed: number[][] = [];
   let skipped = 0;
   walk(gds, top, {
-    polygon: ({ points: [x, y] }, placement) => points.push(place(placement, x, y)),
+    polygons: ([{ points }], placement) => {
+      placed.push(place(placement, points[0], points[1]));
+    },
     skip: (count) => (skipped += count),
   });
-  return { points: points.map((point) => point.map((v) => v + 0)), skipped };
+  return { points: placed.map((point) => point.map((v) => v + 0)), skipped };
 }
 
 test.each([

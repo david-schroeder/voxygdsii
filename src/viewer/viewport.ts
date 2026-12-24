@@ -32,8 +32,6 @@ export interface View {
   pdk: Pdk;
   content: Content;
   layout: Layout;
-  /** Number of wires and vias, after merging those that touch. */
-  wireCount: number;
   /** All cells of the PDK. */
   cellNames: string[];
 }
@@ -136,8 +134,7 @@ export class Viewport {
     this.frameLayout(layout);
     this.smoothFrameTime = 0;
     this.requestRender();
-    const { wireCount } = scene;
-    return { pdk, content, layout, wireCount, cellNames: [...library.cells.keys()] };
+    return { pdk, content, layout, cellNames: [...library.cells.keys()] };
   }
 
   /** Schedules a redraw. Calls within the same frame are merged. */

@@ -192,6 +192,32 @@ export function packCells(
   };
 }
 
+/** The rectangles of a cell on one layer, from the corner of the cell's space. */
+export function rectsOn(library: CellLibrary, { index }: CellInfo, layer: number): Rect[] {
+  const { cellData, runData, rectData } = library;
+  const cell = new DataView(cellData, index * CELL_BYTES, CELL_BYTES);
+  const [left, bottom] = [cell.getFloat32(0, true), cell.getFloat32(4, true)];
+  const runs = cell.getUint32(32, true);
+  const firstRun = runs & 0xffffff;
+  for (let run = firstRun; run < firstRun + (runs >>> 24); run++) {
+    const layerAndCount = runData[run * 2];
+    if ((layerAndCount & 0xff) !== layer) continue;
+    const count = layerAndCount >>> 8;
+    const groups = count > GROUP_SIZE ? Math.ceil(count / GROUP_SIZE) : 0;
+    const first = runData[run * 2 + 1] + groups;
+    return Array.from({ length: count }, (_, i) => {
+      const [low, high] = rectData.subarray((first + i) * 2, (first + i) * 2 + 2);
+      return {
+        x0: left + (low & 0xffff),
+        y0: bottom + (low >>> 16),
+        x1: left + (high & 0xffff),
+        y1: bottom + (high >>> 16),
+      };
+    });
+  }
+  return [];
+}
+
 /** How many columns fit side by side in the finest version. They are roughly square. */
 function finestColumns(width: number, height: number): number {
   return Math.max(1, Math.round((width / height) * FINEST_COLUMNS));
@@ -234,12 +260,14 @@ function polygonsOf(gds: GdsFile, name: string): GdsPolygon[] {
   if (references.length === 0 && skippedPaths === 0) return polygons;
   const all: GdsPolygon[] = [];
   walk(gds, name, {
-    polygon({ layer, datatype, points }, placement) {
-      const moved = new Int32Array(points.length);
-      for (let i = 0; i < points.length; i += 2) {
-        moved.set(place(placement, points[i], points[i + 1]), i);
+    polygons(polygons, placement) {
+      for (const { layer, datatype, points } of polygons) {
+        const moved = new Int32Array(points.length);
+        for (let i = 0; i < points.length; i += 2) {
+          moved.set(place(placement, points[i], points[i + 1]), i);
+        }
+        all.push({ layer, datatype, points: moved });
       }
-      all.push({ layer, datatype, points: moved });
     },
     skip() {
       throw new Error(`Cell ${name} has paths or cells at an angle, which is not supported yet`);

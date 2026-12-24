@@ -1,14 +1,15 @@
 import { Vector3, type PerspectiveCamera } from "three";
 
 import { COLUMN_BYTES, type CellLibrary } from "./cell-library";
-import type { Layout, WireLayer } from "./layout";
-import { MAX_WIRE_LAYERS, RAYTRACER_WGSL } from "./raytracer.wgsl";
-import { Sorter, type SortedWires } from "./sorter";
+import type { Layout } from "./layout";
+import type { LooseLayer, Repeat } from "./loose-layers";
+import { MAX_LOOSE_LAYERS, RAYTRACER_WGSL } from "./raytracer.wgsl";
+import { checkSize, mapSize, Sorter } from "./sorter";
 
 const CAMERA_BYTES = 80;
-// Size of the WGSL struct `WireLayer`, and where its list starts in `WireLayers`.
-const WIRE_LAYER_BYTES = 128;
-const WIRE_LIST_OFFSET = 16;
+// Size of the WGSL struct `LooseLayer`, and where its list starts in `LooseLayers`.
+const LOOSE_LAYER_BYTES = 160;
+const LOOSE_LIST_OFFSET = 16;
 const WORKGROUP_SIZE = 8;
 const BAKE_WORKGROUP_SIZE = 64;
 /** Extra rays for pixels on an edge in smoothed frames. */
@@ -24,8 +25,6 @@ export interface Scene {
   group: GPUBindGroup;
   library: CellLibrary;
   center: Vector3;
-  /** Number of wires and vias, after merging those that touch. */
-  wireCount: number;
 }
 
 /** A cell library in GPU memory. */
@@ -44,7 +43,7 @@ interface Image {
 }
 
 /**
- * Draws standard cells and the wires above them by tracing a ray through every pixel.
+ * Draws standard cells and what is outside of them by tracing a ray through every pixel.
  *
  * The first pass stores what each ray hits. The second turns that into colors and adds them
  * to an average of all frames since the last `restart`, and the third shows that average.
@@ -171,19 +170,18 @@ export class Raytracer {
     const { library, min, max } = layout;
     const { shapes, columns } = this.upload(library);
     const { starts, placed } = this.sorter.sortCells(layout);
-    const { wireLayers, wires, wireCount } = await this.loadWires(layout);
+    const loose = await this.loadLoose(layout);
     const block = this.createBuffer("block", blockData(layout), GPUBufferUsage.UNIFORM);
-    const buffers = [block, starts, placed, wireLayers, wires];
+    const buffers = [block, starts, placed, loose.layers, loose.shapes];
     return {
       buffers,
       shapes,
       group: this.createGroup(this.sceneLayout, [
         ...[block, starts, placed, columns],
-        ...[wireLayers, wires],
+        ...[loose.layers, loose.shapes],
       ]),
       library,
       center: new Vector3(...min).add(new Vector3(...max)).multiplyScalar(0.5),
-      wireCount,
     };
   }
 
@@ -292,50 +290,48 @@ export class Raytracer {
     this.device.queue.submit([encoder.finish()]);
   }
 
-  /** Sorts the wires and joins all layers in one buffer. The shader can't have more. */
-  private async loadWires({ library, wires: layers }: Layout) {
-    if (layers.length > MAX_WIRE_LAYERS) throw new Error("The layout has too many wire layers");
-    const sorted: { layer: WireLayer; result: SortedWires }[] = [];
+  /** Sorts what is outside the cells, and joins it in one buffer. The shader can't have more. */
+  private async loadLoose({ library, loose }: Layout) {
+    if (loose.length > MAX_LOOSE_LAYERS) throw new Error("The layout has too many layers");
+    const { device } = this;
+    const header = new DataView(
+      new ArrayBuffer(LOOSE_LIST_OFFSET + MAX_LOOSE_LAYERS * LOOSE_LAYER_BYTES),
+    );
+    header.setUint32(0, loose.length, true);
+    const parts: { from: GPUBuffer; at: number; numbers: number }[] = [];
+    let size = 0;
+    const add = (from: GPUBuffer, numbers: number) => {
+      parts.push({ from, at: size, numbers });
+      size += numbers;
+      return size - numbers;
+    };
     // One after the other, because sorting takes several times the memory of the result.
-    for (const layer of layers) {
-      sorted.push({ layer, result: await this.sorter.sortWires(layer) });
+    for (const [index, layer] of loose.entries()) {
+      const { map, wires, boxes } = await this.sorter.sortLayer(layer);
+      const places = {
+        mark: add(map, mapSize(layer).numbers),
+        track: wires ? add(wires.starts, layer.wires!.trackCount + 1) : 0,
+        wire: wires ? add(wires.wires, wires.wireCount * 2) : 0,
+        row: boxes ? add(boxes.starts, layer.bins.rows + 1) : 0,
+        piece: boxes ? add(boxes.pieces, boxes.pieceCount * 2) : 0,
+      };
+      const offset = LOOSE_LIST_OFFSET + index * LOOSE_LAYER_BYTES;
+      const data = new DataView(header.buffer, offset);
+      writeLooseLayer(data, layer, library, places, wires?.repeat ?? null);
     }
 
-    const header = new DataView(
-      new ArrayBuffer(WIRE_LIST_OFFSET + MAX_WIRE_LAYERS * WIRE_LAYER_BYTES),
-    );
-    header.setUint32(0, layers.length, true);
-    const wireCount = sorted.reduce((sum, { result }) => sum + result.wireCount, 0);
-    const trackCount = sorted.reduce((sum, { layer }) => sum + layer.trackCount + 1, 0);
-    const wires = this.device.createBuffer({
-      label: "wires",
-      size: Math.max((trackCount + wireCount * 2) * 4, 4),
-      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
-    });
-    const encoder = this.device.createCommandEncoder();
-    let next = 0;
-    sorted.forEach(({ layer, result }, index) => {
-      const firstTrack = next;
-      const firstWire = firstTrack + layer.trackCount + 1;
-      next = firstWire + result.wireCount * 2;
-      encoder.copyBufferToBuffer(
-        result.starts,
-        0,
-        wires,
-        firstTrack * 4,
-        (firstWire - firstTrack) * 4,
-      );
-      encoder.copyBufferToBuffer(result.wires, 0, wires, firstWire * 4, (next - firstWire) * 4);
-      const offset = WIRE_LIST_OFFSET + index * WIRE_LAYER_BYTES;
-      writeWireLayer(new DataView(header.buffer, offset), layer, library, firstTrack, firstWire);
-    });
-    this.device.queue.submit([encoder.finish()]);
-    for (const { result } of sorted) {
-      result.starts.destroy();
-      result.wires.destroy();
+    const bytes = Math.max(size, 1) * 4;
+    checkSize(device, bytes);
+    const usage = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST;
+    const shapes = device.createBuffer({ label: "loose shapes", size: bytes, usage });
+    const encoder = device.createCommandEncoder();
+    for (const { from, at, numbers } of parts) {
+      encoder.copyBufferToBuffer(from, 0, shapes, at * 4, numbers * 4);
     }
-    const wireLayers = this.createBuffer("wire layers", header.buffer, GPUBufferUsage.UNIFORM);
-    return { wireLayers, wires, wireCount };
+    device.queue.submit([encoder.finish()]);
+    for (const { from } of parts) from.destroy();
+    const layers = this.createBuffer("loose layers", header.buffer, GPUBufferUsage.UNIFORM);
+    return { layers, shapes };
   }
 
   /** Copies a library to GPU memory the first time it is used, and bakes its columns. */
@@ -428,27 +424,37 @@ function blockData({ library, cellHeights, sites, rowCount }: Layout): Float32Ar
   ]);
 }
 
-/** Writes the WGSL struct `WireLayer`. */
-function writeWireLayer(
+/** Writes the WGSL struct `LooseLayer`. The places are where its lists start in the buffer. */
+function writeLooseLayer(
   data: DataView,
-  { layer, tracks, trackCount, origin, length }: WireLayer,
+  { layer, bins, wires }: LooseLayer,
   { tech, nmPerUnit }: CellLibrary,
-  firstTrack: number,
-  firstWire: number,
+  places: { mark: number; track: number; wire: number; row: number; piece: number },
+  repeat: Repeat | null,
 ): void {
   const { bottom, thickness } = tech.layers[layer];
-  const { direction, width, period, offsets } = tracks;
   data.setFloat32(0, bottom / nmPerUnit, true);
   data.setFloat32(4, (bottom + thickness) / nmPerUnit, true);
   data.setUint32(8, layer, true);
-  data.setUint32(12, direction === "horizontal" ? 0 : 1, true);
-  [origin.across, origin.along, length, period].forEach((v, i) =>
-    data.setInt32(16 + i * 4, v, true),
+  if (wires) {
+    const { tracks, trackCount, origin } = wires;
+    const { direction, width, period, offsets } = tracks;
+    data.setUint32(12, direction === "horizontal" ? 0 : 1, true);
+    data.setInt32(16, origin.across, true);
+    data.setInt32(20, origin.along, true);
+    data.setInt32(24, period, true);
+    data.setFloat32(28, width / 2, true);
+    data.setInt32(32, offsets.length, true);
+    data.setInt32(36, trackCount, true);
+    data.setInt32(40, repeat?.length ?? 0, true);
+    data.setInt32(44, repeat?.step ?? 0, true);
+    offsets.forEach((offset, i) => data.setInt32(96 + i * 4, offset, true));
+  }
+  [places.track, places.wire, places.row, places.piece].forEach((v, i) =>
+    data.setUint32(48 + i * 4, v, true),
   );
-  data.setFloat32(32, width / 2, true);
-  data.setInt32(36, offsets.length, true);
-  data.setInt32(40, trackCount, true);
-  data.setUint32(44, firstTrack, true);
-  data.setUint32(48, firstWire, true);
-  offsets.forEach((offset, i) => data.setInt32(64 + i * 4, offset, true));
+  [bins.x, bins.y, bins.columns, bins.rows, bins.bits].forEach((v, i) =>
+    data.setInt32(64 + i * 4, v, true),
+  );
+  data.setUint32(84, places.mark, true);
 }
