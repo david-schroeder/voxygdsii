@@ -1,8 +1,9 @@
 import { loadGds } from "@/gds/load";
 import type { Tech } from "@/pdk/tech";
 
-import { readDesign, techOf } from "./design";
+import { sortDesign, techOf } from "./design";
 import type { Layout } from "./layout";
+import { packLayers } from "./pack-layers";
 
 export interface DesignRequest {
   name: string;
@@ -27,7 +28,8 @@ self.onmessage = async ({ data }: MessageEvent<DesignRequest>) => {
       const names = techs.map(({ name }) => name).join(" or ");
       throw new Error(`It has nothing on the layers of ${names}`);
     }
-    const layout = readDesign(gds, tech);
+    const { jobs, finish } = sortDesign(gds, tech);
+    const layout = finish(await packLayers(jobs));
     reply = { layout, tech: techs.indexOf(tech) };
     transfer = [layout.cells.buffer, ...looseBuffers(layout)];
   } catch (error) {

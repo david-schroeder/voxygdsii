@@ -3,7 +3,7 @@ import { gzipSync } from "node:zlib";
 
 import { expect, test, type Page } from "@playwright/test";
 
-import { gdsFile, rect } from "../src/gds/test-file";
+import { gdsFile, rect, reference } from "../src/gds/test-file";
 import { captureFrames, warmUpGpu } from "./gpu";
 
 declare global {
@@ -238,6 +238,21 @@ test("opens the user's own files, picked or dropped, and explains what it can't 
   await expect(summary).toContainText("1 wires and vias");
   await expect(page.getByLabel("PDK")).toHaveValue("asap7");
   await expect(layouts.locator("option:checked")).toHaveText("dropped.gds.gz");
+});
+
+test("opens designs with millions of shapes, which several workers read", async ({ page }) => {
+  await warmUpGpu(page);
+  await captureFrames(page);
+  await page.goto("/");
+  const summary = page.locator("footer");
+  await expect(summary).toContainText("cells in");
+  // A via with metal on both ends, 1000 x 1400 times.
+  const via = [19, 21, 20].map((layer) => rect(layer, -36, -36, 36, 36));
+  const grid = reference("VIA", 180, 180, { grid: [1000, 1400, 144, 1080] });
+  const buffer = Buffer.from(gdsFile({ VIA: via, top: [grid] }, 0.25));
+  await page.getByLabel("GDSII file").setInputFiles({ name: "vias.gds", mimeType: "", buffer });
+  await expect(summary).toContainText("4,200,000 wires and vias");
+  expect((await settledCell(page)).area).toBeGreaterThan(10_000);
 });
 
 const UNUSABLE_GPUS = [

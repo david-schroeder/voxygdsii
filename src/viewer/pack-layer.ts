@@ -15,8 +15,8 @@ export interface LayerJob {
   layer: number;
   /** The corner of the first site, from the design's origin. */
   origin: { x: number; y: number };
-  /** All standard cells, as in `Layout.cells`. */
-  cells: Int32Array;
+  /** All standard cells, as in `Layout.cells`, or null if they have nothing on this layer. */
+  cells: Int32Array | null;
   drawings: Drawing[];
 }
 
@@ -74,8 +74,7 @@ class LayerPacker {
     const inNm = tracksOf(tech, tech.layers[layer]);
     this.tracks = inNm && toUnits(inNm, nmPerUnit);
     this.isVia = tracks !== undefined && "of" in tracks;
-    const inCells = [...library.cells.values()].some(({ layers }) => layers.has(layer));
-    this.cover = inCells ? new CellCover(library, cells, layer, origin) : null;
+    this.cover = cells && new CellCover(library, cells, layer, origin);
     this.builder = new LooseLayerBuilder(layer, this.tracks);
   }
 

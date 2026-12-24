@@ -4,8 +4,7 @@ import type { Tech } from "@/pdk/tech";
 
 import { isStandardCell, packCells, type CellInfo, type CellLibrary } from "./cell-library";
 import { LayoutBuilder, type Layout } from "./layout";
-import type { LooseLayer } from "./loose-layers";
-import { packLayer, turnBox, type LayerJob } from "./pack-layer";
+import { packLayer, turnBox, type LayerJob, type PackedLayer } from "./pack-layer";
 
 /** All places of a standard cell where it has the same orientation. */
 interface PlacedStandardCell {
@@ -17,12 +16,26 @@ interface PlacedStandardCell {
   places: Int32Array[];
 }
 
+/** A design that is sorted by layer. */
+interface SortedDesign {
+  /** What has to be packed. */
+  jobs: LayerJob[];
+  /** Makes a layout of the packed layers, which have to be in the same order. */
+  finish: (layers: PackedLayer[]) => Layout;
+}
+
 /**
  * Turns a placed and routed design into a layout. Standard cells are recognized by their
  * outline, which has to fit a row. Everything else becomes wires where it lies on the tracks
  * of its layer, and boxes where it doesn't. What can't be drawn is counted in `skipped`.
  */
 export function readDesign(gds: GdsFile, tech: Tech): Layout {
+  const { jobs, finish } = sortDesign(gds, tech);
+  return finish(jobs.map(packLayer));
+}
+
+/** The first part of `readDesign`. Packing the layers takes the most time. */
+export function sortDesign(gds: GdsFile, tech: Tech): SortedDesign {
   const names = [...gds.cells.keys()].filter((name) => isStandardCell(gds, tech, name));
   const library = packCells(gds, tech, names);
   const { cells } = library;
@@ -35,14 +48,15 @@ export function readDesign(gds: GdsFile, tech: Tech): Layout {
   builder.skipped.other = skipped;
   const origin = addStandardCells(builder, library, placed);
   const others = placed.filter(({ name }) => !cells.has(name));
-  const loose: LooseLayer[] = [];
-  for (const job of layerJobs(builder, library, origin, others)) {
-    const { packed, hiddenCount, slantedCount } = packLayer(job);
-    if (packed) loose.push(packed);
-    if (slantedCount > 0) builder.skipShapes(job.layer, slantedCount);
-    builder.hiddenCount += hiddenCount;
-  }
-  return builder.finish(loose);
+  const jobs = layerJobs(builder, library, origin, others);
+  const finish = (layers: PackedLayer[]) => {
+    for (const [i, { hiddenCount, slantedCount }] of layers.entries()) {
+      if (slantedCount > 0) builder.skipShapes(jobs[i].layer, slantedCount);
+      builder.hiddenCount += hiddenCount;
+    }
+    return builder.finish(layers.flatMap(({ packed }) => packed ?? []));
+  };
+  return { jobs, finish };
 }
 
 /** Adds the standard cells in rows. Returns the corner of the first site. */
@@ -98,7 +112,7 @@ function layerJobs(
     if (fill) drawnAs.set(layerKey(...fill), { layer, isFill: true });
   }
 
-  const cells = builder.placedCells;
+  const inCells = new Set([...library.cells.values()].flatMap(({ layers }) => [...layers]));
   const { missing } = builder.skipped;
   const jobs = new Map<number, LayerJob>();
   for (const { name, cell, count, places, ...orientation } of placed) {
@@ -114,7 +128,11 @@ function layerJobs(
         continue;
       }
       let job = jobs.get(layer);
-      if (!job) jobs.set(layer, (job = { library, layer, origin, cells, drawings: [] }));
+      if (!job) {
+        // Only cells that have the layer can hide something on it.
+        const cells = inCells.has(layer) ? builder.placedCells : null;
+        jobs.set(layer, (job = { library, layer, origin, cells, drawings: [] }));
+      }
       const [rects, outlines] = [shapes.rects, shapes.outlines].map((list) => [...list.chunks()]);
       job.drawings.push({ rects, outlines, isFill, orientation, places });
     }
