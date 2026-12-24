@@ -5,6 +5,7 @@ import { captureFrames, warmUpGpu } from "./gpu";
 declare global {
   interface Window {
     gpuWork: { libraryBuffers: number; submits: number };
+    savedFrame: ImageData;
   }
 }
 
@@ -39,18 +40,23 @@ function measureCell(page: Page) {
   });
 }
 
-/** Measures the cell once the camera has stopped moving. */
+/** Waits until the camera has stopped moving and the image is finished. */
+async function settle(page: Page) {
+  await expect(page.getByLabel("3D viewport")).toHaveAttribute("aria-busy", "false");
+}
+
 async function settledCell(page: Page) {
-  let previous = await measureCell(page);
-  await expect
-    .poll(async () => {
-      const current = await measureCell(page);
-      const settled = JSON.stringify(current) === JSON.stringify(previous);
-      previous = current;
-      return settled;
-    })
-    .toBe(true);
-  return previous;
+  await settle(page);
+  return measureCell(page);
+}
+
+/** The average difference between this frame and the saved one, from 0 to 255. */
+function differenceFromSaved(page: Page) {
+  return page.evaluate(async () => {
+    const { data } = await window.readFrame();
+    const sum = data.reduce((sum, v, i) => sum + Math.abs(v - window.savedFrame.data[i]), 0);
+    return sum / data.length;
+  });
 }
 
 async function drag(page: Page, button: "left" | "right", dx: number, dy: number) {
@@ -138,27 +144,28 @@ test("shows random rows, switches cells and PDKs, loads each PDK once, rests whe
   await expect(picker).toHaveValue("asap7");
   await expect(page.getByRole("listitem").filter({ hasText: "LISD" })).toContainText("77 to 104");
   await expect(page.getByText("cells in 2,000 rows")).toBeVisible();
-  const asap7 = await settledCell(page);
+  await settle(page);
+  await page.evaluate(async () => {
+    window.savedFrame = await window.readFrame();
+  });
 
   await page.getByLabel("Cell").selectOption("INVx1_ASAP7_75t_R");
-  await expect.poll(() => measureCell(page)).not.toEqual(asap7);
+  await expect.poll(() => differenceFromSaved(page)).toBeGreaterThan(10);
 
   await picker.selectOption("sg13g2");
   await expect(page.getByRole("listitem").filter({ hasText: "GatPoly" })).toBeVisible();
-  const sg13g2 = await settledCell(page);
-  expect(sg13g2.area).toBeGreaterThan(10_000);
-  expect(sg13g2).not.toEqual(asap7);
+  await settle(page);
+  expect(await differenceFromSaved(page)).toBeGreaterThan(10);
 
   await picker.selectOption("asap7");
   await expect(page.getByRole("listitem").filter({ hasText: "LISD" })).toBeVisible();
-  expect(await settledCell(page)).toEqual(asap7);
+  await settle(page);
+  expect(await differenceFromSaved(page)).toBeLessThan(1);
 
   expect(downloads).toEqual(["/pdks/asap7/cells.gds.gz", "/pdks/sg13g2/cells.gds.gz"]);
-  // Slow frames are smoothed a moment after the camera stops.
-  await page.waitForTimeout(500);
   const work = await page.evaluate(() => ({ ...window.gpuWork }));
-  // Four buffers for each PDK.
-  expect(work.libraryBuffers).toBe(8);
+  // Five buffers for each PDK.
+  expect(work.libraryBuffers).toBe(10);
 
   await page.waitForTimeout(500);
   expect(await page.evaluate(() => window.gpuWork.submits)).toBe(work.submits);

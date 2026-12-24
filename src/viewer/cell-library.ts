@@ -6,9 +6,18 @@ import type { GdsLayer, LayerRule, Tech } from "@/pdk/tech";
 /** Rectangles per group. Groups let rays skip many rectangles with one test. */
 export const GROUP_SIZE = 8;
 
-// Sizes of the WGSL structs `Layer` and `Cell`.
+/**
+ * From a distance, cells are drawn as a grid of columns instead of their shapes. There are
+ * several versions, each with columns twice as wide as the one before. In the finest, this
+ * many columns fit into the height of a row, and in the coarsest, one does.
+ */
+export const FINEST_COLUMNS = 8;
+export const COLUMN_LEVELS = Math.log2(FINEST_COLUMNS) + 1;
+
+// Sizes of the WGSL structs `Layer`, `Cell` and `Column`.
 const LAYER_BYTES = 12;
-const CELL_BYTES = 32;
+export const CELL_BYTES = 48;
+export const COLUMN_BYTES = 52;
 
 /** Where to find a cell in the library, and its extent. */
 export interface CellInfo {
@@ -44,7 +53,8 @@ export interface CellLibrary {
   layerData: ArrayBuffer;
   /**
    * Per cell: lower left corner of its shapes from the corner of its space, their size,
-   * width of its space, bottom, top (all f32), first run | run count << 24.
+   * size of its space, bottom, top (all f32), first run | run count << 24, first column,
+   * number of columns side by side in the finest version, unused.
    */
   cellData: ArrayBuffer;
   /** Per run: layer | rectangle count << 8, index of its first entry in `rectData`. */
@@ -55,6 +65,13 @@ export interface CellLibrary {
    * of each group, in the same format.
    */
   rectData: Uint32Array<ArrayBuffer>;
+  /**
+   * Number of columns in all versions of all cells. The raytracer fills them in, by
+   * averaging what it sees of the shapes.
+   */
+  columnCount: number;
+  /** Size in GPU memory. */
+  bytes: number;
 }
 
 const libraries = new Map<string, Promise<CellLibrary>>();
@@ -91,6 +108,7 @@ export function packCells({ cells, nmPerUnit }: GdsFile, tech: Tech): CellLibrar
   const rectData: number[] = [];
   const overhang = { x: 0, y: 0 };
   let boxCount = 0;
+  let columnCount = 0;
 
   for (const [name, polygons] of cells) {
     const runs = lowestFirst
@@ -118,11 +136,15 @@ export function packCells({ cells, nmPerUnit }: GdsFile, tech: Tech): CellLibrar
 
     const index = infos.size;
     const cellFloats = [
-      ...[offset.x, offset.y, width, height, space.x1 - space.x0],
+      ...[offset.x, offset.y, width, height],
+      ...[space.x1 - space.x0, space.y1 - space.y0],
       ...[bottom / nmPerUnit, top / nmPerUnit],
     ];
+    const across = finestColumns(cellFloats[4], cellFloats[5]);
+    const cellIntegers = [(runData.length / 2) | (runs.length << 24), columnCount, across];
     cellFloats.forEach((v, i) => cellData.setFloat32(index * CELL_BYTES + i * 4, v, true));
-    cellData.setUint32(index * CELL_BYTES + 28, (runData.length / 2) | (runs.length << 24), true);
+    cellIntegers.forEach((v, i) => cellData.setUint32(index * CELL_BYTES + 32 + i * 4, v, true));
+    columnCount += columnsOf(across);
     infos.set(name, {
       index,
       sites: Math.round(sites),
@@ -143,17 +165,33 @@ export function packCells({ cells, nmPerUnit }: GdsFile, tech: Tech): CellLibrar
     }
   }
 
-  return {
-    tech,
-    nmPerUnit,
-    cells: infos,
-    boxCount,
-    overhang,
+  const data = {
     layerData: packLayers(tech, nmPerUnit),
     cellData: cellData.buffer.slice(0, infos.size * CELL_BYTES),
     runData: new Uint32Array(runData),
     rectData: new Uint32Array(rectData),
   };
+  const shapeBytes = Object.values(data).reduce((sum, { byteLength }) => sum + byteLength, 0);
+  return {
+    ...{ tech, nmPerUnit, cells: infos, boxCount, overhang, columnCount },
+    ...data,
+    bytes: shapeBytes + columnCount * COLUMN_BYTES,
+  };
+}
+
+/** How many columns fit side by side in the finest version. They are roughly square. */
+function finestColumns(width: number, height: number): number {
+  return Math.max(1, Math.round((width / height) * FINEST_COLUMNS));
+}
+
+/** Number of columns in all versions of a cell. The shader's `gridOf` has the same sizes. */
+export function columnsOf(across: number): number {
+  let count = 0;
+  for (let level = 0; level < COLUMN_LEVELS; level++) {
+    const half = (1 << level) >> 1;
+    count += Math.max(1, (across + half) >> level) * (FINEST_COLUMNS >> level);
+  }
+  return count;
 }
 
 function packLayers({ layers }: Tech, nmPerUnit: number): ArrayBuffer {

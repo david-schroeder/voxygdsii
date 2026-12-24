@@ -5,7 +5,7 @@ import { describe, expect, test } from "vitest";
 import { parseGds } from "@/gds/parse";
 import { PDKS } from "@/pdk";
 
-import { GROUP_SIZE, packCells, type CellLibrary } from "./cell-library";
+import { CELL_BYTES, columnsOf, GROUP_SIZE, packCells, type CellLibrary } from "./cell-library";
 
 const [asap7, sg13g2] = PDKS.map(({ cells, tech }) => {
   const file = gunzipSync(readFileSync(`public${cells}`));
@@ -16,7 +16,7 @@ const [asap7, sg13g2] = PDKS.map(({ cells, tech }) => {
 function unpackCell(library: CellLibrary, name: string) {
   const { tech, nmPerUnit, cells, cellData, runData, rectData } = library;
   const info = cells.get(name)!;
-  const runs = new Uint32Array(cellData, info.index * 32, 8)[7];
+  const runs = new Uint32Array(cellData, info.index * CELL_BYTES, CELL_BYTES / 4)[8];
   const shapes: Record<string, number[][]> = {};
   for (let run = runs & 0xffffff; run < (runs & 0xffffff) + (runs >>> 24); run++) {
     const layer = runData[run * 2] & 0xff;
@@ -114,4 +114,24 @@ test.each([
   const { cellData, runData, rectData, boxCount } = library;
   const bytes = cellData.byteLength + runData.byteLength + rectData.byteLength;
   expect(bytes / boxCount).toBeLessThan(11);
+});
+
+test("columns get twice as wide in each version, down to one per row height", () => {
+  // As wide as high: 8 x 8, 4 x 4, 2 x 2 and 1 x 1.
+  expect(columnsOf(8)).toBe(64 + 16 + 4 + 1);
+  // Very narrow cells still have one column across.
+  expect(columnsOf(1)).toBe(8 + 4 + 2 + 1);
+});
+
+test.each([
+  ["ASAP7", asap7],
+  ["SG13G2", sg13g2],
+])("the columns of all %s cells follow each other", (_, { cells, cellData, columnCount }) => {
+  let next = 0;
+  for (const { index } of cells.values()) {
+    const words = new Uint32Array(cellData, index * CELL_BYTES, CELL_BYTES / 4);
+    expect(words[9]).toBe(next);
+    next += columnsOf(words[10]);
+  }
+  expect(columnCount).toBe(next);
 });

@@ -84,13 +84,11 @@ export function Viewer() {
 }
 
 function summaryOf({ rows, cellName }: View): string {
-  const { layerData, cellData, runData, rectData } = rows.library;
-  const bytes = [layerData, cellData, runData, rectData].reduce((sum, d) => sum + d.byteLength, 0);
   const boxes = `${rows.boxCount.toLocaleString("en-US")} boxes`;
   const cells = rows.cellCount.toLocaleString("en-US");
   const rowCount = (rows.rowData.length - 1).toLocaleString("en-US");
   const shown = cellName ? boxes : `${cells} cells in ${rowCount} rows, ${boxes}`;
-  return `${shown} · library ${Math.round(bytes / 1000)} kB`;
+  return `${shown} · library ${(rows.library.bytes / 1e6).toFixed(1)} MB`;
 }
 
 function messageOf(reason: unknown): string {

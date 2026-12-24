@@ -1,10 +1,10 @@
-import { GROUP_SIZE } from "./cell-library";
+import { COLUMN_LEVELS, FINEST_COLUMNS, GROUP_SIZE } from "./cell-library";
 
 /** The raytracer's shaders. `CellLibrary` and `CellRows` describe the data they read. */
 export const RAYTRACER_WGSL = /* wgsl */ `
 // Extra rays for pixels on an edge, to smooth it. Every pixel gets one ray, and these
-// come on top. The pipeline can set it to 0.
-override EDGE_RAYS = 4u;
+// come on top.
+override EDGE_RAYS = 0u;
 
 // Lengths are in grid units. x and y start at the corner of a site near the camera, so
 // that 32-bit numbers are precise enough wherever the camera is in a large layout.
@@ -19,6 +19,12 @@ struct Camera {
   site: f32,
   forward: vec3f,
   row: f32,
+  // Where in each pixel its ray passes. It moves while the image is being refined.
+  offset: vec2f,
+  // Width of a pixel at distance 1.
+  pixelWidth: f32,
+  // Number of rays per pixel that are in the image already.
+  samples: u32,
 }
 
 // The rows as a whole. Shapes reach out of their row or cell by up to the overhang.
@@ -37,22 +43,43 @@ struct Cell {
   // Lower left corner of the shapes, from the corner of the cell's space in its row.
   offset: vec2f,
   size: vec2f,
-  // Width of the cell's space.
-  width: f32,
+  // Size of the cell's space.
+  space: vec2f,
   bottom: f32,
   top: f32,
   runs: u32,
+  firstColumn: u32,
+  // Columns side by side in the finest version.
+  columnsAcross: u32,
 }
 struct Run { layerAndCount: u32, first: u32 }
+
+// Stands in for the shapes above one spot of a cell. It reaches from the cell's bottom to
+// their average height.
+struct Column {
+  top: f32,
+  // The average color from straight above, without light.
+  above: u32,
+  // The average color from below, with light. Few look at chips from there, so it is the same
+  // for all angles.
+  below: u32,
+  // From each of TILTS: for the sides +x, -x, +y, -y and +z, the average color of the visible
+  // faces that point that way, and their area compared to those that point up.
+  tilted: array<array<u32, 5>, 2>,
+}
+const MAX_AREA = 4.0;
+// How steeply the tilted rays go down: the sine of their angle to the ground.
+const TILTS = vec2f(0.7, 0.3);
 
 @group(0) @binding(0) var<uniform> camera: Camera;
 @group(1) @binding(0) var<storage, read> layers: array<Layer>;
 @group(1) @binding(1) var<storage, read> cells: array<Cell>;
 @group(1) @binding(2) var<storage, read> runs: array<Run>;
 @group(1) @binding(3) var<storage, read> rects: array<vec2u>;
-@group(1) @binding(4) var<uniform> block: Block;
-@group(1) @binding(5) var<storage, read> rows: array<u32>;
-@group(1) @binding(6) var<storage, read> placed: array<u32>;
+@group(2) @binding(0) var<uniform> block: Block;
+@group(2) @binding(1) var<storage, read> rows: array<u32>;
+@group(2) @binding(2) var<storage, read> placed: array<u32>;
+@group(2) @binding(3) var<storage, read> columns: array<Column>;
 
 struct Ray { origin: vec3f, direction: vec3f, inverse: vec3f }
 
@@ -65,18 +92,28 @@ struct Hit { distance: f32, layer: u32, rect: u32 }
 struct Nearest { distance: f32, surface: u32 }
 
 const NOTHING = 0xffffffffu;
+const IS_COLUMN = 0x80000000u;
+
+// Around the distance where versions change, how much of the way to the next change they mix.
+const LEVEL_MIX = 0.5;
+// The largest width of a column in pixels.
+const COLUMN_PIXELS = 2.0;
 
 // Stretches spans by more than the rounding error. Without it, a few rays slip
 // through the seam between two touching boxes and hit whatever is behind them.
 const SEAL = 1.000002;
 
-fn rayThrough(pixel: vec2f) -> Ray {
-  let x = 2 * pixel.x / camera.width - 1;
-  let y = 1 - 2 * pixel.y / camera.height;
-  var direction = camera.forward + x * camera.right + y * camera.up;
+fn rayFrom(origin: vec3f, towards: vec3f) -> Ray {
   // Keeps the inverse finite for rays that run along an axis.
-  direction = select(direction, vec3f(1e-7), abs(direction) < vec3f(1e-7));
-  return Ray(camera.position, direction, 1 / direction);
+  let direction = select(towards, vec3f(1e-7), abs(towards) < vec3f(1e-7));
+  return Ray(origin, direction, 1 / direction);
+}
+
+// The ray through a point of the image. Distances along it count along the view direction.
+fn rayThrough(point: vec2f) -> Ray {
+  let x = 2 * point.x / camera.width - 1;
+  let y = 1 - 2 * point.y / camera.height;
+  return rayFrom(camera.position, camera.forward + x * camera.right + y * camera.up);
 }
 
 fn corner(packed: u32) -> vec2f {
@@ -155,8 +192,9 @@ fn intersectRects(ray: Ray, first: u32, count: u32, layer: u32, slab: Span,
 }
 
 // What a pixel shows: 0 for the background, otherwise the layer + 1 and the side of
-// the box in bits 8 and up. The sides are +x, -x, +y, -y, +z, -z. The ray is the one
-// seen from the cell, which may be mirrored, and the direction is the original one.
+// the box in bits 8 and up. The sides are +x, -x, +y, -y, +z, -z. For columns, it is
+// IS_COLUMN and the color instead. The ray is the one seen from the cell, which may be
+// mirrored, and the direction is the original one.
 fn surfaceOf(ray: Ray, hit: Hit, direction: vec3f) -> u32 {
   let rect = rects[hit.rect];
   let low = vec3f(corner(rect.x), layers[hit.layer].bottom);
@@ -165,15 +203,18 @@ fn surfaceOf(ray: Ray, hit: Hit, direction: vec3f) -> u32 {
   let near = min((low - ray.origin) * ray.inverse, (high - ray.origin) * ray.inverse);
   var axis = select(0u, 1u, near.y > near.x);
   axis = select(axis, 2u, near.z > near[axis]);
-  let side = axis * 2 + select(0u, 1u, direction[axis] > 0);
-  return (hit.layer + 1) | (side << 8);
+  return (hit.layer + 1) | (sideFacing(direction, axis) << 8);
+}
+
+// The side across an axis that faces a ray.
+fn sideFacing(direction: vec3f, axis: u32) -> u32 {
+  return axis * 2 + select(0u, 1u, direction[axis] > 0);
 }
 
 // The ray as seen from a placed cell, whose space starts at the given corner.
 fn toCell(ray: Ray, cell: Cell, space: vec2f, flip: vec2<bool>) -> Ray {
   let position = ray.origin.xy - space;
-  let size = vec2f(cell.width, block.rowHeight);
-  let origin = select(position, size - position, flip) - cell.offset;
+  let origin = select(position, cell.space - position, flip);
   let sign = select(vec2f(1), vec2f(-1), flip);
   return Ray(vec3f(origin, ray.origin.z), ray.direction * vec3f(sign, 1),
              ray.inverse * vec3f(sign, 1));
@@ -200,11 +241,11 @@ fn findCell(first: u32, end: u32, x: f32) -> u32 {
   return found;
 }
 
-fn intersectPlaced(ray: Ray, index: u32, y: f32, span: Span, nearest: ptr<function, Nearest>) {
-  let bits = placed[index];
-  let cell = cells[(bits >> 2) & 0xfff];
-  let flip = vec2<bool>((bits & 1) != 0, (bits & 2) != 0);
-  let local = toCell(ray, cell, vec2f(startOf(index), y), flip);
+// Finds the closest shape of a cell whose space starts at the given corner.
+fn intersectShapes(ray: Ray, cell: Cell, space: vec2f, flip: vec2<bool>, span: Span,
+                   nearest: ptr<function, Nearest>) {
+  var local = toCell(ray, cell, space, flip);
+  local.origin -= vec3f(cell.offset, 0);
   let bounds = intersectBounds(local, cell, span);
   if (bounds.near > bounds.far) { return; }
   let hit = intersectCell(local, cell, bounds);
@@ -212,27 +253,132 @@ fn intersectPlaced(ray: Ray, index: u32, y: f32, span: Span, nearest: ptr<functi
   *nearest = Nearest(hit.distance, surfaceOf(local, hit, ray.direction));
 }
 
+// Number of columns along x and y in a version of a cell.
+fn gridOf(cell: Cell, level: u32) -> vec2i {
+  let across = (cell.columnsAcross + ((1u << level) >> 1)) >> level;
+  return vec2i(vec2u(max(across, 1), ${FINEST_COLUMNS}u >> level));
+}
+
+// Finds the closest column of a cell whose space starts at the given corner.
+fn intersectColumns(ray: Ray, cell: Cell, level: u32, space: vec2f, flip: vec2<bool>, span: Span,
+                    nearest: ptr<function, Nearest>) {
+  let local = toCell(ray, cell, space, flip);
+  let bounds = clipToRect(local, vec2f(0), cell.space,
+                          clipToHeights(local, cell.bottom, cell.top, span));
+  if (bounds.near > bounds.far) { return; }
+
+  var first = cell.firstColumn;
+  for (var i = 0u; i < level; i++) {
+    let finer = gridOf(cell, i);
+    first += u32(finer.x * finer.y);
+  }
+  let grid = gridOf(cell, level);
+  let size = cell.space / vec2f(grid);
+  let forward = local.direction.xy > vec2f(0);
+  let step = select(vec2i(-1), vec2i(1), forward);
+  var place = vec2i(floor((local.origin.xy + bounds.near * local.direction.xy) / size));
+  place = clamp(place, vec2i(0), grid - 1);
+  // Where the ray leaves the column, across x and across y.
+  var leave = ((vec2f(place) + select(vec2f(0), vec2f(1), forward)) * size - local.origin.xy)
+    * local.inverse.xy;
+
+  var near = bounds.near;
+  loop {
+    let index = first + u32(place.y * grid.x + place.x);
+    let far = min(bounds.far, min(leave.x, leave.y));
+    let atTop = (columns[index].top - local.origin.z) * local.inverse.z;
+    let isBelow = local.origin.z + near * local.direction.z <= columns[index].top;
+    if (isBelow || (local.direction.z < 0 && atTop <= far)) {
+      let distance = select(max(atTop, near), near, isBelow);
+      *nearest = Nearest(distance, surfaceOfColumn(index, local.direction, ray.direction));
+      return;
+    }
+    if (far >= bounds.far) { return; }
+    let acrossX = leave.x < leave.y;
+    place += select(vec2i(0, step.y), vec2i(step.x, 0), acrossX);
+    if (any(place < vec2i(0)) || any(place >= grid)) { return; }
+    near = far;
+    leave += select(vec2f(0, abs(size.y * local.inverse.y)),
+                    vec2f(abs(size.x * local.inverse.x), 0), acrossX);
+  }
+}
+
+// The average color of what a ray in this direction sees of the shapes in a column. How much
+// of each side it sees depends on the angle. The local direction is the one seen from the
+// cell, which may be mirrored.
+fn surfaceOfColumn(index: u32, local: vec3f, direction: vec3f) -> u32 {
+  if (direction.z > 0) {
+    return columnColor(unpack4x8unorm(columns[index].below).xyz);
+  }
+  // Blend between the two closest angles that were baked. Slopes count how far a ray gets
+  // sideways while it goes down by 1, and so how much the walls hide.
+  let slopes = sqrt(1 - TILTS * TILTS) / TILTS;
+  let slope = length(direction.xy) / -direction.z;
+  let steep = saturate(1 - slope / slopes[0]);
+  let steepness = 1 / sqrt(1 + slope * slope);
+  let shallow = saturate((TILTS[0] - steepness) / (TILTS[0] - TILTS[1]));
+  // Below the shallowest angle, the view stays about the same.
+  let facing = vec3f(abs(direction.xy), max(-direction.z, length(direction.xy) / slopes[1]));
+  var color = vec3f(0);
+  var area = 0.0;
+  for (var axis = 0u; axis < 3; axis++) {
+    let at = sideFacing(local, axis);
+    var side = mix(unpack4x8unorm(columns[index].tilted[0][at]),
+                   unpack4x8unorm(columns[index].tilted[1][at]), shallow);
+    if (axis == 2) {
+      side = mix(side, vec4f(unpack4x8unorm(columns[index].above).xyz, side.w), steep);
+    }
+    let visible = side.w * facing[axis];
+    color += visible * pow(side.xyz * lightOn(sideFacing(direction, axis)), vec3f(2.2));
+    area += visible;
+  }
+  return columnColor(pow(color / area, vec3f(1 / 2.2)));
+}
+
+fn columnColor(color: vec3f) -> u32 {
+  return IS_COLUMN | pack4x8unorm(vec4f(color, 0));
+}
+
+fn intersectPlaced(ray: Ray, level: i32, index: u32, y: f32, span: Span,
+                   nearest: ptr<function, Nearest>) {
+  let bits = placed[index];
+  let cell = cells[(bits >> 2) & 0xfff];
+  let space = vec2f(startOf(index), y);
+  let flip = vec2<bool>((bits & 1) != 0, (bits & 2) != 0);
+  if (level < 0) {
+    intersectShapes(ray, cell, space, flip, span, nearest);
+  } else {
+    intersectColumns(ray, cell, u32(level), space, flip, span, nearest);
+  }
+}
+
+// How far things reach out of their cell. Columns never do.
+fn overhangAt(level: i32) -> vec2f {
+  return select(vec2f(0), block.overhang, level < 0);
+}
+
 // Visits the cells of a row that the span passes, closest first.
-fn intersectRow(ray: Ray, row: i32, span: Span, nearest: ptr<function, Nearest>) {
+fn intersectRow(ray: Ray, level: i32, row: i32, span: Span, nearest: ptr<function, Nearest>) {
   let first = rows[row];
   let end = rows[row + 1];
   if (first == end) { return; }
   let y = startOfRow(row);
   let toRight = ray.direction.x > 0;
-  let margin = select(block.overhang.x, -block.overhang.x, toRight);
+  let overhang = overhangAt(level).x;
+  let margin = select(overhang, -overhang, toRight);
   var i = findCell(first, end, ray.origin.x + span.near * ray.direction.x + margin);
 
   loop {
     let far = min(span.far, (*nearest).distance);
-    intersectPlaced(ray, i, y, Span(span.near, far), nearest);
+    intersectPlaced(ray, level, i, y, Span(span.near, far), nearest);
 
     // Go on until the next cell is behind the end of the span or the closest hit.
     let reach = ray.origin.x + min(far, (*nearest).distance) * ray.direction.x;
     if (toRight) {
       i++;
-      if (i == end || startOf(i) - block.overhang.x > reach) { break; }
+      if (i == end || startOf(i) - overhang > reach) { break; }
     } else {
-      if (i == first || startOf(i) + block.overhang.x < reach) { break; }
+      if (i == first || startOf(i) + overhang < reach) { break; }
       i--;
     }
   }
@@ -246,10 +392,22 @@ fn rowAt(y: f32) -> i32 {
   return clamp(i32(floor(y / block.rowHeight) + camera.row), 0, rowCount() - 1);
 }
 
+// Which version of the cells to draw at a distance: -1 for the shapes, otherwise the one
+// whose columns are one to two pixels wide. The more rays a pixel has got, the finer the
+// details they can average, so the image approaches the real shapes while it is refined.
+// The noise, from 0 to 1, mixes the versions around the distance where they change, so that
+// no line shows there.
+fn levelAt(distance: f32, noise: f32) -> i32 {
+  let finest = block.rowHeight / ${FINEST_COLUMNS};
+  let detail = distance * camera.pixelWidth / sqrt(f32(1 + camera.samples));
+  let level = log2(max(COLUMN_PIXELS * detail / finest, 1e-9));
+  return clamp(i32(floor(level + (noise - 0.5) * LEVEL_MIX)), -1, ${COLUMN_LEVELS - 1});
+}
+
 // Finds the closest surface in all rows. Cells have a fixed height, so the ray only
 // passes over a short stretch of ground while it is among them. The rows there follow
 // from their fixed distance, and are visited closest first.
-fn intersectRows(ray: Ray) -> Nearest {
+fn intersectRows(ray: Ray, noise: f32) -> Nearest {
   let heights = clipToHeights(ray, block.bottom, block.top, Span(0, 1e30));
   let low = vec2f(-camera.site * block.siteWidth, startOfRow(0));
   let high = vec2f((block.sites - camera.site) * block.siteWidth, startOfRow(rowCount()));
@@ -257,50 +415,71 @@ fn intersectRows(ray: Ray) -> Nearest {
   if (span.near > span.far) { return Nearest(0, 0); }
 
   var nearest = Nearest(span.far, 0);
+  let level = levelAt(span.near, noise);
   let step = select(-1, 1, ray.direction.y > 0);
-  let margin = f32(step) * block.overhang.y;
+  let overhang = overhangAt(level).y;
+  let margin = f32(step) * overhang;
   let last = rowAt(ray.origin.y + span.far * ray.direction.y + margin);
   for (var row = rowAt(ray.origin.y + span.near * ray.direction.y - margin); ; row += step) {
     let y = startOfRow(row);
-    let part = clipToAxis(ray, 1, y - block.overhang.y, y + block.rowHeight + block.overhang.y, span);
+    let part = clipToAxis(ray, 1, y - overhang, y + block.rowHeight + overhang, span);
     if (part.near > nearest.distance) { break; }
-    if (part.near <= part.far) { intersectRow(ray, row, part, &nearest); }
+    if (part.near <= part.far) { intersectRow(ray, level, row, part, &nearest); }
     if (row == last) { break; }
   }
   return nearest;
 }
 
-fn trace(pixel: vec2f) -> Nearest {
-  return intersectRows(rayThrough(pixel));
+// Follows a ray through a point of the image. Rays of the same pixel need different numbers.
+fn trace(point: vec2f, ray: u32) -> Nearest {
+  // Interleaved gradient noise: neighboring pixels get very different values.
+  let pattern = 52.9829189 * fract(dot(floor(point), vec2f(0.06711056, 0.00583715)));
+  return intersectRows(rayThrough(point), fract(pattern + f32(ray) * 0.618034));
 }
 
 // ---- Pass 1: one ray per pixel. Stores the distance (as f32 bits) and the surface.
 
-@group(2) @binding(0) var output: texture_storage_2d<rg32uint, write>;
+@group(3) @binding(0) var output: texture_storage_2d<rg32uint, write>;
 
 @compute @workgroup_size(8, 8)
 fn traceMain(@builtin(global_invocation_id) id: vec3u) {
   if (any(id.xy >= textureDimensions(output))) { return; }
-  let nearest = trace(vec2f(id.xy) + 0.5);
+  let nearest = trace(vec2f(id.xy) + camera.offset, camera.samples);
   textureStore(output, id.xy, vec4u(bitcast<u32>(nearest.distance), nearest.surface, 0, 0));
 }
 
-// ---- Pass 2: turns the stored surfaces into colors.
+// ---- Pass 2: turns the stored surfaces into colors and adds them to the average image.
 
-@group(2) @binding(0) var traced: texture_2d<u32>;
+@group(3) @binding(0) var traced: texture_2d<u32>;
 
 const BACKGROUND = vec3f(14, 17, 22) / 255;
 const TO_LIGHT = vec3f(0.267, -0.535, 0.802);
 
-fn shade(surface: u32) -> vec3f {
-  if (surface == 0) { return pow(BACKGROUND, vec3f(2.2)); }
-  let side = surface >> 8;
+// The light on a side of a box. It applies to colors as displayed.
+fn lightOn(side: u32) -> f32 {
   var normal = vec3f(0);
   normal[side / 2] = select(1.0, -1.0, side % 2 == 1);
-  let color = unpack4x8unorm(layers[(surface & 0xff) - 1].color).zyx;
-  // The light applies to the color as displayed. The result is linear, for averaging.
-  let light = 0.42 + 0.62 * max(dot(normal, TO_LIGHT), 0);
-  return pow(color * light, vec3f(2.2));
+  return 0.42 + 0.62 * max(dot(normal, TO_LIGHT), 0);
+}
+
+fn layerColor(surface: u32) -> vec3f {
+  return unpack4x8unorm(layers[(surface & 0xff) - 1].color).zyx;
+}
+
+// The color of a surface. It is linear, for averaging.
+fn shade(surface: u32) -> vec3f {
+  var color = BACKGROUND;
+  if ((surface & IS_COLUMN) != 0) {
+    color = unpack4x8unorm(surface).xyz;
+  } else if (surface != 0) {
+    color = layerColor(surface) * lightOn(surface >> 8);
+  }
+  return pow(color, vec3f(2.2));
+}
+
+// Columns next to each other need no smoothing. Their colors are averages already.
+fn isEdge(a: u32, b: u32) -> bool {
+  return a != b && (a & b & IS_COLUMN) == 0;
 }
 
 fn surfaceAt(pixel: vec2i) -> u32 {
@@ -320,16 +499,148 @@ fn shadeMain(@builtin(position) position: vec4f) -> @location(0) vec4f {
   let surface = surfaceAt(pixel);
   var color = shade(surface);
 
-  let onEdge = surface != surfaceAt(pixel + vec2i(1, 0)) || surface != surfaceAt(pixel - vec2i(1, 0))
-    || surface != surfaceAt(pixel + vec2i(0, 1)) || surface != surfaceAt(pixel - vec2i(0, 1));
-  if (EDGE_RAYS > 0 && onEdge) {
+  if (EDGE_RAYS > 0 && (isEdge(surface, surfaceAt(pixel + vec2i(1, 0)))
+      || isEdge(surface, surfaceAt(pixel - vec2i(1, 0)))
+      || isEdge(surface, surfaceAt(pixel + vec2i(0, 1)))
+      || isEdge(surface, surfaceAt(pixel - vec2i(0, 1))))) {
     var offsets = array(vec2f(-0.125, -0.375), vec2f(0.375, -0.125),
                         vec2f(0.125, 0.375), vec2f(-0.375, 0.125));
     for (var i = 0u; i < EDGE_RAYS; i++) {
-      color += shade(trace(position.xy + offsets[i]).surface);
+      color += shade(trace(position.xy + offsets[i], camera.samples + 1 + i).surface);
     }
     color /= f32(EDGE_RAYS + 1);
   }
+  return vec4f(color, 1);
+}
+
+// ---- Pass 3: shows the average image.
+
+@group(0) @binding(0) var average: texture_2d<f32>;
+
+@fragment
+fn showMain(@builtin(position) position: vec4f) -> @location(0) vec4f {
+  let color = textureLoad(average, vec2i(position.xy), 0).xyz;
   return vec4f(pow(color, vec3f(1 / 2.2)), 1);
+}
+
+// ---- Before the first frame: averages the shapes of every cell into columns.
+
+@group(2) @binding(0) var<storage, read_write> baked: array<Column>;
+
+// Rays per column from straight above, as many from below, and rays from each of TILTS.
+const STRAIGHT_RAYS = 32u;
+const TILTED_RAYS = 128u;
+
+// Spreads points evenly over a square.
+fn spread(i: u32) -> vec2f {
+  return fract(0.5 + f32(i) * vec2f(0.7548777, 0.5698403));
+}
+
+// Follows a ray through a cell and its neighbors. Those differ from place to place, so
+// mirrored copies of the cell stand in for them.
+fn traceAmongCopies(ray: Ray, cell: Cell) -> Nearest {
+  let span = clipToHeights(ray, cell.bottom, cell.top, Span(0, 1e30));
+  let a = ray.origin.xy + span.near * ray.direction.xy;
+  let b = ray.origin.xy + span.far * ray.direction.xy;
+  let overhang = max(max(-cell.offset, cell.offset + cell.size - cell.space), vec2f(0));
+  let first = vec2i(floor((min(a, b) - overhang) / cell.space));
+  let last = vec2i(floor((max(a, b) + overhang) / cell.space));
+  var nearest = Nearest(span.far, 0);
+  for (var x = first.x; x <= last.x; x++) {
+    for (var y = first.y; y <= last.y; y++) {
+      let copy = vec2i(x, y);
+      intersectShapes(ray, cell, vec2f(copy) * cell.space, (copy & vec2i(1)) != vec2i(0),
+                      Span(span.near, nearest.distance), &nearest);
+    }
+  }
+  return nearest;
+}
+
+// Directions that go down at the same angle, spread evenly around a circle.
+fn tilted(i: u32, tilt: f32) -> vec3f {
+  let angle = 6.2831853 * fract((f32(i) + 0.5) * 0.618034);
+  return vec3f(sqrt(1 - tilt * tilt) * vec2f(cos(angle), sin(angle)), -tilt);
+}
+
+// Packs an average color. The sum has the number of rays in w.
+fn packAverage(sum: vec4f, area: f32) -> u32 {
+  let color = pow(sum.xyz / max(sum.w, 1), vec3f(1 / 2.2));
+  return pack4x8unorm(vec4f(color, area / MAX_AREA));
+}
+
+@compute @workgroup_size(64)
+fn bakeMain(@builtin(global_invocation_id) id: vec3u) {
+  if (id.x >= arrayLength(&baked)) { return; }
+  // Find the cell, the version and the place in its grid.
+  var cellIndex = 0u;
+  var count = arrayLength(&cells);
+  while (count > 1) {
+    let half = count / 2;
+    let goRight = cells[cellIndex + half].firstColumn <= id.x;
+    cellIndex = select(cellIndex, cellIndex + half, goRight);
+    count = select(half, count - half, goRight);
+  }
+  let cell = cells[cellIndex];
+  var index = i32(id.x - cell.firstColumn);
+  var level = 0u;
+  var grid = gridOf(cell, 0);
+  while (index >= grid.x * grid.y) {
+    index -= grid.x * grid.y;
+    level++;
+    grid = gridOf(cell, level);
+  }
+  let size = cell.space / vec2f(grid);
+  let corner = vec2f(vec2i(index % grid.x, index / grid.x)) * size;
+  let thickness = cell.top - cell.bottom + 1;
+
+  var above = vec4f(0);
+  var below = vec4f(0);
+  var height = 0.0;
+  for (var i = 0u; i < STRAIGHT_RAYS; i++) {
+    let point = corner + spread(i) * size;
+    let hit = traceAmongCopies(rayFrom(vec3f(point, cell.top + 1), vec3f(0, 0, -1)), cell);
+    height += select(cell.top + 1 - hit.distance, cell.bottom, hit.surface == 0);
+    above += unlit(hit.surface, 4);
+    let upwards = tilted(i, TILTS[0]) * vec3f(1, 1, -1);
+    let under = traceAmongCopies(rayFrom(vec3f(point, cell.bottom - 1), upwards), cell);
+    below += vec4f(shade(under.surface), 1);
+  }
+  height /= f32(STRAIGHT_RAYS);
+  baked[id.x].top = height;
+  baked[id.x].above = packAverage(above, 0);
+  baked[id.x].below = packAverage(below, 0);
+
+  // Seen at an angle, walls show as well, and hide some of what lies between them.
+  for (var tilt = 0u; tilt < 2; tilt++) {
+    // The colors that rays find on each side. Also how many rays would hit it if each side
+    // had the same area as the faces that point up.
+    var sums = array<vec4f, 5>();
+    var expected = array<f32, 5>();
+    for (var i = 0u; i < TILTED_RAYS; i++) {
+      let direction = tilted(i, TILTS[tilt]);
+      let point = vec3f(corner + spread(i) * size, height);
+      let start = point - direction * (thickness / TILTS[tilt]);
+      let hit = traceAmongCopies(rayFrom(start, direction), cell);
+      let side = select(hit.surface >> 8, 4, hit.surface == 0);
+      sums[side] += unlit(hit.surface, side);
+      if (side == 4) {
+        expected[sideFacing(direction, 0)] += abs(direction.x / direction.z);
+        expected[sideFacing(direction, 1)] += abs(direction.y / direction.z);
+        expected[4] += 1;
+      }
+    }
+    for (var side = 0u; side < 5; side++) {
+      let area = sums[side].w / max(expected[side], 1e-3);
+      baked[id.x].tilted[tilt][side] = packAverage(sums[side], area);
+    }
+  }
+}
+
+// The color of a surface without light, and a 1 to count it. The background shows through
+// gaps. It gets no light either, so cancel the light that it will get.
+fn unlit(surface: u32, side: u32) -> vec4f {
+  var color = BACKGROUND / lightOn(side);
+  if (surface != 0) { color = layerColor(surface); }
+  return vec4f(pow(color, vec3f(2.2)), 1);
 }
 `;

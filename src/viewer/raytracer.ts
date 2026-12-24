@@ -1,41 +1,65 @@
 import { Vector3, type PerspectiveCamera } from "three";
 
-import type { CellLibrary } from "./cell-library";
+import { COLUMN_BYTES, type CellLibrary } from "./cell-library";
 import type { CellRows } from "./cell-rows";
 import { RAYTRACER_WGSL } from "./raytracer.wgsl";
 
-const CAMERA_BYTES = 64;
+const CAMERA_BYTES = 80;
 const WORKGROUP_SIZE = 8;
-const BLOCK_BINDING = 4;
+const BAKE_WORKGROUP_SIZE = 64;
+/** Extra rays for pixels on an edge in smoothed frames. */
+const EDGE_RAYS = 4;
+/** How many samples a smoothed frame counts as. */
+const SMOOTHED_SAMPLES = 1 + EDGE_RAYS;
 
 /** The rows that are being drawn. */
 interface Scene {
   /** Buffers that belong to these rows only, not to the cell library. */
   buffers: GPUBuffer[];
+  shapes: GPUBindGroup;
   group: GPUBindGroup;
   library: CellLibrary;
   center: Vector3;
 }
 
+/** A cell library in GPU memory. */
+interface UploadedLibrary {
+  shapes: GPUBindGroup;
+  columns: GPUBuffer;
+}
+
+/** What depends on the image size. */
+interface Image {
+  textures: GPUTexture[];
+  writeHits: GPUBindGroup;
+  readHits: GPUBindGroup;
+  average: GPUTextureView;
+  readAverage: GPUBindGroup;
+}
+
 /**
  * Draws rows of standard cells by tracing a ray through every pixel.
  *
- * The first pass stores what each ray hits, and the second turns that into colors.
- * Post-processing effects belong after the first pass: it provides the distance,
- * the layer and the side of the box for every pixel.
+ * The first pass stores what each ray hits. The second turns that into colors and adds them
+ * to an average of all frames since the last `restart`, and the third shows that average.
+ * Post-processing effects belong after the first pass: it provides the distance for every
+ * pixel, and for nearby cells the layer and the side of the box.
  */
 export class Raytracer {
   private readonly context: GPUCanvasContext;
   private readonly cameraBuffer: GPUBuffer;
   private readonly cameraGroup: GPUBindGroup;
+  private readonly shapesLayout: GPUBindGroupLayout;
   private readonly sceneLayout: GPUBindGroupLayout;
+  private readonly bakePipeline: GPUComputePipeline;
   private readonly tracePipeline: GPUComputePipeline;
   private readonly smoothPipeline: GPURenderPipeline;
   private readonly plainPipeline: GPURenderPipeline;
-  /** Libraries that are in GPU memory. */
-  private readonly uploaded = new Map<CellLibrary, GPUBuffer[]>();
-  private hits: { texture: GPUTexture; write: GPUBindGroup; read: GPUBindGroup } | null = null;
+  private readonly showPipeline: GPURenderPipeline;
+  private readonly uploaded = new Map<CellLibrary, UploadedLibrary>();
+  private image: Image | null = null;
   private scene: Scene | null = null;
+  private sampleCount = 0;
 
   constructor(
     private readonly device: GPUDevice,
@@ -48,15 +72,16 @@ export class Raytracer {
     context.configure({ device, format });
 
     const visibility = GPUShaderStage.COMPUTE | GPUShaderStage.FRAGMENT;
-    const cameraLayout = device.createBindGroupLayout({
-      entries: [{ binding: 0, visibility, buffer: {} }],
-    });
-    this.sceneLayout = device.createBindGroupLayout({
-      entries: [0, 1, 2, 3, 4, 5, 6].map((binding) => ({
-        binding,
-        visibility,
-        buffer: { type: binding === BLOCK_BINDING ? "uniform" : "read-only-storage" },
-      })),
+    const createLayout = (...buffers: GPUBufferBindingType[]) =>
+      device.createBindGroupLayout({
+        entries: buffers.map((type, binding) => ({ binding, visibility, buffer: { type } })),
+      });
+    const storage = "read-only-storage";
+    const cameraLayout = createLayout("uniform");
+    this.shapesLayout = createLayout(storage, storage, storage, storage);
+    this.sceneLayout = createLayout("uniform", storage, storage, storage);
+    const bakedLayout = device.createBindGroupLayout({
+      entries: [{ binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } }],
     });
     const writeHits = device.createBindGroupLayout({
       entries: [
@@ -74,32 +99,63 @@ export class Raytracer {
     });
 
     const shader = device.createShaderModule({ code: RAYTRACER_WGSL });
+    this.bakePipeline = device.createComputePipeline({
+      layout: device.createPipelineLayout({
+        bindGroupLayouts: [null, this.shapesLayout, bakedLayout],
+      }),
+      compute: { module: shader, entryPoint: "bakeMain" },
+    });
     this.tracePipeline = device.createComputePipeline({
       layout: device.createPipelineLayout({
-        bindGroupLayouts: [cameraLayout, this.sceneLayout, writeHits],
+        bindGroupLayouts: [cameraLayout, this.shapesLayout, this.sceneLayout, writeHits],
       }),
       compute: { module: shader, entryPoint: "traceMain" },
     });
+    const vertex = { module: shader, entryPoint: "fullScreen" };
     const shadeLayout = device.createPipelineLayout({
-      bindGroupLayouts: [cameraLayout, this.sceneLayout, readHits],
+      bindGroupLayouts: [cameraLayout, this.shapesLayout, this.sceneLayout, readHits],
     });
-    const createShadePipeline = (constants?: Record<string, number>) =>
+    // Mixes the new frame into the average, in proportion to the blend constant.
+    const mix = { srcFactor: "constant", dstFactor: "one-minus-constant" } as const;
+    const createShadePipeline = (edgeRays: number) =>
       device.createRenderPipeline({
         layout: shadeLayout,
-        vertex: { module: shader, entryPoint: "fullScreen" },
-        fragment: { module: shader, entryPoint: "shadeMain", targets: [{ format }], constants },
+        vertex,
+        fragment: {
+          module: shader,
+          entryPoint: "shadeMain",
+          targets: [{ format: "rgba16float", blend: { color: mix, alpha: mix } }],
+          constants: { EDGE_RAYS: edgeRays },
+        },
       });
-    this.smoothPipeline = createShadePipeline();
-    this.plainPipeline = createShadePipeline({ EDGE_RAYS: 0 });
+    this.smoothPipeline = createShadePipeline(EDGE_RAYS);
+    this.plainPipeline = createShadePipeline(0);
+    this.showPipeline = device.createRenderPipeline({
+      layout: "auto",
+      vertex,
+      fragment: { module: shader, entryPoint: "showMain", targets: [{ format }] },
+    });
 
     this.cameraBuffer = device.createBuffer({
       size: CAMERA_BYTES,
       usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
     });
-    this.cameraGroup = device.createBindGroup({
-      layout: cameraLayout,
-      entries: [{ binding: 0, resource: { buffer: this.cameraBuffer } }],
-    });
+    this.cameraGroup = this.createGroup(cameraLayout, [this.cameraBuffer]);
+  }
+
+  /** Whether there are rows to draw and an image to draw them into. */
+  get isReady(): boolean {
+    return this.scene !== null && this.image !== null;
+  }
+
+  /** How many rays per pixel are in the image so far. */
+  get samples(): number {
+    return this.sampleCount;
+  }
+
+  /** Makes the next frame start a new image instead of refining the current one. */
+  restart(): void {
+    this.sampleCount = 0;
   }
 
   /**
@@ -108,6 +164,7 @@ export class Raytracer {
    */
   setRows({ library, blockData, rowData, placedData, min, max }: CellRows): void {
     this.scene?.buffers.forEach((buffer) => buffer.destroy());
+    const { shapes, columns } = this.upload(library);
     const buffers = [
       this.createBuffer("block", blockData, GPUBufferUsage.UNIFORM),
       this.createBuffer("rows", rowData),
@@ -115,56 +172,77 @@ export class Raytracer {
     ];
     this.scene = {
       buffers,
+      shapes,
+      group: this.createGroup(this.sceneLayout, [...buffers, columns]),
       library,
       center: new Vector3(...min).add(new Vector3(...max)).multiplyScalar(0.5),
-      group: this.device.createBindGroup({
-        layout: this.sceneLayout,
-        entries: [...this.upload(library), ...buffers].map((buffer, binding) => ({
-          binding,
-          resource: { buffer },
-        })),
-      }),
     };
+    this.restart();
   }
 
   /** Sets the image size in pixels. */
   resize(width: number, height: number): void {
     this.canvas.width = width;
     this.canvas.height = height;
-    this.hits?.texture.destroy();
-    const texture = this.device.createTexture({
-      size: [width, height],
-      format: "rg32uint",
-      usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING,
-    });
-    const entries = [{ binding: 0, resource: texture.createView() }];
-    this.hits = {
-      texture,
-      write: this.device.createBindGroup({
-        layout: this.tracePipeline.getBindGroupLayout(2),
-        entries,
-      }),
-      read: this.device.createBindGroup({
-        layout: this.smoothPipeline.getBindGroupLayout(2),
-        entries,
-      }),
+    this.image?.textures.forEach((texture) => texture.destroy());
+    const createTexture = (format: GPUTextureFormat, usage: number) =>
+      this.device.createTexture({
+        size: [width, height],
+        format,
+        usage: usage | GPUTextureUsage.TEXTURE_BINDING,
+      });
+    const hits = createTexture("rg32uint", GPUTextureUsage.STORAGE_BINDING);
+    const average = createTexture("rgba16float", GPUTextureUsage.RENDER_ATTACHMENT);
+    const createGroup = (pipeline: GPUPipelineBase, index: number, texture: GPUTexture) =>
+      this.device.createBindGroup({
+        layout: pipeline.getBindGroupLayout(index),
+        entries: [{ binding: 0, resource: texture.createView() }],
+      });
+    this.image = {
+      textures: [hits, average],
+      writeHits: createGroup(this.tracePipeline, 3, hits),
+      readHits: createGroup(this.plainPipeline, 3, hits),
+      average: average.createView(),
+      readAverage: createGroup(this.showPipeline, 0, average),
     };
+    this.restart();
   }
 
   /**
-   * Draws a frame. Smoothing the edges takes up to four extra rays per pixel, which can
-   * take several times as long as the rest.
+   * Draws a frame. Until the next `restart`, every frame refines the image by adding one ray
+   * per pixel, each through a slightly different point.
+   *
+   * A smoothed frame adds more rays to pixels on an edge. That can take several times as
+   * long, but looks better while the camera moves and there is no time to refine.
    */
   render(camera: PerspectiveCamera, smooth: boolean): void {
-    if (!this.scene || !this.hits) return;
-    this.writeCamera(camera, this.scene);
+    const samples = smooth ? SMOOTHED_SAMPLES : 1;
+    this.draw(camera, smooth, this.sampleCount, samples / (this.sampleCount + samples));
+    this.sampleCount += samples;
+  }
+
+  /** Measures how long the first smoothed frame of a new image takes, in ms. Shows nothing. */
+  async timeSmoothing(camera: PerspectiveCamera): Promise<number> {
+    const start = performance.now();
+    this.draw(camera, true, 0, 0);
+    await this.device.queue.onSubmittedWorkDone();
+    return performance.now() - start;
+  }
+
+  /** Adds a frame to the image that has the given samples already. It gets `share` of it. */
+  private draw(camera: PerspectiveCamera, smooth: boolean, samples: number, share: number): void {
+    const { scene, image } = this;
+    if (!scene || !image) return;
+    this.writeCamera(camera, scene, samples);
     const encoder = this.device.createCommandEncoder();
+    const setGroups = (pass: GPUComputePassEncoder | GPURenderPassEncoder, hits: GPUBindGroup) =>
+      [this.cameraGroup, scene.shapes, scene.group, hits].forEach((group, index) =>
+        pass.setBindGroup(index, group),
+      );
 
     const trace = encoder.beginComputePass();
     trace.setPipeline(this.tracePipeline);
-    trace.setBindGroup(0, this.cameraGroup);
-    trace.setBindGroup(1, this.scene.group);
-    trace.setBindGroup(2, this.hits.write);
+    setGroups(trace, image.writeHits);
     trace.dispatchWorkgroups(
       Math.ceil(this.canvas.width / WORKGROUP_SIZE),
       Math.ceil(this.canvas.height / WORKGROUP_SIZE),
@@ -172,31 +250,62 @@ export class Raytracer {
     trace.end();
 
     const shade = encoder.beginRenderPass({
+      colorAttachments: [{ view: image.average, loadOp: "load", storeOp: "store" }],
+    });
+    shade.setPipeline(smooth ? this.smoothPipeline : this.plainPipeline);
+    setGroups(shade, image.readHits);
+    shade.setBlendConstant([share, share, share, share]);
+    shade.draw(3);
+    shade.end();
+
+    const show = encoder.beginRenderPass({
       colorAttachments: [
         { view: this.context.getCurrentTexture().createView(), loadOp: "clear", storeOp: "store" },
       ],
     });
-    shade.setPipeline(smooth ? this.smoothPipeline : this.plainPipeline);
-    shade.setBindGroup(0, this.cameraGroup);
-    shade.setBindGroup(1, this.scene.group);
-    shade.setBindGroup(2, this.hits.read);
-    shade.draw(3);
-    shade.end();
+    show.setPipeline(this.showPipeline);
+    show.setBindGroup(0, image.readAverage);
+    show.draw(3);
+    show.end();
 
     this.device.queue.submit([encoder.finish()]);
   }
 
-  /** Copies a library to GPU memory the first time it is used. */
-  private upload(library: CellLibrary): GPUBuffer[] {
-    let buffers = this.uploaded.get(library);
-    if (!buffers) {
-      const { layerData, cellData, runData, rectData } = library;
-      buffers = [layerData, cellData, runData, rectData].map((data) =>
-        this.createBuffer("cell library", data),
+  /** Copies a library to GPU memory the first time it is used, and bakes its columns. */
+  private upload(library: CellLibrary): UploadedLibrary {
+    let uploaded = this.uploaded.get(library);
+    if (!uploaded) {
+      const { layerData, cellData, runData, rectData, columnCount } = library;
+      const columns = this.device.createBuffer({
+        label: "cell library",
+        size: columnCount * COLUMN_BYTES,
+        usage: GPUBufferUsage.STORAGE,
+      });
+      const shapes = this.createGroup(
+        this.shapesLayout,
+        [layerData, cellData, runData, rectData].map((data) =>
+          this.createBuffer("cell library", data),
+        ),
       );
-      this.uploaded.set(library, buffers);
+
+      const encoder = this.device.createCommandEncoder();
+      const bake = encoder.beginComputePass();
+      bake.setPipeline(this.bakePipeline);
+      bake.setBindGroup(1, shapes);
+      bake.setBindGroup(2, this.createGroup(this.bakePipeline.getBindGroupLayout(2), [columns]));
+      bake.dispatchWorkgroups(Math.ceil(columnCount / BAKE_WORKGROUP_SIZE));
+      bake.end();
+      this.device.queue.submit([encoder.finish()]);
+
+      uploaded = { shapes, columns };
+      this.uploaded.set(library, uploaded);
     }
-    return buffers;
+    return uploaded;
+  }
+
+  private createGroup(layout: GPUBindGroupLayout, buffers: GPUBuffer[]): GPUBindGroup {
+    const entries = buffers.map((buffer, binding) => ({ binding, resource: { buffer } }));
+    return this.device.createBindGroup({ layout, entries });
   }
 
   private createBuffer(
@@ -214,7 +323,7 @@ export class Raytracer {
   }
 
   /** Writes the shader's `Camera` struct. */
-  private writeCamera(camera: PerspectiveCamera, { library, center }: Scene): void {
+  private writeCamera(camera: PerspectiveCamera, { library, center }: Scene, samples: number) {
     const { nmPerUnit, tech } = library;
     camera.updateMatrixWorld();
     const position = camera.position.clone().add(center);
@@ -232,6 +341,10 @@ export class Raytracer {
     const data = new Float32Array(CAMERA_BYTES / 4);
     data.set([...position, this.canvas.width, ...right, this.canvas.height], 0);
     data.set([...up, site, ...backward.negate(), row], 8);
+    // The first ray goes through the center of the pixel, and the next ones spread out evenly.
+    const offset = [0.7548777, 0.5698403].map((step) => (0.5 + samples * step) % 1);
+    data.set([...offset, (2 * halfHeight) / this.canvas.height], 16);
+    new Uint32Array(data.buffer)[19] = samples;
     this.device.queue.writeBuffer(this.cameraBuffer, 0, data);
   }
 }

@@ -12,11 +12,11 @@ const MAX_PIXEL_RATIO = 2;
 /** Size of the demo block of random cells. */
 const DEMO_ROWS = 2000;
 const DEMO_CELLS_PER_ROW = 3000;
-/** Frames that take longer than this many ms are not smoothed while the camera moves. */
+/** While the camera moves, frames are only smoothed if that takes at most this many ms. */
 const SMOOTH_BUDGET = 12;
-/** How long the camera has to rest before it counts as still, in ms. */
-const STILL_AFTER = 150;
-/** Camera movement per frame that is too small to see: about a seventh of a pixel, in radians. */
+/** While the camera rests, frames refine the image until it has this many rays per pixel. */
+const REFINED_SAMPLES = 32;
+/** Camera movement that is too small to see: about a seventh of a pixel, in radians. */
 const INVISIBLE_MOVE = 1e-4;
 /** The camera starts at most this many row heights away, to show cells and not a flat sheet. */
 const START_ROWS = 40;
@@ -46,10 +46,9 @@ export class Viewport {
   private readonly resizeObserver: ResizeObserver;
   private latestRequest = 0;
   private frame = 0;
-  private refineTimer = 0;
-  private lastMove = -Infinity;
-  private readonly lastPosition = new Vector3();
-  private readonly lastRotation = new Quaternion();
+  /** The camera's position and rotation in the current image. */
+  private readonly shownPosition = new Vector3();
+  private readonly shownRotation = new Quaternion();
   /** How long a smoothed frame takes, in ms. A new scene counts as fast until it proves slow. */
   private smoothFrameTime = 0;
   private stopped = false;
@@ -97,7 +96,7 @@ export class Viewport {
     this.controls.zoomToCursor = true;
     this.controls.cursorStyle = "grab";
     this.controls.listenToKeyEvents(this.canvas);
-    this.controls.addEventListener("change", this.requestRender);
+    this.controls.addEventListener("change", this.requestFrame);
 
     this.resizeObserver = new ResizeObserver(this.resize);
     this.resizeObserver.observe(container);
@@ -120,19 +119,16 @@ export class Viewport {
       : randomRows(library, DEMO_ROWS, DEMO_CELLS_PER_ROW);
     this.raytracer.setRows(rows);
     this.frameRows(rows);
-    // Jumping to another scene is not motion, so its first frame is smoothed.
-    this.hasMoved();
-    this.lastMove = -Infinity;
     this.smoothFrameTime = 0;
     this.requestRender();
     return { pdk, cellName, rows };
   }
 
   /** Schedules a redraw. Calls within the same frame are merged. */
-  readonly requestRender = (): void => {
-    if (this.stopped || this.frame) return;
-    this.frame = requestAnimationFrame(this.render);
-  };
+  requestRender(): void {
+    this.raytracer.restart();
+    this.requestFrame();
+  }
 
   resetView(): void {
     this.controls.reset();
@@ -188,40 +184,53 @@ export class Viewport {
     return distance;
   }
 
-  /** Whether the camera has visibly moved since the last call. */
+  private readonly requestFrame = (): void => {
+    if (this.stopped || this.frame) return;
+    this.canvas.ariaBusy = "true";
+    this.frame = requestAnimationFrame(this.render);
+  };
+
+  /** Whether the camera has visibly moved since the current image was started. */
   private hasMoved(): boolean {
     const { position, quaternion } = this.camera;
     const moved =
-      position.distanceTo(this.lastPosition) > INVISIBLE_MOVE * this.controls.getDistance() ||
-      quaternion.angleTo(this.lastRotation) > INVISIBLE_MOVE;
-    this.lastPosition.copy(position);
-    this.lastRotation.copy(quaternion);
+      position.distanceTo(this.shownPosition) > INVISIBLE_MOVE * this.controls.getDistance() ||
+      quaternion.angleTo(this.shownRotation) > INVISIBLE_MOVE;
+    if (moved) {
+      this.shownPosition.copy(position);
+      this.shownRotation.copy(quaternion);
+    }
     return moved;
   }
 
   private readonly render = (): void => {
     this.frame = 0;
-    // While damping is still settling, update() fires "change", which queues
-    // the next frame. Once the camera stops moving, so does the loop.
+    if (!this.raytracer.isReady) return;
+    // While damping is still settling, update() moves the camera a little further.
     this.controls.update();
+    const moved = this.hasMoved();
+    if (moved) this.raytracer.restart();
 
-    // Smoothing can be too slow for fluid motion. If so, it waits until the camera rests.
+    if (!moved && this.raytracer.samples >= REFINED_SAMPLES) {
+      this.canvas.ariaBusy = "false";
+      // The image is finished. Find out if there is time for smoothing when the camera moves on.
+      void this.raytracer.timeSmoothing(this.camera).then((time) => {
+        this.smoothFrameTime = time;
+      });
+      return;
+    }
+
+    // While the camera moves, every frame is a new image, so smooth it if there is time.
+    // While it rests, the image gets smooth by itself.
+    const smooth = moved && this.smoothFrameTime <= SMOOTH_BUDGET;
     const start = performance.now();
-    if (this.hasMoved()) this.lastMove = start;
-    const still = start - this.lastMove >= STILL_AFTER;
-    const smooth = still || this.smoothFrameTime <= SMOOTH_BUDGET;
     this.raytracer.render(this.camera, smooth);
-    clearTimeout(this.refineTimer);
     if (smooth) {
       void this.gpu.device.queue.onSubmittedWorkDone().then(() => {
-        // Single frames take longer than frames in motion: the GPU has to wake up, and the
-        // first one also uploads the scene. So they can't show that smoothing is slow.
-        const time = performance.now() - start;
-        this.smoothFrameTime = still ? Math.min(time, this.smoothFrameTime) : time;
+        this.smoothFrameTime = performance.now() - start;
       });
-    } else {
-      this.refineTimer = window.setTimeout(this.requestRender, STILL_AFTER);
     }
+    this.requestFrame();
   };
 
   private readonly resize = (): void => {
@@ -232,13 +241,13 @@ export class Viewport {
     this.camera.aspect = clientWidth / clientHeight;
     this.camera.updateProjectionMatrix();
     // Resizing clears the canvas, so draw now rather than flash an empty frame.
+    cancelAnimationFrame(this.frame);
     this.render();
   };
 
   private stop(): void {
     this.stopped = true;
     cancelAnimationFrame(this.frame);
-    clearTimeout(this.refineTimer);
     this.resizeObserver.disconnect();
   }
 }

@@ -44,13 +44,20 @@ To launch the app and look at it, use the `run-viewer` skill.
   `intersectCell` finds the shape. Shapes reach out of their row, so keep the overhang margins.
 - **Shader coordinates are relative to a site and row near the camera.** 32-bit floats are too coarse
   for a whole layout. Go through `startOf` and `startOfRow`.
-- **Edge smoothing may wait.** In dense views nearly every pixel is an edge, which makes smoothed
-  frames about five times slower. If they are too slow, `Viewport` only smooths once the camera rests.
-- **Everything is a box.** Only rectangles are stored, in grid units. Heights belong to the layer.
-- **Draw on demand.** Call `requestRender()` after a visible change. Don't add a permanent loop.
+- **Distant cells are columns, not shapes.** `levelAt` picks a version of the cell whose columns are
+  one to two pixels wide. `bakeMain` fills the columns once per PDK, by tracing the real shapes. They
+  include all layers, so hiding a layer means baking again.
+- **Compare columns with the real shapes after changing either.** Average many rays per pixel with
+  and without columns. From above, the colors should match within about 4 of 255 at any angle.
+- **Images refine while the camera rests.** Each frame adds a ray per pixel to the average, up to
+  `REFINED_SAMPLES`. While the camera moves, edges are smoothed instead if there is time.
+- **Every shape is a box.** Only rectangles are stored, in grid units. Heights belong to the layer.
+- **Draw on demand.** Call `requestRender()` after a visible change. It starts a new image. Don't add
+  a permanent loop. The canvas has `aria-busy="false"` once the image is finished.
 - **The world is Z-up.** Layouts lie in the XY plane and layers stack along +Z.
 - **Free what you allocate.** Destroy GPU textures and buffers that are replaced.
-- **Effects go after the trace pass.** It stores the distance, layer and side for every pixel.
+- **Effects go after the trace pass.** It stores the distance for every pixel, and the layer and side,
+  or for columns the color.
 
 ## PDK data
 
