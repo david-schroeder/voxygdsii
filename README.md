@@ -2,8 +2,8 @@
 
 A web-based 3D GDSII renderer for very large designs.
 
-Early scaffold: the root page shows a 3D viewport with a cube you can orbit, pan and zoom. Loading
-GDSII files is not implemented yet.
+So far it raytraces the standard cells of ASAP7 and IHP SG13G2: a block of six million random cells,
+or any single cell you pick. Opening your own GDSII files is not implemented yet.
 
 ## Opening the viewer
 
@@ -44,9 +44,16 @@ viewer asks for the discrete one, but browsers treat that as a hint.
 ## Development
 
 ```bash
-npm run check                     # formatting, lint, types
+npm run check                     # formatting, lint, types, unit tests
 npx playwright install chromium   # once, before the first test run
 npm run test:e2e                  # browser tests
 ```
 
-The tests need a GPU. See [CLAUDE.md](CLAUDE.md) for the code layout and rendering rules.
+The browser tests need a GPU. See [CLAUDE.md](CLAUDE.md) for the code layout and rendering rules.
+
+## Bundled PDK data
+
+| PDK    | Standard cells                      | License                                          |
+| ------ | ----------------------------------- | ------------------------------------------------ |
+| ASAP7  | `asap7sc7p5t_28`, regular threshold | [BSD 3-Clause](public/pdks/asap7/LICENSE)        |
+| SG13G2 | `sg13g2_stdcell`                    | [Apache License 2.0](public/pdks/sg13g2/LICENSE) |

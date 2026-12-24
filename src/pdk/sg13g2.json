@@ -1,0 +1,175 @@
+{
+  "format": 1,
+  "name": "SG13G2",
+  "version": "IHP-Open-PDK 22f2a25f",
+  "license": "Apache-2.0",
+  "site": {
+    "width": 480,
+    "height": 3780
+  },
+  "boundary": [189, 4],
+  "layers": [
+    {
+      "name": "Activ",
+      "gds": [1, 0],
+      "bottom": 0,
+      "thickness": 400,
+      "color": "#00ff00",
+      "material": "silicon",
+      "source": "libs.tech/klayout/tech/d25/sg13g2_beol.lyd25"
+    },
+    {
+      "name": "GatPoly",
+      "gds": [5, 0],
+      "bottom": 400,
+      "thickness": 140,
+      "color": "#0000ff",
+      "material": "polysilicon",
+      "source": "libs.tech/klayout/tech/d25/sg13g2_beol.lyd25"
+    },
+    {
+      "name": "Cont",
+      "gds": [6, 0],
+      "bottom": 400,
+      "thickness": 640,
+      "color": "#00ffff",
+      "material": "metal",
+      "source": "libs.tech/klayout/tech/d25/sg13g2_beol.lyd25"
+    },
+    {
+      "name": "Metal1",
+      "gds": [8, 0],
+      "bottom": 1040,
+      "thickness": 420,
+      "color": "#39bfff",
+      "material": "metal",
+      "source": "libs.tech/klayout/tech/d25/sg13g2_beol.lyd25"
+    },
+    {
+      "name": "Via1",
+      "gds": [19, 0],
+      "bottom": 1460,
+      "thickness": 540,
+      "color": "#ccccff",
+      "material": "metal",
+      "source": "libs.tech/klayout/tech/d25/sg13g2_beol.lyd25"
+    },
+    {
+      "name": "Metal2",
+      "gds": [10, 0],
+      "bottom": 2000,
+      "thickness": 490,
+      "color": "#ccccd9",
+      "material": "metal",
+      "source": "libs.tech/klayout/tech/d25/sg13g2_beol.lyd25"
+    },
+    {
+      "name": "Via2",
+      "gds": [29, 0],
+      "bottom": 2490,
+      "thickness": 540,
+      "color": "#ff3736",
+      "material": "metal",
+      "source": "libs.tech/klayout/tech/d25/sg13g2_beol.lyd25"
+    },
+    {
+      "name": "Metal3",
+      "gds": [30, 0],
+      "bottom": 3030,
+      "thickness": 490,
+      "color": "#d80000",
+      "material": "metal",
+      "source": "libs.tech/klayout/tech/d25/sg13g2_beol.lyd25"
+    },
+    {
+      "name": "Via3",
+      "gds": [49, 0],
+      "bottom": 3520,
+      "thickness": 540,
+      "color": "#9ba940",
+      "material": "metal",
+      "source": "libs.tech/klayout/tech/d25/sg13g2_beol.lyd25"
+    },
+    {
+      "name": "Metal4",
+      "gds": [50, 0],
+      "bottom": 4060,
+      "thickness": 490,
+      "color": "#93e837",
+      "material": "metal",
+      "source": "libs.tech/klayout/tech/d25/sg13g2_beol.lyd25"
+    },
+    {
+      "name": "Via4",
+      "gds": [66, 0],
+      "bottom": 4550,
+      "thickness": 540,
+      "color": "#deac5e",
+      "material": "metal",
+      "source": "libs.tech/klayout/tech/d25/sg13g2_beol.lyd25"
+    },
+    {
+      "name": "Metal5",
+      "gds": [67, 0],
+      "bottom": 5090,
+      "thickness": 490,
+      "color": "#dcd146",
+      "material": "metal",
+      "source": "libs.tech/klayout/tech/d25/sg13g2_beol.lyd25"
+    },
+    {
+      "name": "TopVia1",
+      "gds": [125, 0],
+      "bottom": 5580,
+      "thickness": 850,
+      "color": "#ffe6bf",
+      "material": "metal",
+      "source": "libs.tech/klayout/tech/d25/sg13g2_beol.lyd25"
+    },
+    {
+      "name": "MIM",
+      "gds": [36, 0],
+      "bottom": 5604,
+      "thickness": 150,
+      "color": "#268c6b",
+      "material": "metal",
+      "source": "libs.tech/klayout/tech/d25/sg13g2_beol.lyd25"
+    },
+    {
+      "name": "Vmim",
+      "gds": [129, 0],
+      "bottom": 5754,
+      "thickness": 676,
+      "color": "#c0c0c0",
+      "material": "metal",
+      "source": "libs.tech/klayout/tech/d25/sg13g2_beol.lyd25"
+    },
+    {
+      "name": "TopMetal1",
+      "gds": [126, 0],
+      "bottom": 6430,
+      "thickness": 2000,
+      "color": "#ffe6bf",
+      "material": "metal",
+      "source": "libs.tech/klayout/tech/d25/sg13g2_beol.lyd25"
+    },
+    {
+      "name": "TopVia2",
+      "gds": [133, 0],
+      "bottom": 8430,
+      "thickness": 2800,
+      "color": "#ff8000",
+      "material": "metal",
+      "source": "libs.tech/klayout/tech/d25/sg13g2_beol.lyd25"
+    },
+    {
+      "name": "TopMetal2",
+      "gds": [134, 0],
+      "bottom": 11230,
+      "thickness": 3000,
+      "color": "#ff8000",
+      "material": "metal",
+      "source": "libs.tech/klayout/tech/d25/sg13g2_beol.lyd25"
+    }
+  ]
+}

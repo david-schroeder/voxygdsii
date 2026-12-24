@@ -1,0 +1,54 @@
+.panel {
+  position: absolute;
+  top: 0.25rem;
+  left: 0.25rem;
+  max-height: calc(100% - 5rem);
+  padding: 0.5rem;
+  overflow-y: auto;
+  font-size: 0.75rem;
+  background: rgb(14 17 22 / 75%);
+  border-radius: 6px;
+}
+
+.panel select {
+  display: block;
+  width: 100%;
+  margin-bottom: 0.375rem;
+  padding: 0.25rem 0.4rem;
+  font: inherit;
+  font-size: 0.8125rem;
+  color: var(--foreground);
+  background: #1c222b;
+  border: 1px solid #343c48;
+  border-radius: 4px;
+}
+
+.panel ul {
+  padding: 0;
+  margin: 0.5rem 0 0;
+  list-style: none;
+}
+
+.panel li {
+  display: flex;
+  gap: 0.5rem;
+  align-items: center;
+  line-height: 1.5;
+}
+
+.panel .unused {
+  opacity: 0.4;
+}
+
+.swatch {
+  width: 0.7rem;
+  height: 0.7rem;
+  border-radius: 2px;
+}
+
+.heights {
+  padding-left: 1rem;
+  margin-left: auto;
+  font-variant-numeric: tabular-nums;
+  color: var(--muted);
+}

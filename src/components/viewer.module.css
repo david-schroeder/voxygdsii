@@ -24,6 +24,7 @@
 }
 
 .bar {
+  background: rgb(14 17 22 / 75%);
   position: absolute;
   right: 0;
   bottom: 0;
@@ -53,6 +54,6 @@
   background: #262e39;
 }
 
-.gpu {
+.stats {
   margin-left: auto;
 }

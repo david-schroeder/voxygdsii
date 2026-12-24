@@ -1,0 +1,234 @@
+import { parseGds, type GdsFile, type GdsPolygon } from "@/gds/parse";
+import { toRects, type Rect } from "@/gds/rects";
+import type { Pdk } from "@/pdk";
+import type { GdsLayer, LayerRule, Tech } from "@/pdk/tech";
+
+/** Rectangles per group. Groups let rays skip many rectangles with one test. */
+export const GROUP_SIZE = 8;
+
+// Sizes of the WGSL structs `Layer` and `Cell`.
+const LAYER_BYTES = 12;
+const CELL_BYTES = 32;
+
+/** Where to find a cell in the library, and its extent. */
+export interface CellInfo {
+  index: number;
+  /** Width of the space the cell takes up in its row, in sites. */
+  sites: number;
+  boxCount: number;
+  /** Extent of the shapes in nm, from the lower left corner of the cell's space. */
+  min: [x: number, y: number, z: number];
+  max: [x: number, y: number, z: number];
+  /** Indices into `Tech.layers` of the layers this cell uses. */
+  layers: Set<number>;
+}
+
+/**
+ * Every standard cell of a PDK, packed for the raytracer.
+ *
+ * Shapes are boxes, but only their rectangles are stored. Heights belong to the
+ * layer, so a box takes 8 bytes. A cell is a list of runs, one per layer it uses,
+ * sorted by height. A run is a list of rectangles.
+ *
+ * The matching WGSL declarations are in `raytracer.wgsl.ts`.
+ */
+export interface CellLibrary {
+  tech: Tech;
+  nmPerUnit: number;
+  cells: Map<string, CellInfo>;
+  /** Number of boxes in all cells. */
+  boxCount: number;
+  /** How far shapes reach out of their cell's space at most, in grid units. */
+  overhang: { x: number; y: number };
+  /** Per layer: bottom and top in grid units (f32), color. */
+  layerData: ArrayBuffer;
+  /**
+   * Per cell: lower left corner of its shapes from the corner of its space, their size,
+   * width of its space, bottom, top (all f32), first run | run count << 24.
+   */
+  cellData: ArrayBuffer;
+  /** Per run: layer | rectangle count << 8, index of its first entry in `rectData`. */
+  runData: Uint32Array<ArrayBuffer>;
+  /**
+   * Per rectangle: x0 | y0 << 16, x1 | y1 << 16, in grid units from the lower left
+   * corner of the cell's shapes. A run with more than `GROUP_SIZE` rectangles starts with the bounds
+   * of each group, in the same format.
+   */
+  rectData: Uint32Array<ArrayBuffer>;
+}
+
+const libraries = new Map<string, Promise<CellLibrary>>();
+
+/** Loads and packs a PDK's standard cells. Each PDK is only loaded once. */
+export function loadCellLibrary(pdk: Pdk): Promise<CellLibrary> {
+  let library = libraries.get(pdk.id);
+  if (!library) {
+    library = fetchCells(pdk).then((gds) => packCells(gds, pdk.tech));
+    libraries.set(pdk.id, library);
+    // Let the next call try again after a failure.
+    library.catch(() => libraries.delete(pdk.id));
+  }
+  return library;
+}
+
+async function fetchCells({ cells, tech }: Pdk): Promise<GdsFile> {
+  const response = await fetch(cells);
+  if (!response.ok || !response.body) {
+    throw new Error(`Could not load the ${tech.name} cells (HTTP ${response.status})`);
+  }
+  const unzipped = response.body.pipeThrough(new DecompressionStream("gzip"));
+  return parseGds(await new Response(unzipped).arrayBuffer());
+}
+
+/** Turns GDS cells into the packed form described at `CellLibrary`. */
+export function packCells({ cells, nmPerUnit }: GdsFile, tech: Tech): CellLibrary {
+  const lowestFirst = [...tech.layers.keys()].sort(
+    (a, b) => tech.layers[a].bottom - tech.layers[b].bottom,
+  );
+  const infos: CellLibrary["cells"] = new Map();
+  const cellData = new DataView(new ArrayBuffer(cells.size * CELL_BYTES));
+  const runData: number[] = [];
+  const rectData: number[] = [];
+  const overhang = { x: 0, y: 0 };
+  let boxCount = 0;
+
+  for (const [name, polygons] of cells) {
+    const runs = lowestFirst
+      .map((layer) => ({ layer, rects: layerRects(polygons, tech, layer, nmPerUnit) }))
+      .filter(({ rects }) => rects.length > 0);
+    if (runs.length === 0) continue;
+
+    const bounds = boundsOf(runs.flatMap(({ rects }) => rects));
+    const width = bounds.x1 - bounds.x0;
+    const height = bounds.y1 - bounds.y0;
+    if (width > 0xffff || height > 0xffff) throw new Error(`Cell ${name} is too large`);
+    const bottom = Math.min(...runs.map(({ layer }) => tech.layers[layer].bottom));
+    const top = Math.max(
+      ...runs.map(({ layer }) => tech.layers[layer].bottom + tech.layers[layer].thickness),
+    );
+
+    const space = cellSpace(polygons, tech, name);
+    const sites = (space.x1 - space.x0) / (tech.site.width / nmPerUnit);
+    const offset = { x: bounds.x0 - space.x0, y: bounds.y0 - space.y0 };
+    overhang.x = Math.max(overhang.x, -offset.x, bounds.x1 - space.x1);
+    overhang.y = Math.max(overhang.y, -offset.y, bounds.y1 - space.y1);
+    if (!isWhole(sites) || !isWhole((space.y1 - space.y0) / (tech.site.height / nmPerUnit), 1)) {
+      throw new Error(`Cell ${name} does not fit the ${tech.name} rows`);
+    }
+
+    const index = infos.size;
+    const cellFloats = [
+      ...[offset.x, offset.y, width, height, space.x1 - space.x0],
+      ...[bottom / nmPerUnit, top / nmPerUnit],
+    ];
+    cellFloats.forEach((v, i) => cellData.setFloat32(index * CELL_BYTES + i * 4, v, true));
+    cellData.setUint32(index * CELL_BYTES + 28, (runData.length / 2) | (runs.length << 24), true);
+    infos.set(name, {
+      index,
+      sites: Math.round(sites),
+      boxCount: runs.reduce((sum, { rects }) => sum + rects.length, 0),
+      min: [offset.x * nmPerUnit, offset.y * nmPerUnit, bottom],
+      max: [(offset.x + width) * nmPerUnit, (offset.y + height) * nmPerUnit, top],
+      layers: new Set(runs.map(({ layer }) => layer)),
+    });
+
+    const add = ({ x0, y0, x1, y1 }: Rect) =>
+      rectData.push(pack(x0 - bounds.x0, y0 - bounds.y0), pack(x1 - bounds.x0, y1 - bounds.y0));
+    for (const { layer, rects } of runs) {
+      runData.push(layer | (rects.length << 8), rectData.length / 2);
+      const groups = group(rects);
+      if (groups.length > 1) groups.map(boundsOf).forEach(add);
+      groups.flat().forEach(add);
+      boxCount += rects.length;
+    }
+  }
+
+  return {
+    tech,
+    nmPerUnit,
+    cells: infos,
+    boxCount,
+    overhang,
+    layerData: packLayers(tech, nmPerUnit),
+    cellData: cellData.buffer.slice(0, infos.size * CELL_BYTES),
+    runData: new Uint32Array(runData),
+    rectData: new Uint32Array(rectData),
+  };
+}
+
+function packLayers({ layers }: Tech, nmPerUnit: number): ArrayBuffer {
+  const data = new DataView(new ArrayBuffer(layers.length * LAYER_BYTES));
+  layers.forEach(({ bottom, thickness, color }, index) => {
+    data.setFloat32(index * LAYER_BYTES, bottom / nmPerUnit, true);
+    data.setFloat32(index * LAYER_BYTES + 4, (bottom + thickness) / nmPerUnit, true);
+    data.setUint32(index * LAYER_BYTES + 8, parseInt(color.slice(1), 16), true);
+  });
+  return data.buffer;
+}
+
+function pack(x: number, y: number): number {
+  return (x | (y << 16)) >>> 0;
+}
+
+/** The space that a cell takes up in its row. */
+function cellSpace(polygons: GdsPolygon[], tech: Tech, name: string): Rect {
+  const rects = toRects({ shapes: outlines(polygons, tech.boundary) });
+  if (rects.length === 0) throw new Error(`Cell ${name} has no boundary`);
+  return boundsOf(rects);
+}
+
+function isWhole(value: number, expected = Math.round(value)): boolean {
+  return Math.abs(value - expected) < 1e-6;
+}
+
+/** The rectangles of one layer, after applying the tech file's rules for it. */
+function layerRects(polygons: GdsPolygon[], tech: Tech, layer: number, nmPerUnit: number): Rect[] {
+  const { gds, keepInside, cutBy } = tech.layers[layer];
+  const shapes = outlines(polygons, gds);
+  if (shapes.length === 0) return [];
+  return toRects({
+    shapes,
+    keep: keepInside && grown(polygons, keepInside, nmPerUnit),
+    cut: cutBy && grown(polygons, cutBy, nmPerUnit),
+  });
+}
+
+function outlines(polygons: GdsPolygon[], [layer, datatype]: GdsLayer): Int32Array[] {
+  return polygons
+    .filter((polygon) => polygon.layer === layer && polygon.datatype === datatype)
+    .map(({ points }) => points);
+}
+
+function grown(polygons: GdsPolygon[], { gds, growX = 0 }: LayerRule, nmPerUnit: number) {
+  const shapes = outlines(polygons, gds);
+  const grow = Math.round(growX / nmPerUnit);
+  if (grow === 0) return shapes;
+  return toRects({ shapes }).map(({ x0, y0, x1, y1 }) => {
+    const [left, right] = [x0 - grow, x1 + grow];
+    return [left, y0, right, y0, right, y1, left, y1];
+  });
+}
+
+/** Splits rectangles into compact groups. Every group but the last one is full. */
+function group(rects: Rect[]): Rect[][] {
+  if (rects.length <= GROUP_SIZE) return [rects];
+  const bounds = boundsOf(rects);
+  const wide = bounds.x1 - bounds.x0 > bounds.y1 - bounds.y0;
+  const sorted = rects.toSorted((a, b) =>
+    wide ? a.x0 + a.x1 - b.x0 - b.x1 : a.y0 + a.y1 - b.y0 - b.y1,
+  );
+  const groups = Math.ceil(rects.length / GROUP_SIZE);
+  const half = Math.floor(groups / 2) * GROUP_SIZE;
+  return [...group(sorted.slice(0, half)), ...group(sorted.slice(half))];
+}
+
+function boundsOf(rects: Rect[]): Rect {
+  const bounds = { x0: Infinity, y0: Infinity, x1: -Infinity, y1: -Infinity };
+  for (const { x0, y0, x1, y1 } of rects) {
+    bounds.x0 = Math.min(bounds.x0, x0);
+    bounds.y0 = Math.min(bounds.y0, y0);
+    bounds.x1 = Math.max(bounds.x1, x1);
+    bounds.y1 = Math.max(bounds.y1, y1);
+  }
+  return bounds;
+}

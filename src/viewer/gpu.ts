@@ -9,9 +9,7 @@ const LINUX_HINT = "On Linux, see “Opening the viewer” in the README.";
 /**
  * Gets a WebGPU device on real hardware, or throws an error meant for the user.
  *
- * We do this ourselves instead of letting three.js do it because three.js
- * accepts software adapters and falls back to WebGL2, and the viewer is not
- * usable on either.
+ * Software adapters are rejected, because the viewer is not usable on them.
  */
 export async function acquireGpu(): Promise<Gpu> {
   if (!window.isSecureContext) {

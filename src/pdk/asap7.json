@@ -1,0 +1,271 @@
+{
+  "format": 1,
+  "name": "ASAP7",
+  "version": "r1p7, cells 28 (2022-01-21)",
+  "license": "BSD-3-Clause",
+  "site": {
+    "width": 54,
+    "height": 270
+  },
+  "boundary": [100, 0],
+  "layers": [
+    {
+      "name": "STI",
+      "gds": [100, 0],
+      "bottom": -40,
+      "thickness": 40,
+      "color": "#4a5259",
+      "material": "oxide",
+      "source": "Table 6.1 in V. Vashishtha, Predictive Process Design Kits for the 7 nm and 5 nm Technology Nodes, ASU 2019. Drawn over the cell boundary."
+    },
+    {
+      "name": "Fin",
+      "gds": [2, 0],
+      "bottom": 0,
+      "thickness": 32,
+      "color": "#8c99a8",
+      "material": "silicon",
+      "source": "asap7_pdk_r1p7/models/hspice/7nm_TT_160803.pm, hfin",
+      "keepInside": {
+        "gds": [11, 0],
+        "growX": 19
+      }
+    },
+    {
+      "name": "S/D epi (NMOS)",
+      "gds": [11, 0],
+      "bottom": 0,
+      "thickness": 38,
+      "color": "#33736b",
+      "material": "silicon",
+      "source": "Fig. 3.1, drawn to scale, in V. Vashishtha, Predictive Process Design Kits for the 7 nm and 5 nm Technology Nodes, ASU 2019",
+      "keepInside": {
+        "gds": [12, 0]
+      },
+      "cutBy": {
+        "gds": [7, 0],
+        "growX": 9
+      }
+    },
+    {
+      "name": "S/D epi (PMOS)",
+      "gds": [11, 0],
+      "bottom": 0,
+      "thickness": 38,
+      "color": "#8f663d",
+      "material": "silicon",
+      "source": "Fig. 3.1, drawn to scale, in V. Vashishtha, Predictive Process Design Kits for the 7 nm and 5 nm Technology Nodes, ASU 2019",
+      "keepInside": {
+        "gds": [13, 0]
+      },
+      "cutBy": {
+        "gds": [7, 0],
+        "growX": 9
+      }
+    },
+    {
+      "name": "Gate",
+      "gds": [7, 0],
+      "bottom": 0,
+      "thickness": 56,
+      "color": "#854542",
+      "material": "metal",
+      "source": "asap7sc7p5t_28/CDL/xAct3D_extracted, $thickness",
+      "cutBy": {
+        "gds": [10, 0]
+      }
+    },
+    {
+      "name": "SDT",
+      "gds": [88, 0],
+      "bottom": 38,
+      "thickness": 39,
+      "color": "#6b5633",
+      "material": "metal",
+      "source": "Bottom from Fig. 3.1, drawn to scale, in V. Vashishtha, Predictive Process Design Kits for the 7 nm and 5 nm Technology Nodes, ASU 2019. Top is the bottom of LISD."
+    },
+    {
+      "name": "LIG",
+      "gds": [16, 0],
+      "bottom": 56,
+      "thickness": 48,
+      "color": "#804d70",
+      "material": "metal",
+      "source": "asap7sc7p5t_28/CDL/xAct3D_extracted, $thickness"
+    },
+    {
+      "name": "LISD",
+      "gds": [17, 0],
+      "bottom": 77,
+      "thickness": 27,
+      "color": "#8f703d",
+      "material": "metal",
+      "source": "asap7sc7p5t_28/CDL/xAct3D_extracted, $thickness",
+      "cutBy": {
+        "gds": [16, 0]
+      }
+    },
+    {
+      "name": "V0",
+      "gds": [18, 0],
+      "bottom": 104,
+      "thickness": 39.6,
+      "color": "#b8bfc7",
+      "material": "metal",
+      "source": "Same resistance as V1 on the same cut (asap7sc7p5t_28/CDL/xAct3D_extracted), so the same height"
+    },
+    {
+      "name": "M1",
+      "gds": [19, 0],
+      "bottom": 143.6,
+      "thickness": 36,
+      "color": "#4d66a8",
+      "material": "metal",
+      "source": "Table 3.1 in V. Vashishtha, Predictive Process Design Kits for the 7 nm and 5 nm Technology Nodes, ASU 2019"
+    },
+    {
+      "name": "V1",
+      "gds": [21, 0],
+      "bottom": 179.6,
+      "thickness": 39.6,
+      "color": "#8c91b3",
+      "material": "metal",
+      "source": "Table 3.1 in V. Vashishtha, Predictive Process Design Kits for the 7 nm and 5 nm Technology Nodes, ASU 2019"
+    },
+    {
+      "name": "M2",
+      "gds": [20, 0],
+      "bottom": 219.2,
+      "thickness": 36,
+      "color": "#705ea8",
+      "material": "metal",
+      "source": "Table 3.1 in V. Vashishtha, Predictive Process Design Kits for the 7 nm and 5 nm Technology Nodes, ASU 2019"
+    },
+    {
+      "name": "V2",
+      "gds": [25, 0],
+      "bottom": 255.2,
+      "thickness": 39.6,
+      "color": "#739e99",
+      "material": "metal",
+      "source": "Table 3.1 in V. Vashishtha, Predictive Process Design Kits for the 7 nm and 5 nm Technology Nodes, ASU 2019"
+    },
+    {
+      "name": "M3",
+      "gds": [30, 0],
+      "bottom": 294.8,
+      "thickness": 36,
+      "color": "#338782",
+      "material": "metal",
+      "source": "Table 3.1 in V. Vashishtha, Predictive Process Design Kits for the 7 nm and 5 nm Technology Nodes, ASU 2019"
+    },
+    {
+      "name": "V3",
+      "gds": [35, 0],
+      "bottom": 330.8,
+      "thickness": 39.6,
+      "color": "#9ba940",
+      "material": "metal",
+      "source": "Table 3.1 in V. Vashishtha, Predictive Process Design Kits for the 7 nm and 5 nm Technology Nodes, ASU 2019"
+    },
+    {
+      "name": "M4",
+      "gds": [40, 0],
+      "bottom": 370.4,
+      "thickness": 48,
+      "color": "#93e837",
+      "material": "metal",
+      "source": "Table 3.1 in V. Vashishtha, Predictive Process Design Kits for the 7 nm and 5 nm Technology Nodes, ASU 2019"
+    },
+    {
+      "name": "V4",
+      "gds": [45, 0],
+      "bottom": 418.4,
+      "thickness": 52.8,
+      "color": "#deac5e",
+      "material": "metal",
+      "source": "Table 3.1 in V. Vashishtha, Predictive Process Design Kits for the 7 nm and 5 nm Technology Nodes, ASU 2019"
+    },
+    {
+      "name": "M5",
+      "gds": [50, 0],
+      "bottom": 471.2,
+      "thickness": 48,
+      "color": "#dcd146",
+      "material": "metal",
+      "source": "Table 3.1 in V. Vashishtha, Predictive Process Design Kits for the 7 nm and 5 nm Technology Nodes, ASU 2019"
+    },
+    {
+      "name": "V5",
+      "gds": [55, 0],
+      "bottom": 519.2,
+      "thickness": 52.8,
+      "color": "#ffe6bf",
+      "material": "metal",
+      "source": "Table 3.1 in V. Vashishtha, Predictive Process Design Kits for the 7 nm and 5 nm Technology Nodes, ASU 2019"
+    },
+    {
+      "name": "M6",
+      "gds": [60, 0],
+      "bottom": 572.0,
+      "thickness": 64,
+      "color": "#ffe6bf",
+      "material": "metal",
+      "source": "Table 3.1 in V. Vashishtha, Predictive Process Design Kits for the 7 nm and 5 nm Technology Nodes, ASU 2019"
+    },
+    {
+      "name": "V6",
+      "gds": [65, 0],
+      "bottom": 636.0,
+      "thickness": 70.4,
+      "color": "#ff8000",
+      "material": "metal",
+      "source": "Table 3.1 in V. Vashishtha, Predictive Process Design Kits for the 7 nm and 5 nm Technology Nodes, ASU 2019"
+    },
+    {
+      "name": "M7",
+      "gds": [70, 0],
+      "bottom": 706.4,
+      "thickness": 64,
+      "color": "#ff8000",
+      "material": "metal",
+      "source": "Table 3.1 in V. Vashishtha, Predictive Process Design Kits for the 7 nm and 5 nm Technology Nodes, ASU 2019"
+    },
+    {
+      "name": "V7",
+      "gds": [75, 0],
+      "bottom": 770.4,
+      "thickness": 70.4,
+      "color": "#ff8000",
+      "material": "metal",
+      "source": "Table 3.1 in V. Vashishtha, Predictive Process Design Kits for the 7 nm and 5 nm Technology Nodes, ASU 2019"
+    },
+    {
+      "name": "M8",
+      "gds": [80, 0],
+      "bottom": 840.8,
+      "thickness": 80,
+      "color": "#e61f0d",
+      "material": "metal",
+      "source": "Table 3.1 in V. Vashishtha, Predictive Process Design Kits for the 7 nm and 5 nm Technology Nodes, ASU 2019"
+    },
+    {
+      "name": "V8",
+      "gds": [85, 0],
+      "bottom": 920.8,
+      "thickness": 88,
+      "color": "#e61f0d",
+      "material": "metal",
+      "source": "Table 3.1 in V. Vashishtha, Predictive Process Design Kits for the 7 nm and 5 nm Technology Nodes, ASU 2019"
+    },
+    {
+      "name": "M9",
+      "gds": [90, 0],
+      "bottom": 1008.8,
+      "thickness": 80,
+      "color": "#5e00e6",
+      "material": "metal",
+      "source": "Table 3.1 in V. Vashishtha, Predictive Process Design Kits for the 7 nm and 5 nm Technology Nodes, ASU 2019"
+    }
+  ]
+}

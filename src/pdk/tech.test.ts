@@ -1,0 +1,114 @@
+import { existsSync, readFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
+import { describe, expect, test } from "vitest";
+
+import { PDKS } from ".";
+import { parseTech } from "./tech";
+
+const [asap7, sg13g2] = PDKS.map(({ tech }) => tech);
+const layerOf = (tech: typeof asap7, name: string) => {
+  const layer = tech.layers.find((candidate) => candidate.name === name);
+  if (!layer) throw new Error(`No layer ${name}`);
+  return layer;
+};
+
+describe("parseTech", () => {
+  const layer = {
+    name: "M1",
+    gds: [19, 0],
+    bottom: 0,
+    thickness: 36,
+    color: "#39bfff",
+    material: "metal",
+    source: "test",
+  };
+  const tech = {
+    format: 1,
+    name: "Test",
+    version: "1",
+    license: "MIT",
+    site: { width: 54, height: 270 },
+    boundary: [100, 0],
+    layers: [layer],
+  };
+
+  test("accepts a valid file", () => {
+    expect(parseTech(tech)).toEqual(tech);
+  });
+
+  test.each([
+    ["a missing height", { bottom: undefined }, 'Layer "M1": bottom must be a number'],
+    ["a flat layer", { thickness: 0 }, 'Layer "M1": thickness must be positive'],
+    ["a bad color", { color: "blue" }, 'Layer "M1": color must look like #39bfff'],
+    ["a bad GDS layer", { gds: [19] }, 'Layer "M1": gds must be [layer, datatype]'],
+    ["a misspelled field", { cutby: {} }, 'Layer "M1": unknown field "cutby"'],
+    ["a bad rule", { cutBy: { gds: 7 } }, 'Layer "M1", cutBy: gds must be [layer, datatype]'],
+  ])("names the layer when there is %s", (_, change, message) => {
+    expect(() => parseTech({ ...tech, layers: [{ ...layer, ...change }] })).toThrow(message);
+  });
+
+  test("rejects a missing or flat site", () => {
+    expect(() => parseTech({ ...tech, site: undefined })).toThrow("site must be an object");
+    expect(() => parseTech({ ...tech, site: { width: 0, height: 1 } })).toThrow(
+      "Tech file, site: width must be positive",
+    );
+  });
+
+  test("rejects duplicate layers", () => {
+    expect(() => parseTech({ ...tech, layers: [layer, layer] })).toThrow("defined twice");
+  });
+});
+
+test("ASAP7 layers from V0 up are stacked without gaps", () => {
+  const stack = asap7.layers.slice(asap7.layers.findIndex(({ name }) => name === "V0"));
+  expect(stack).toHaveLength(18);
+  let height = layerOf(asap7, "LISD").bottom + layerOf(asap7, "LISD").thickness;
+  for (const { name, bottom, thickness } of stack) {
+    expect(bottom, name).toBeCloseTo(height, 6);
+    height = bottom + thickness;
+  }
+});
+
+// These compare the tech files with the PDKs themselves, on machines that have them.
+
+const ASAP7_NETLISTS = join(
+  process.env.ASAP7_ROOT ?? join(homedir(), "asap7"),
+  "asap7sc7p5t_28/CDL/xAct3D_extracted/asap7sc7p5t_28_R.sp",
+);
+test.skipIf(!existsSync(ASAP7_NETLISTS))("ASAP7 heights match the extracted netlists", () => {
+  const netlists = readFileSync(ASAP7_NETLISTS, "utf8").replaceAll("\n+", " ");
+  const counts = new Map<string, Map<number, number>>();
+  for (const [, layer, meters] of netlists.matchAll(/\$layer=(\S+)\s+\$thickness=(\S+)/g)) {
+    const nm = Number((Number(meters) * 1e9).toFixed(1));
+    const byThickness = counts.get(layer) ?? new Map<number, number>();
+    counts.set(layer, byThickness.set(nm, (byThickness.get(nm) ?? 0) + 1));
+  }
+  // Where layers overlap, the extraction reports combined values. Use the common one.
+  const usual = (layer: string) =>
+    [...(counts.get(layer) ?? [])].sort((a, b) => b[1] - a[1])[0]?.[0];
+  expect(usual("Gate_1")).toBe(layerOf(asap7, "Gate").thickness);
+  for (const name of ["LIG", "LISD", "M1", "M2"]) {
+    expect(usual(name), name).toBe(layerOf(asap7, name).thickness);
+  }
+});
+
+const SG13G2_STACK = join(
+  process.env.SG13G2_ROOT ?? join(homedir(), "IHP-Open-PDK/ihp-sg13g2"),
+  "libs.tech/palace/workflow/SG13G2_100um.xml",
+);
+test.skipIf(!existsSync(SG13G2_STACK))("SG13G2 heights match the simulation stack", () => {
+  const xml = readFileSync(SG13G2_STACK, "utf8");
+  const attribute = (tag: string, key: string) => tag.match(`${key}="([^"]*)"`)?.[1];
+  const compared = [...xml.matchAll(/<Layer Name=[^>]*>/g)].flatMap(([tag]) => {
+    const gds = Number(attribute(tag, "Layer"));
+    const layer = sg13g2.layers.find((candidate) => candidate.gds[0] === gds);
+    if (!layer) return [];
+    const top = layer.bottom + layer.thickness;
+    expect(Math.abs(Number(attribute(tag, "Zmin")) * 1000 - layer.bottom)).toBeLessThan(1);
+    expect(Math.abs(Number(attribute(tag, "Zmax")) * 1000 - top)).toBeLessThan(1);
+    return [layer.name];
+  });
+  // The simulation has no polysilicon.
+  expect(compared).toHaveLength(sg13g2.layers.length - 1);
+});

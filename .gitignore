@@ -46,9 +46,14 @@ next-env.d.ts
 .claude/settings.local.json
 CLAUDE.local.md
 
-# layouts are huge and often under NDA; small test fixtures are the exception
+# layouts are huge and often under NDA; test fixtures and the bundled open
+# PDK cells are the exception
 *.gds
 *.gds.gz
 *.gdsii
 *.oas
 !/e2e/fixtures/**
+!/public/pdks/**
+
+# tech files for PDKs under NDA
+/pdks/private/
