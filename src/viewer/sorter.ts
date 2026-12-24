@@ -118,6 +118,9 @@ export class Sorter {
   /** Sorts cells by row and site. Returns the start of every row, and the cells. */
   sortCells({ cells, rowCount }: Layout): { starts: GPUBuffer; placed: GPUBuffer } {
     const count = cells.length / 2;
+    if (count === 0) {
+      return { starts: createStorage(this.device, 1), placed: createStorage(this.device, 1) };
+    }
     const job = new Job(this.device);
     const sorted = this.sort(job, cells, SITE_SHIFT, 32 + bitsFor(rowCount - 1));
     const placed = job.createResult(count);

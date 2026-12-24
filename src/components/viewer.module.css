@@ -3,6 +3,16 @@
   inset: 0;
 }
 
+/* While a file is dragged over the page. */
+.viewer[data-dropping="true"]::after {
+  position: absolute;
+  inset: 0.5rem;
+  pointer-events: none;
+  content: "";
+  border: 2px dashed var(--muted);
+  border-radius: 8px;
+}
+
 .canvas {
   position: absolute;
   inset: 0;

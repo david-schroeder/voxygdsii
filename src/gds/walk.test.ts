@@ -79,3 +79,10 @@ test("repeats grids, and counts what it can't place", () => {
   expect(skipped).toBe(5);
   expect(topCells(gds)).toEqual(["top"]);
 });
+
+test("sorts cells that are in no other by what they draw", () => {
+  const grid = reference("a", { columns: 3, rows: 2 });
+  const gds = gdsOf({ small: [reference("a")], a: [], large: [grid], medium: [grid].slice(1) });
+  gds.cells.get("medium")!.references = [reference("small")];
+  expect(topCells(gds)).toEqual(["large", "medium"]);
+});

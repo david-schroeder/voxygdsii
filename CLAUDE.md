@@ -2,9 +2,9 @@
 
 # voxy_gds
 
-A web-based 3D GDSII renderer for very large designs: a raytracer built on WebGPU compute shaders. So
-far it shows the standard cells of the bundled PDKs, and `gcd`, a small placed and routed ASAP7
-design, if its file is there. Opening your own GDSII files is not implemented yet.
+A web-based 3D GDSII renderer for very large designs: a raytracer built on WebGPU compute shaders. It
+shows the user's own files, the standard cells of the bundled PDKs, and `gcd`, a small placed and
+routed ASAP7 design, if its file is there.
 
 ## Commands
 
@@ -23,14 +23,16 @@ To launch the app and look at it, use the `run-viewer` skill.
   - `gpu.ts` gets the WebGPU device.
   - `viewport.ts` owns the canvas, camera, controls and frame loop.
   - `cell-library.ts` loads a PDK's standard cells once and packs them for the GPU.
-  - `design.ts` finds the placed cells and the wires in a GDSII file. It runs in `design.worker.ts`.
+  - `design.ts` finds the placed cells and the wires in a GDSII file. It runs in `design.worker.ts`,
+    which `load-design.ts` starts.
   - `layout.ts` packs placed cells, in any order. It also makes rows of random cells.
   - `loose-layers.ts` packs what is outside the cells: wires on tracks, and boxes anywhere.
   - `cell-cover.ts` finds shapes that cells hide, like the lowest power rails.
   - `sorter.ts` sorts a layout on the GPU, merges its wires and maps where there is anything.
     `sorter.wgsl.ts` has the shaders.
   - `raytracer.ts` uploads layouts and runs the passes. `raytracer.wgsl.ts` has the shaders.
-- `src/gds/`: GDSII parser, walking through nested cells, and splitting polygons into rectangles
+- `src/gds/`: GDSII parser, walking through nested cells, and splitting polygons into rectangles.
+  `test-file.ts` writes files for the tests.
 - `src/pdk/`: one tech file per PDK (layer heights, colors and tracks) and their validator
 - `public/pdks/`: the PDKs' standard cells as gzipped GDSII, with their licenses. Git ignores the
   `designs` folders in it, because `gcd` has no clear license.

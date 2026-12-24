@@ -1,33 +1,25 @@
 import { describe, expect, test } from "vitest";
 
 import { parseGds } from "./parse";
+import {
+  bytesOf,
+  cellStart,
+  END,
+  END_OF_ELEMENT,
+  HEADER,
+  integers,
+  nameOf,
+  record,
+  UNITS,
+  xy,
+} from "./test-file";
 
-const record = (type: number, ...data: number[]) => [
-  0,
-  4 + data.length,
-  type >> 8,
-  type & 0xff,
-  ...data,
-];
-const HEADER = record(0x0002, 2, 88);
-// 0.001 user units and 1e-9 m per grid unit, copied from a real file.
-const UNITS = record(
-  0x0305,
-  ...[0x3e, 0x41, 0x89, 0x37, 0x4b, 0xc6, 0xa7, 0xf0],
-  ...[0x39, 0x44, 0xb8, 0x2f, 0xa0, 0x9b, 0x5a, 0x54],
-);
-const CELL = record(0x0606, ...new TextEncoder().encode("INV\0"));
-const END = record(0x0400);
-const integers = (...numbers: number[]) =>
-  numbers.flatMap((n) => [n >> 24, n >> 16, n >> 8, n].map((byte) => byte & 0xff));
-const xy = (...points: number[]) => record(0x1003, ...integers(...points));
-const END_OF_ELEMENT = record(0x1100);
-const file = (...records: number[][]) => new Uint8Array(records.flat()).buffer;
+const CELL = cellStart("INV");
+const file = (...records: number[][]) => bytesOf(HEADER, ...records).buffer;
 
 test("reads units, cell names and polygons", () => {
   const { nmPerUnit, cells } = parseGds(
     file(
-      HEADER,
       UNITS,
       CELL,
       record(0x0800),
@@ -47,7 +39,7 @@ test("reads units, cell names and polygons", () => {
 });
 
 test("reads references, with their orientation and grid", () => {
-  const name = record(0x1206, ...new TextEncoder().encode("VIA1"));
+  const name = nameOf("VIA1");
   const mirrored = record(0x1a01, 0x80, 0);
   // 180 as a GDS floating point number: 0.703125 * 16^2.
   const halfTurn = record(0x1c05, 0x42, 0xb4, 0, 0, 0, 0, 0, 0);
@@ -96,4 +88,11 @@ describe("paths", () => {
 test("notices a file that is cut off", () => {
   expect(() => parseGds(file(UNITS, CELL))).toThrow("cut off");
   expect(() => parseGds(file(UNITS, [0, 40, 6, 6]))).toThrow("damaged");
+});
+
+test("recognizes other files", () => {
+  const parse = (text: string) => () => parseGds(new TextEncoder().encode(text).buffer);
+  expect(parse("Hello")).toThrow("not a GDSII file");
+  expect(parse("")).toThrow("not a GDSII file");
+  expect(parse("%SEMI-OASIS\r\n")).toThrow("OASIS files are not supported");
 });

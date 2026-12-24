@@ -84,6 +84,15 @@ function sliceIntoRows({ shapes, keep, cut }: Regions): Rect[] {
   return rects;
 }
 
+/** Whether all edges are horizontal or vertical. */
+export function isRectilinear(outline: Outline): boolean {
+  for (let i = 0; i < outline.length; i += 2) {
+    const j = (i + 2) % outline.length;
+    if (outline[i] !== outline[j] && outline[i + 1] !== outline[j + 1]) return false;
+  }
+  return true;
+}
+
 interface TallOutline {
   outline: Outline;
   low: number;
@@ -91,14 +100,11 @@ interface TallOutline {
 }
 
 function withHeights(outline: Outline): TallOutline {
+  if (!isRectilinear(outline)) throw new Error("Slanted edges are not supported yet");
   let [low, high] = [Infinity, -Infinity];
-  for (let i = 0; i < outline.length; i += 2) {
-    const j = (i + 2) % outline.length;
-    if (outline[i] !== outline[j] && outline[i + 1] !== outline[j + 1]) {
-      throw new Error("Slanted edges are not supported yet");
-    }
-    low = Math.min(low, outline[i + 1]);
-    high = Math.max(high, outline[i + 1]);
+  for (let i = 1; i < outline.length; i += 2) {
+    low = Math.min(low, outline[i]);
+    high = Math.max(high, outline[i]);
   }
   return { outline, low, high };
 }

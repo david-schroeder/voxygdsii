@@ -5,7 +5,7 @@ import { describe, expect, test } from "vitest";
 import { parseGds, type GdsFile, type GdsReference } from "@/gds/parse";
 import { PDKS } from "@/pdk";
 
-import { readDesign } from "./design";
+import { readDesign, techOf } from "./design";
 import { unpackCell, type Layout } from "./layout";
 import { unpackWire, type PackedWires } from "./loose-layers";
 
@@ -154,7 +154,58 @@ describe("readDesign", () => {
       tech,
     );
     expect({ cellCount, cells: skipped.cells }).toEqual({ cellCount: 2, cells: 2 });
-    expect(() => readDesign({ ...design([]), cells: new Map() }, tech)).toThrow("no placed cells");
+    expect(() => readDesign({ ...design([]), cells: new Map() }, tech)).toThrow("no cells");
+  });
+
+  test("reads files without standard cells, or with nothing else", () => {
+    const { cells } = design([], [rect(20, 0, 36, 90, 54), rect(20, 0, 72, 90, 90)]);
+    const only = (...names: string[]) => ({
+      ...design([]),
+      cells: new Map(names.map((name) => [name, cells.get(name)!])),
+    });
+    const block = readDesign(only("top", "VIA"), tech);
+    expect(block).toMatchObject({ cellCount: 0, rowCount: 0, looseCount: 2 });
+    expect(block.skipped.tops).toBe(1);
+    // M2 at its published height.
+    expect([block.min[0], block.min[2]]).toEqual([0, 219.2]);
+    expect(block.max[0]).toBe(90);
+    expect(block.max[1]).toBe(90);
+    expect(block.cellHeights).toEqual([0, 0]);
+
+    const single = readDesign(only(INVERTER), tech);
+    expect(single).toMatchObject({ cellCount: 1, rowCount: 1, looseCount: 0 });
+  });
+
+  test("looks into cells that fit the rows but can't be packed", () => {
+    const { boundary } = tech;
+    const outline = { ...rect(boundary[0], 0, 0, 54, 270), datatype: boundary[1] };
+    const slanted = { ...rect(19, 0, 0, 0, 0), points: Int32Array.from([0, 0, 18, 0, 18, 18], nm) };
+    const gds = design([cell(540, 270), cell(540, 0, { name: "odd" })]);
+    gds.cells.set("odd", {
+      ...{ polygons: [outline, slanted, rect(20, 0, 36, 54, 54)] },
+      ...{ references: [], skippedPaths: 0 },
+    });
+    const layout = readDesign(gds, tech);
+    expect(layout.cellCount).toBe(1);
+    // The silicon of ASAP7 is drawn from the outlines.
+    expect(countsOf(layout)).toEqual({ STI: { pieces: 1 }, M2: { wires: 2 } });
+    expect(skippedIn(layout)).toEqual({ M1: 1 });
+  });
+
+  test("finds out which PDK a file is made with", () => {
+    const techs = PDKS.map(({ tech }) => tech);
+    const drawing = (...layers: number[]) =>
+      design(
+        [],
+        layers.map((layer) => rect(layer, 0, 0, 9, 9)),
+      );
+    // Both PDKs use layer 30, but only SG13G2 uses 8 and 10.
+    const [asap7, sg13g2] = techs;
+    const alone = (gds: GdsFile) => ({ ...gds, cells: new Map([["top", gds.cells.get("top")!]]) });
+    expect(techOf(alone(drawing(30, 8, 10)), techs)).toBe(sg13g2);
+    expect(techOf(alone(drawing(30)), techs)).toBe(asap7);
+    expect(techOf(alone(drawing(30)), techs.toReversed())).toBe(sg13g2);
+    expect(techOf(alone(drawing(999)), techs)).toBeNull();
   });
 });
 

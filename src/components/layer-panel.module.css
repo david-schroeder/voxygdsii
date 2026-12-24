@@ -10,7 +10,8 @@
   border-radius: 6px;
 }
 
-.panel select {
+.panel select,
+.panel button {
   display: block;
   width: 100%;
   margin-bottom: 0.375rem;
@@ -21,6 +22,37 @@
   background: #1c222b;
   border: 1px solid #343c48;
   border-radius: 4px;
+}
+
+.panel button {
+  cursor: pointer;
+}
+
+.panel button:hover {
+  background: #262e39;
+}
+
+.status,
+.problem {
+  max-width: 17rem;
+  margin: 0.375rem 0;
+  overflow-wrap: anywhere;
+}
+
+.status {
+  color: var(--muted);
+  /* Most things load too fast to read this. */
+  animation: appear 0s 0.3s both;
+}
+
+.problem {
+  color: #ff9d8a;
+}
+
+@keyframes appear {
+  from {
+    visibility: hidden;
+  }
 }
 
 .panel ul {

@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type DragEvent } from "react";
 
 import { PDKS, type Pdk } from "@/pdk";
 import type { Content, View, Viewport } from "@/viewer/viewport";
@@ -11,6 +11,12 @@ import styles from "./viewer.module.css";
 interface Selection {
   pdk: Pdk;
   content: Content;
+}
+
+/** Why a selection can't be shown. */
+interface Failure {
+  selection: Selection;
+  message: string;
 }
 
 interface Props {
@@ -29,6 +35,11 @@ export function Viewer({ designs }: Props) {
   const [viewport, setViewport] = useState<Viewport | null>(null);
   const [selection, setSelection] = useState(() => defaultOf(PDKS[0], designs));
   const [view, setView] = useState<View | null>(null);
+  /** The user's own file, and the PDK it is made with. */
+  const [opened, setOpened] = useState<{ pdk: Pdk; file: File } | null>(null);
+  const [failure, setFailure] = useState<Failure | null>(null);
+  const [isDropping, setIsDropping] = useState(false);
+  /** Something that can only be solved by reloading the page. */
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
@@ -60,26 +71,56 @@ export function Viewer({ designs }: Props) {
 
   useEffect(() => {
     viewport?.show(selection.pdk, selection.content).then(
-      (shown) => shown && setView(shown),
-      (reason: unknown) => setError(messageOf(reason)),
+      (shown) => {
+        if (!shown) return;
+        setView(shown);
+        const { pdk, content } = shown;
+        if (content.kind === "file") setOpened({ pdk, file: content.file });
+      },
+      (reason: unknown) => setFailure({ selection, message: messageOf(reason) }),
     );
   }, [viewport, selection]);
 
+  const problem = failure?.selection === selection ? failure.message : null;
+  const isLoading = !problem && view?.content !== selection.content;
+  const openFile = (file: File) =>
+    setSelection({ pdk: view?.pdk ?? selection.pdk, content: { kind: "file", file } });
+
+  function onDrag(event: DragEvent) {
+    // Without this, the browser would leave the page and open the file itself.
+    event.preventDefault();
+    const { currentTarget, relatedTarget } = event;
+    const isInside = relatedTarget instanceof Node && currentTarget.contains(relatedTarget);
+    setIsDropping(event.type === "dragover" || (event.type === "dragleave" && isInside));
+    const [file] = event.type === "drop" ? event.dataTransfer.files : [];
+    if (file) openFile(file);
+  }
+
   return (
-    <div className={styles.viewer}>
+    <div
+      className={styles.viewer}
+      data-dropping={isDropping}
+      onDragOver={onDrag}
+      onDragLeave={onDrag}
+      onDrop={onDrag}
+    >
       <div ref={containerRef} className={styles.canvas} />
 
-      {error && (
+      {(error || (!view && problem)) && (
         <p className={styles.message} role="alert">
-          {error}
+          {error ?? problem}
         </p>
       )}
-      {!error && !view && <p className={styles.message}>Starting GPU…</p>}
+      {!error && !problem && !view && <p className={styles.message}>Starting GPU…</p>}
       {!error && viewport && view && (
         <>
           <LayerPanel
             view={view}
             designs={designs}
+            file={opened?.pdk === view.pdk ? opened.file : null}
+            status={isLoading ? `Loading ${nameOf(selection.content)}…` : null}
+            problem={problem}
+            onOpenFile={openFile}
             onSelectPdk={(pdk) => setSelection(defaultOf(pdk, designs))}
             onSelectContent={(content) => setSelection({ pdk: view.pdk, content })}
           />
@@ -98,14 +139,21 @@ export function Viewer({ designs }: Props) {
   );
 }
 
+function nameOf(content: Content): string {
+  if (content.kind === "random") return "random rows";
+  return content.kind === "file" ? content.file.name : content.name;
+}
+
 function summaryOf({ layout, content }: View): string {
-  const parts = [`${format(layout.boxCount)} boxes`];
-  if (content.kind !== "cell") {
-    parts[0] = `${format(layout.cellCount)} cells in ${format(layout.rowCount)} rows, ${parts[0]}`;
+  const parts: string[] = [];
+  if (layout.cellCount > 0) {
+    const { cellCount, rowCount } = layout;
+    const cells = `${format(cellCount)} cells in ${format(rowCount)} rows, `;
+    parts.push(`${content.kind === "cell" ? "" : cells}${format(layout.boxCount)} boxes`);
   }
   if (layout.looseCount > 0) parts.push(`${format(layout.looseCount)} wires and vias`);
-  const { cells, shapes, other } = layout.skipped;
-  const skipped = [...shapes.values()].reduce((sum, count) => sum + count, cells + other);
+  const { cells, shapes, other, tops } = layout.skipped;
+  const skipped = [...shapes.values()].reduce((sum, count) => sum + count, cells + other + tops);
   if (skipped > 0) parts.push(`${format(skipped)} not shown`);
   parts.push(`library ${(layout.library.bytes / 1e6).toFixed(1)} MB`);
   return parts.join(" · ");
@@ -113,7 +161,7 @@ function summaryOf({ layout, content }: View): string {
 
 /** Says what is missing from the picture. */
 function skippedIn({ layout }: View): string | undefined {
-  const { cells, shapes, other } = layout.skipped;
+  const { cells, shapes, other, tops } = layout.skipped;
   const { layers } = layout.library.tech;
   const lines = [...shapes]
     .sort(([a], [b]) => layers[a].bottom - layers[b].bottom)
@@ -123,6 +171,7 @@ function skippedIn({ layout }: View): string | undefined {
     );
   if (cells > 0) lines.push(`${format(cells)} cells off the rows`);
   if (other > 0) lines.push(`${format(other)} paths or cells at odd angles`);
+  if (tops > 0) lines.push(`${format(tops)} cells outside the largest one`);
   return lines.length > 0 ? `Not shown yet:\n${lines.join("\n")}` : undefined;
 }
 

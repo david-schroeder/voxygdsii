@@ -11,7 +11,7 @@ export interface Placement {
 
 export const UNMOVED: Placement = { mirrored: false, quarterTurns: 0, x: 0, y: 0 };
 
-interface Visitor {
+export interface Visitor {
   /** Called for every cell that is placed. Return false to not look inside. */
   enter?: (name: string, placement: Placement) => boolean;
   /**
@@ -59,12 +59,26 @@ export function walk(gds: GdsFile, name: string, visitor: Visitor, placement = U
   }
 }
 
-/** The names of the cells that no other cell contains. */
+/** The names of the cells that no other cell contains, from the largest to the smallest. */
 export function topCells({ cells }: GdsFile): string[] {
   const inner = new Set(
     [...cells.values()].flatMap(({ references }) => references.map(({ name }) => name)),
   );
-  return [...cells.keys()].filter((name) => !inner.has(name));
+  const sizes = new Map<string, number>();
+  // Counts everything that a cell draws, including the cells in it.
+  const sizeOf = (name: string): number => {
+    const known = sizes.get(name);
+    if (known !== undefined) return known;
+    // In case that a damaged file has a cell inside itself.
+    sizes.set(name, 0);
+    const cell = cells.get(name);
+    if (!cell) return 0;
+    let size = cell.polygons.length;
+    for (const { name, columns, rows } of cell.references) size += columns * rows * sizeOf(name);
+    sizes.set(name, size);
+    return size;
+  };
+  return [...cells.keys()].filter((name) => !inner.has(name)).sort((a, b) => sizeOf(b) - sizeOf(a));
 }
 
 /** Moves a point from a cell to where the cell is placed. */

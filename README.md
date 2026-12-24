@@ -2,10 +2,9 @@
 
 A web-based 3D GDSII renderer for very large designs.
 
-So far it raytraces the standard cells of ASAP7 and IHP SG13G2, and `gcd`, a small placed and routed
-ASAP7 design, if you [add its file](#example-design). Everything in the design is drawn, including
-off-track shapes and metal fill, except for shapes with slanted edges. The status bar counts what is
-missing. Opening your own GDSII files is not implemented yet.
+It raytraces placed and routed designs and single blocks made with ASAP7 or IHP SG13G2. Everything
+is drawn, including off-track shapes and metal fill, except for shapes with slanted edges and cells
+that are turned by 90° or off the rows. The status bar counts what is missing.
 
 ## Opening the viewer
 
@@ -31,6 +30,15 @@ chromium --user-data-dir=/tmp/voxy-webgpu \
 
 The separate profile matters. The flags are experimental and can turn WebGL off for every site opened
 in that browser. The snap version of Chromium needs them on Wayland too, or it finds no GPU.
+
+### Opening a design
+
+Choose _Open GDSII file…_ or drop a file on the page. It can be gzipped, and it stays on your
+computer. The viewer finds out by itself which PDK the file is made with. If the file has several cells
+that are in no other, it shows the largest.
+
+Without a file of your own, you can look at the PDKs' standard cells, or [add an
+example](#example-design).
 
 ### Controls
 

@@ -1,12 +1,12 @@
 import { PerspectiveCamera, Quaternion, Vector3 } from "three";
 import { OrbitControls } from "three/addons/controls/OrbitControls.js";
 
-import type { Pdk } from "@/pdk";
+import { PDKS, type Pdk } from "@/pdk";
 
-import { loadCellLibrary } from "./cell-library";
+import { loadCellLibrary, type CellLibrary } from "./cell-library";
 import { acquireGpu, type Gpu } from "./gpu";
 import { randomRows, singleCell, type Layout } from "./layout";
-import { loadDesign } from "./load-design";
+import { loadDesign, loadFile, type LoadedDesign } from "./load-design";
 import { Raytracer } from "./raytracer";
 
 const MAX_PIXEL_RATIO = 2;
@@ -24,11 +24,16 @@ const START_ROWS = 40;
 /** Where the camera starts, as seen from the center of the cells. */
 const HOME_DIRECTION = new Vector3(2.4, -3.2, 2.2).normalize();
 
-/** What can be shown: one of the PDK's designs, one of its cells, or rows of random cells. */
-export type Content = { kind: "design" | "cell"; name: string } | { kind: "random" };
+/**
+ * What can be shown: one of the PDK's designs, one of its cells, rows of random cells, or the
+ * user's own file.
+ */
+export type Content =
+  { kind: "design" | "cell"; name: string } | { kind: "random" } | { kind: "file"; file: File };
 
 /** What the viewport is showing. */
 export interface View {
+  /** The one that the layout is made with. For a file, that can be another one than asked for. */
   pdk: Pdk;
   content: Content;
   layout: Layout;
@@ -50,6 +55,8 @@ export class Viewport {
   private readonly controls: OrbitControls;
   private readonly resizeObserver: ResizeObserver;
   private latestRequest = 0;
+  /** The cells of the user's own file while it is shown. */
+  private fileLibrary: CellLibrary | null = null;
   private frame = 0;
   /** The camera's position and rotation in the current image. */
   private readonly shownPosition = new Vector3();
@@ -113,12 +120,16 @@ export class Viewport {
 
   /**
    * Shows a design or cells. Returns null if the viewport was closed or asked for something
-   * else in the meantime.
+   * else in the meantime. If something goes wrong, it keeps showing what it did before.
    */
-  async show(pdk: Pdk, content: Content): Promise<View | null> {
+  async show(chosenPdk: Pdk, content: Content): Promise<View | null> {
     const request = ++this.latestRequest;
     const isOutdated = () => this.stopped || this.latestRequest !== request;
-    const [library, layout] = await Promise.all([loadCellLibrary(pdk), loadLayout(pdk, content)]);
+    const [{ pdk, layout }] = await Promise.all([
+      loadLayout(chosenPdk, content),
+      loadCellLibrary(chosenPdk),
+    ]);
+    const library = await loadCellLibrary(pdk);
     if (isOutdated()) return null;
     const scene = await this.raytracer.load(layout).catch((error: unknown) => {
       // Closing the viewport interrupts whatever the GPU is doing.
@@ -131,6 +142,11 @@ export class Viewport {
       return null;
     }
     this.raytracer.show(scene);
+    // Every file brings its own cells, so don't let them pile up.
+    if (this.fileLibrary && this.fileLibrary !== layout.library) {
+      this.raytracer.forget(this.fileLibrary);
+    }
+    this.fileLibrary = content.kind === "file" ? layout.library : null;
     this.frameLayout(layout);
     this.smoothFrameTime = 0;
     this.requestRender();
@@ -156,13 +172,13 @@ export class Viewport {
   }
 
   /** Points the camera at a layout, from far enough to see all of it if possible. */
-  private frameLayout({ library, cellCount, min, max }: Layout): void {
+  private frameLayout({ library, cellCount, looseCount, min, max }: Layout): void {
     const size = new Vector3(...min).distanceTo(new Vector3(...max));
     const fullView = this.distanceToSee(min, max) * 1.15;
     const rowHeight = library.tech.site.height;
     // Move over a block as over a map. Zooming would pass through it otherwise, because
     // the point that the camera turns around can be far from what is under the cursor.
-    const isBlock = cellCount > 1;
+    const isBlock = cellCount > 1 || looseCount > 0;
     this.controls.screenSpacePanning = !isBlock;
     this.controls.zoomSpeed = isBlock ? 2 : 1;
     this.controls.minDistance = rowHeight / 30;
@@ -265,13 +281,19 @@ export class Viewport {
   }
 }
 
-async function loadLayout(pdk: Pdk, content: Content): Promise<Layout> {
+async function loadLayout(pdk: Pdk, content: Content): Promise<LoadedDesign> {
+  if (content.kind === "file") {
+    return loadFile(content.file, [pdk, ...PDKS.filter((other) => other !== pdk)]);
+  }
   if (content.kind === "design") {
     const design = pdk.designs.find(({ name }) => name === content.name);
     if (!design) throw new Error(`${pdk.tech.name} has no design called ${content.name}`);
     return loadDesign(pdk, design);
   }
   const library = await loadCellLibrary(pdk);
-  if (content.kind === "cell") return singleCell(library, content.name);
-  return randomRows(library, RANDOM_ROWS, RANDOM_CELLS_PER_ROW);
+  const layout =
+    content.kind === "cell"
+      ? singleCell(library, content.name)
+      : randomRows(library, RANDOM_ROWS, RANDOM_CELLS_PER_ROW);
+  return { pdk, layout };
 }

@@ -45,6 +45,7 @@ interface Path {
 }
 
 // Record type and data type, as they appear in the file.
+const HEADER = 0x0002;
 const UNITS = 0x0305;
 const STRNAME = 0x0606;
 const BOUNDARY = 0x0800;
@@ -68,12 +69,21 @@ const BOX = 0x2d00;
 const BOXTYPE = 0x2e02;
 const ENDLIB = 0x0400;
 
+/** How files in the newer OASIS format start. */
+const OASIS = "%SEMI-OASIS";
+
 /** Reads all cells with their polygons, paths and references to other cells. Skips labels. */
 export function parseGds(buffer: ArrayBuffer): GdsFile {
   const view = new DataView(buffer);
   const decoder = new TextDecoder();
   const readText = (start: number, end: number) =>
     decoder.decode(new Uint8Array(buffer, start, end - start)).replace(/\0+$/, "");
+  if (readText(0, Math.min(OASIS.length, view.byteLength)) === OASIS) {
+    throw new Error("OASIS files are not supported yet. Convert it to GDSII first");
+  }
+  if (view.byteLength < 4 || view.getUint16(2) !== HEADER) {
+    throw new Error("This is not a GDSII file");
+  }
   const cells: GdsFile["cells"] = new Map();
   let nmPerUnit = 0;
   let cell: GdsCell = { polygons: [], references: [], skippedPaths: 0 };

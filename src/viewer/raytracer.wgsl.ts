@@ -466,6 +466,7 @@ fn levelAt(distance: f32, noise: f32) -> i32 {
 // ray only passes over a short stretch of ground while it is among them. The rows there follow
 // from their fixed distance, and are visited closest first.
 fn intersectRows(ray: Ray, noise: f32, end: f32) -> Nearest {
+  if (rowCount() == 0) { return Nearest(0, 0); }
   let heights = clipToHeights(ray, block.bottom, block.top, Span(0, end));
   let low = vec2f(-camera.site * block.siteWidth, startOfRow(0));
   let high = vec2f((block.sites - camera.site) * block.siteWidth, startOfRow(rowCount()));

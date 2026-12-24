@@ -1,3 +1,5 @@
+import { useRef } from "react";
+
 import { PDKS, type Pdk } from "@/pdk";
 import type { Content, View } from "@/viewer/viewport";
 
@@ -7,12 +9,21 @@ interface Props {
   view: View;
   /** URLs of the designs whose files are there. */
   designs: string[];
+  /** The user's own file, if it is made with this PDK. */
+  file: File | null;
+  /** What is going on, and what went wrong. */
+  status: string | null;
+  problem: string | null;
+  onOpenFile: (file: File) => void;
   onSelectPdk: (pdk: Pdk) => void;
   onSelectContent: (content: Content) => void;
 }
 
 /** Lets the user pick a PDK and what to show, and lists the layers from top to bottom. */
-export function LayerPanel({ view, designs, onSelectPdk, onSelectContent }: Props) {
+export function LayerPanel(props: Props) {
+  const { view, designs, file, status, problem } = props;
+  const { onOpenFile, onSelectPdk, onSelectContent } = props;
+  const fileInput = useRef<HTMLInputElement>(null);
   const { pdk, layout } = view;
   const { layers } = pdk.tech;
   const cellNames = view.cellNames.toSorted((a, b) => a.localeCompare(b, "en", { numeric: true }));
@@ -37,8 +48,9 @@ export function LayerPanel({ view, designs, onSelectPdk, onSelectContent }: Prop
       <select
         aria-label="Layout"
         value={valueOf(view.content)}
-        onChange={(event) => onSelectContent(contentOf(event.target.value))}
+        onChange={(event) => onSelectContent(contentOf(event.target.value, file))}
       >
+        {file && <option value="file">{file.name}</option>}
         {pdk.designs
           .filter(({ url }) => designs.includes(url))
           .map(({ name }) => (
@@ -55,6 +67,31 @@ export function LayerPanel({ view, designs, onSelectPdk, onSelectContent }: Prop
           ))}
         </optgroup>
       </select>
+      <button type="button" onClick={() => fileInput.current?.click()}>
+        Open GDSII file…
+      </button>
+      <input
+        ref={fileInput}
+        type="file"
+        accept=".gds,.gds2,.gdsii,.gz"
+        aria-label="GDSII file"
+        hidden
+        onChange={({ target }) => {
+          if (target.files?.[0]) onOpenFile(target.files[0]);
+          // Otherwise, choosing the same file again would do nothing.
+          target.value = "";
+        }}
+      />
+      {status && (
+        <p className={styles.status} role="status">
+          {status}
+        </p>
+      )}
+      {problem && (
+        <p className={styles.problem} role="alert">
+          {problem}
+        </p>
+      )}
       <ul>
         {highestFirst.map((index) => {
           const { name, color, bottom, thickness, source } = layers[index];
@@ -80,10 +117,12 @@ export function LayerPanel({ view, designs, onSelectPdk, onSelectContent }: Prop
 
 /** Content as the value of an option, like `cell/INVx1_ASAP7_75t_R`. */
 function valueOf(content: Content): string {
-  return content.kind === "random" ? "random" : `${content.kind}/${content.name}`;
+  if (content.kind === "random" || content.kind === "file") return content.kind;
+  return `${content.kind}/${content.name}`;
 }
 
-function contentOf(value: string): Content {
+function contentOf(value: string, file: File | null): Content {
+  if (value === "file" && file) return { kind: "file", file };
   const [kind, ...name] = value.split("/");
   if (kind !== "design" && kind !== "cell") return { kind: "random" };
   return { kind, name: name.join("/") };

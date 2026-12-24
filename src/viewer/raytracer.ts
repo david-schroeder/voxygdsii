@@ -12,6 +12,8 @@ const LOOSE_LAYER_BYTES = 160;
 const LOOSE_LIST_OFFSET = 16;
 const WORKGROUP_SIZE = 8;
 const BAKE_WORKGROUP_SIZE = 64;
+/** Bindings can't be empty, and have to hold at least one of the structs that they are lists of. */
+const SMALLEST_BUFFER = 64;
 /** Extra rays for pixels on an edge in smoothed frames. */
 const EDGE_RAYS = 4;
 /** How many samples a smoothed frame counts as. */
@@ -29,6 +31,7 @@ export interface Scene {
 
 /** A cell library in GPU memory. */
 interface UploadedLibrary {
+  buffers: GPUBuffer[];
   shapes: GPUBindGroup;
   columns: GPUBuffer;
 }
@@ -199,6 +202,12 @@ export class Raytracer {
     buffers.forEach((buffer) => buffer.destroy());
   }
 
+  /** Frees a cell library. The layout that is shown must not use it. */
+  forget(library: CellLibrary): void {
+    this.uploaded.get(library)?.buffers.forEach((buffer) => buffer.destroy());
+    this.uploaded.delete(library);
+  }
+
   /** Sets the image size in pixels. */
   resize(width: number, height: number): void {
     this.canvas.width = width;
@@ -341,15 +350,13 @@ export class Raytracer {
       const { layerData, cellData, runData, rectData, columnCount } = library;
       const columns = this.device.createBuffer({
         label: "cell library",
-        size: columnCount * COLUMN_BYTES,
+        size: Math.max(columnCount * COLUMN_BYTES, SMALLEST_BUFFER),
         usage: GPUBufferUsage.STORAGE,
       });
-      const shapes = this.createGroup(
-        this.shapesLayout,
-        [layerData, cellData, runData, rectData].map((data) =>
-          this.createBuffer("cell library", data),
-        ),
+      const buffers = [layerData, cellData, runData, rectData].map((data) =>
+        this.createBuffer("cell library", data),
       );
+      const shapes = this.createGroup(this.shapesLayout, buffers);
 
       const encoder = this.device.createCommandEncoder();
       const bake = encoder.beginComputePass();
@@ -360,7 +367,7 @@ export class Raytracer {
       bake.end();
       this.device.queue.submit([encoder.finish()]);
 
-      uploaded = { shapes, columns };
+      uploaded = { buffers: [...buffers, columns], shapes, columns };
       this.uploaded.set(library, uploaded);
     }
     return uploaded;
@@ -378,7 +385,7 @@ export class Raytracer {
   ): GPUBuffer {
     const buffer = this.device.createBuffer({
       label,
-      size: data.byteLength,
+      size: Math.max(data.byteLength, SMALLEST_BUFFER),
       usage: usage | GPUBufferUsage.COPY_DST,
     });
     this.device.queue.writeBuffer(buffer, 0, data);

@@ -51,6 +51,8 @@ export interface Skipped {
   shapes: Map<number, number>;
   /** Paths and cells at odd angles, on any layer. */
   other: number;
+  /** Cells that are not inside the one that is shown. */
+  tops: number;
 }
 
 /** Takes a packed cell apart. The shaders do the same. */
@@ -65,7 +67,7 @@ export function unpackCell(bits: number) {
 
 /** Collects cells and loose shapes in any order. */
 export class LayoutBuilder {
-  readonly skipped: Skipped = { cells: 0, shapes: new Map(), other: 0 };
+  readonly skipped: Skipped = { cells: 0, shapes: new Map(), other: 0, tops: 0 };
   hiddenCount = 0;
   private readonly cells = new NumberList();
   /** The cell types that occur, by their index. */
@@ -158,7 +160,7 @@ export class LayoutBuilder {
 
   /** `origin` is where row 0 and its first site start, in grid units from the design's origin. */
   finish(origin: { x: number; y: number } = { x: 0, y: 0 }): Layout {
-    if (this.cells.length === 0) throw new Error("There are no cells to show");
+    if (this.cells.length + this.loose.size === 0) throw new Error("There is nothing to show");
     const { library, low, high } = this;
     const { layers } = library.tech;
     const builders = [...this.loose.values()];
@@ -182,7 +184,7 @@ export class LayoutBuilder {
       rowCount: this.rowCount,
       min: [low.x, low.y, Math.min(bottom, ...above.map((layer) => layer.bottom))],
       max: [high.x, high.y, Math.max(top, ...above.map((layer) => layer.bottom + layer.thickness))],
-      cellHeights: [bottom, top],
+      cellHeights: used.length > 0 ? [bottom, top] : [0, 0],
       sites: this.sites,
       layers: new Set([
         ...used.flatMap((cell) => [...cell.layers]),

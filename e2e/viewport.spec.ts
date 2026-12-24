@@ -1,7 +1,9 @@
 import { existsSync } from "node:fs";
+import { gzipSync } from "node:zlib";
 
 import { expect, test, type Page } from "@playwright/test";
 
+import { gdsFile, rect } from "../src/gds/test-file";
 import { captureFrames, warmUpGpu } from "./gpu";
 
 declare global {
@@ -182,6 +184,60 @@ test("shows a layout, switches layouts and PDKs, loads each file once, rests whe
 
   await page.waitForTimeout(500);
   expect(await page.evaluate(() => window.gpuWork.submits)).toBe(work.submits);
+});
+
+test("opens the user's own files, picked or dropped, and explains what it can't read", async ({
+  page,
+}) => {
+  await warmUpGpu(page);
+  await captureFrames(page);
+  await page.goto("/");
+  const summary = page.locator("footer");
+  const layouts = page.getByLabel("Layout");
+  const input = page.getByLabel("GDSII file");
+  await expect(summary).toContainText("cells in");
+  await page.getByLabel("PDK").selectOption("asap7");
+
+  // Metal of SG13G2 without any standard cells, while ASAP7 is chosen.
+  const block = gdsFile({ block: [rect(8, 0, 0, 5000, 5000), rect(10, 2000, -3000, 3000, 9000)] });
+  const buffer = Buffer.from(block);
+  await input.setInputFiles({ name: "block.gds", mimeType: "", buffer });
+  await expect(summary).toContainText("2 wires and vias");
+  await expect(summary).not.toContainText("cells in");
+  await expect(page.getByLabel("PDK")).toHaveValue("sg13g2");
+  await expect(layouts.locator("option:checked")).toHaveText("block.gds");
+  await settle(page);
+  await page.evaluate(async () => {
+    window.savedFrame = await window.readFrame();
+  });
+
+  const problem = page.getByRole("alert").filter({ hasText: "notes.gds" });
+  await input.setInputFiles({ name: "notes.gds", mimeType: "", buffer: Buffer.from("Hello") });
+  await expect(problem).toContainText("This is not a GDSII file");
+  expect(await differenceFromSaved(page)).toBe(0);
+
+  await layouts.selectOption("random");
+  await expect(problem).toBeHidden();
+  await expect(summary).toContainText("cells in 10 rows");
+  await settle(page);
+  expect(await differenceFromSaved(page)).toBeGreaterThan(10);
+  await layouts.selectOption("file");
+  await expect(summary).toContainText("2 wires and vias");
+  await settle(page);
+  expect(await differenceFromSaved(page)).toBeLessThan(1);
+
+  const transfer = await page.evaluateHandle(
+    (bytes) => {
+      const transfer = new DataTransfer();
+      transfer.items.add(new File([Uint8Array.from(bytes)], "dropped.gds.gz"));
+      return transfer;
+    },
+    [...gzipSync(gdsFile({ block: [rect(20, 0, 0, 900, 72)] }))],
+  );
+  await page.locator("canvas").first().dispatchEvent("drop", { dataTransfer: transfer });
+  await expect(summary).toContainText("1 wires and vias");
+  await expect(page.getByLabel("PDK")).toHaveValue("asap7");
+  await expect(layouts.locator("option:checked")).toHaveText("dropped.gds.gz");
 });
 
 const UNUSABLE_GPUS = [

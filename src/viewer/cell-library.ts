@@ -1,5 +1,6 @@
-import { parseGds, type GdsFile, type GdsPolygon } from "@/gds/parse";
-import { toRects, type Rect } from "@/gds/rects";
+import { loadGds } from "@/gds/load";
+import type { GdsFile, GdsPolygon } from "@/gds/parse";
+import { isRectilinear, toRects, type Rect } from "@/gds/rects";
 import { place, walk } from "@/gds/walk";
 import type { Pdk } from "@/pdk";
 import type { GdsLayer, LayerRule, Tech } from "@/pdk/tech";
@@ -19,6 +20,9 @@ export const COLUMN_LEVELS = Math.log2(FINEST_COLUMNS) + 1;
 const LAYER_BYTES = 12;
 export const CELL_BYTES = 48;
 export const COLUMN_BYTES = 52;
+
+/** Cells are at most this wide and high, in grid units. */
+const MAX_EXTENT = 0xffff;
 
 /** Where to find a cell in the library, and its extent. */
 export interface CellInfo {
@@ -84,24 +88,17 @@ const libraries = new Map<string, Promise<CellLibrary>>();
 export function loadCellLibrary(pdk: Pdk): Promise<CellLibrary> {
   let library = libraries.get(pdk.id);
   if (!library) {
-    library = fetchGds(pdk.cells, `the ${pdk.tech.name} cells`).then((gds) =>
-      packCells(gds, pdk.tech),
+    library = loadGds(pdk.cells).then(
+      (gds) => packCells(gds, pdk.tech),
+      (error: Error) => {
+        throw new Error(`Could not load the ${pdk.tech.name} cells (${error.message})`);
+      },
     );
     libraries.set(pdk.id, library);
     // Let the next call try again after a failure.
     library.catch(() => libraries.delete(pdk.id));
   }
   return library;
-}
-
-/** Loads a gzipped GDS file. The name is for error messages. */
-export async function fetchGds(url: string, name: string): Promise<GdsFile> {
-  const response = await fetch(url);
-  if (!response.ok || !response.body) {
-    throw new Error(`Could not load ${name} (HTTP ${response.status})`);
-  }
-  const unzipped = response.body.pipeThrough(new DecompressionStream("gzip"));
-  return parseGds(await new Response(unzipped).arrayBuffer());
 }
 
 /** Turns the given cells, or all, into the packed form described at `CellLibrary`. */
@@ -124,6 +121,9 @@ export function packCells(
 
   for (const name of names) {
     const polygons = polygonsOf(gds, name);
+    if (!polygons) {
+      throw new Error(`Cell ${name} has paths or cells at an angle, which is not supported yet`);
+    }
     const runs = lowestFirst
       .map((layer) => ({ layer, rects: layerRects(polygons, tech, layer, nmPerUnit) }))
       .filter(({ rects }) => rects.length > 0);
@@ -132,7 +132,7 @@ export function packCells(
     const bounds = boundsOf(runs.flatMap(({ rects }) => rects));
     const width = bounds.x1 - bounds.x0;
     const height = bounds.y1 - bounds.y0;
-    if (width > 0xffff || height > 0xffff) throw new Error(`Cell ${name} is too large`);
+    if (width > MAX_EXTENT || height > MAX_EXTENT) throw new Error(`Cell ${name} is too large`);
     const bottom = Math.min(...runs.map(({ layer }) => tech.layers[layer].bottom));
     const top = Math.max(
       ...runs.map(({ layer }) => tech.layers[layer].bottom + tech.layers[layer].thickness),
@@ -247,18 +247,41 @@ function pack(x: number, y: number): number {
   return (x | (y << 16)) >>> 0;
 }
 
-/** Whether something is a standard cell: its outline is one row high and some sites wide. */
-export function fitsRows(gds: GdsFile, tech: Tech, name: string): boolean {
+/**
+ * Whether something is a standard cell that can be packed. Its outline is one row high and some
+ * sites wide, and it has no slanted edges on the layers that are drawn.
+ */
+export function isStandardCell(gds: GdsFile, tech: Tech, name: string): boolean {
   const { polygons } = gds.cells.get(name)!;
-  if (outlines(polygons, tech.boundary).length === 0) return false;
-  return sitesOf(cellSpace(polygons, tech, name), tech, gds.nmPerUnit) !== null;
+  const outline = outlines(polygons, tech.boundary);
+  if (outline.length === 0 || !outline.every(isRectilinear)) return false;
+  if (sitesOf(cellSpace(polygons, tech, name), tech, gds.nmPerUnit) === null) return false;
+
+  const all = polygonsOf(gds, name);
+  if (!all) return false;
+  const shapes = tech.layers.flatMap(({ gds, keepInside, cutBy }) =>
+    [gds, keepInside?.gds, cutBy?.gds].flatMap((layer) => (layer ? outlines(all, layer) : [])),
+  );
+  if (shapes.length === 0 || !shapes.every(isRectilinear)) return false;
+  const [low, high] = [[Infinity, Infinity], [-Infinity, -Infinity]]; // prettier-ignore
+  for (const points of shapes) {
+    for (const [i, v] of points.entries()) {
+      low[i % 2] = Math.min(low[i % 2], v);
+      high[i % 2] = Math.max(high[i % 2], v);
+    }
+  }
+  return high[0] - low[0] <= MAX_EXTENT && high[1] - low[1] <= MAX_EXTENT;
 }
 
-/** All polygons of a cell, including those of the cells in it. */
-function polygonsOf(gds: GdsFile, name: string): GdsPolygon[] {
+/**
+ * All polygons of a cell, including those of the cells in it. Returns null if some can't be
+ * placed, because of odd angles.
+ */
+function polygonsOf(gds: GdsFile, name: string): GdsPolygon[] | null {
   const { polygons, references, skippedPaths } = gds.cells.get(name)!;
   if (references.length === 0 && skippedPaths === 0) return polygons;
   const all: GdsPolygon[] = [];
+  let isComplete = true;
   walk(gds, name, {
     polygons(polygons, placement) {
       for (const { layer, datatype, points } of polygons) {
@@ -269,11 +292,9 @@ function polygonsOf(gds: GdsFile, name: string): GdsPolygon[] {
         all.push({ layer, datatype, points: moved });
       }
     },
-    skip() {
-      throw new Error(`Cell ${name} has paths or cells at an angle, which is not supported yet`);
-    },
+    skip: () => (isComplete = false),
   });
-  return all;
+  return isComplete ? all : null;
 }
 
 /** The space that a cell takes up in its row. */

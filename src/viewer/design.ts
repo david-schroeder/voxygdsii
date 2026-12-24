@@ -1,10 +1,10 @@
 import type { GdsFile, GdsPolygon } from "@/gds/parse";
-import { toRects, type Rect } from "@/gds/rects";
-import { place, topCells, walk, type Placement } from "@/gds/walk";
+import { isRectilinear, toRects, type Rect } from "@/gds/rects";
+import { place, topCells, UNMOVED, walk, type Placement, type Visitor } from "@/gds/walk";
 import { tracksOf, type Tech, type Tracks } from "@/pdk/tech";
 
 import { CellCover } from "./cell-cover";
-import { fitsRows, packCells, type CellLibrary } from "./cell-library";
+import { isStandardCell, packCells, type CellLibrary } from "./cell-library";
 import { LayoutBuilder, type Layout } from "./layout";
 import { NumberList } from "./loose-layers";
 
@@ -44,39 +44,43 @@ const PLACED_NUMBERS = 4;
  * of its layer, and boxes where it doesn't. What can't be drawn is counted in `skipped`.
  */
 export function readDesign(gds: GdsFile, tech: Tech): Layout {
-  const names = [...gds.cells.keys()].filter((name) => fitsRows(gds, tech, name));
+  const names = [...gds.cells.keys()].filter((name) => isStandardCell(gds, tech, name));
   const library = packCells(gds, tech, names);
   const { cells } = library;
   const infos = [...cells.values()];
-  const top = topCells(gds).sort((a, b) => sizeOf(gds, b) - sizeOf(gds, a))[0];
-  if (top === undefined || cells.has(top)) throw new Error("The file has no placed cells");
+  const [top, ...otherTops] = topCells(gds);
+  if (top === undefined) throw new Error("The file has no cells");
 
   const builder = new LayoutBuilder(library);
+  builder.skipped.tops = otherTops.length;
   const layers = drawnLayers(library);
   const placed = new NumberList();
   // Shapes that cells might hide, until all cells are known: key of the layer, x0, y0, x1, y1.
   const maybeHidden = new NumberList();
   const drawings = new Map<GdsPolygon[], Drawing[][]>();
 
-  walk(gds, top, {
-    enter(name, placement) {
-      const cell = cells.get(name);
-      if (!cell) return true;
-      const { mirrored, quarterTurns } = placement;
-      if (quarterTurns % 2 === 1) {
-        builder.skipped.cells++;
-        return false;
-      }
-      const [left, bottom] = cell.corner;
-      const [x0, y0] = place(placement, left, bottom);
-      const [x1, y1] = place(placement, left + cell.space[0], bottom + cell.space[1]);
-      // Half a turn flips both ways, and mirroring flips once more upside down.
-      const flipX = quarterTurns === 2;
-      const flipY = flipX !== mirrored;
-      const flips = (flipX ? 1 : 0) + (flipY ? 2 : 0);
-      for (const v of [cell.index, Math.min(x0, x1), Math.min(y0, y1), flips]) placed.push(v);
-      return false;
-    },
+  /** Notes where a standard cell is placed. Returns false if it isn't one. */
+  const placeCell = (name: string, placement: Placement): boolean => {
+    const cell = cells.get(name);
+    if (!cell) return false;
+    const { mirrored, quarterTurns } = placement;
+    if (quarterTurns % 2 === 1) {
+      builder.skipped.cells++;
+      return true;
+    }
+    const [left, bottom] = cell.corner;
+    const [x0, y0] = place(placement, left, bottom);
+    const [x1, y1] = place(placement, left + cell.space[0], bottom + cell.space[1]);
+    // Half a turn flips both ways, and mirroring flips once more upside down.
+    const flipX = quarterTurns === 2;
+    const flipY = flipX !== mirrored;
+    const flips = (flipX ? 1 : 0) + (flipY ? 2 : 0);
+    for (const v of [cell.index, Math.min(x0, x1), Math.min(y0, y1), flips]) placed.push(v);
+    return true;
+  };
+
+  const visitor: Visitor = {
+    enter: (name, placement) => !placeCell(name, placement),
     polygons(polygons, placement) {
       // Vias are placed millions of times, so only sort out once what is in them.
       const turned = placement.quarterTurns % 2;
@@ -95,7 +99,9 @@ export function readDesign(gds: GdsFile, tech: Tech): Layout {
       }
     },
     skip: (count) => builder.skipShapes(null, count),
-  });
+  };
+  // The file can also be a single standard cell.
+  if (!placeCell(top, UNMOVED)) walk(gds, top, visitor);
 
   const site = { x: tech.site.width / gds.nmPerUnit, y: tech.site.height / gds.nmPerUnit };
   const positions = placed.values;
@@ -119,6 +125,28 @@ export function readDesign(gds: GdsFile, tech: Tech): Layout {
     else addShape(builder, layer, [x0, y0, x1, y1]);
   }
   return builder.finish(origin);
+}
+
+/**
+ * Finds out which PDK a file is made with: the one that knows the layers of most polygons. If
+ * it isn't clear, the first one wins. Returns null if none knows any of them.
+ */
+export function techOf(gds: GdsFile, techs: Tech[]): Tech | null {
+  const counts = new Map<number, number>();
+  for (const { polygons } of gds.cells.values()) {
+    for (const { layer, datatype } of polygons) {
+      const key = keyOf(layer, datatype);
+      counts.set(key, (counts.get(key) ?? 0) + 1);
+    }
+  }
+  let best: { tech: Tech | null; count: number } = { tech: null, count: 0 };
+  for (const tech of techs) {
+    const known = [tech.boundary, ...tech.layers.flatMap(({ gds, fill }) => [gds, fill ?? gds])];
+    const keys = new Set(known.map((layer) => keyOf(...layer)));
+    const count = [...keys].reduce((sum, key) => sum + (counts.get(key) ?? 0), 0);
+    if (count > best.count) best = { tech, count };
+  }
+  return best.tech;
 }
 
 function drawnLayers({ tech, nmPerUnit, cells }: CellLibrary): Map<number, DrawnLayer> {
@@ -271,11 +299,7 @@ function rectsOf(points: Int32Array): Rect[] | null {
       return [{ x0, y0, x1, y1 }];
     }
   }
-  for (let i = 0; i < points.length; i += 2) {
-    const j = (i + 2) % points.length;
-    if (points[i] !== points[j] && points[i + 1] !== points[j + 1]) return null;
-  }
-  return toRects({ shapes: [points] });
+  return isRectilinear(points) ? toRects({ shapes: [points] }) : null;
 }
 
 /** Lengths in a tech file are in nm, and those in a design in grid units. */
@@ -290,8 +314,12 @@ function toUnits(tracks: Tracks, nmPerUnit: number): Tracks {
   };
 }
 
-/** Finds the grid that most cells are on, and the first line of it that has a cell. */
+/**
+ * Finds the grid that most cells are on, and the first line of it that has a cell. Without any
+ * cells, that is 0.
+ */
 function firstLine(placed: Int32Array, axis: number, step: number): number {
+  if (placed.length === 0) return 0;
   const counts = new Map<number, number>();
   const phaseOf = (position: number) => {
     const phase = position - Math.floor(position / step + 1e-6) * step;
@@ -301,7 +329,7 @@ function firstLine(placed: Int32Array, axis: number, step: number): number {
     const phase = phaseOf(placed[i]);
     counts.set(phase, (counts.get(phase) ?? 0) + 1);
   }
-  const [usual] = [...counts].sort((a, b) => b[1] - a[1])[0] ?? [0];
+  const [usual] = [...counts].sort((a, b) => b[1] - a[1])[0];
   let first = Infinity;
   for (let i = axis; i < placed.length; i += PLACED_NUMBERS) {
     if (phaseOf(placed[i]) === usual) first = Math.min(first, placed[i]);
@@ -312,11 +340,6 @@ function firstLine(placed: Int32Array, axis: number, step: number): number {
 function nearInteger(value: number): number | null {
   const nearest = Math.round(value);
   return nearest >= 0 && Math.abs(value - nearest) < 1e-6 ? nearest : null;
-}
-
-function sizeOf({ cells }: GdsFile, name: string): number {
-  const { polygons, references } = cells.get(name)!;
-  return polygons.length + references.length;
 }
 
 function keyOf(layer: number, datatype: number): number {
