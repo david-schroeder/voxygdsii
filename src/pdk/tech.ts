@@ -11,6 +11,23 @@ export interface LayerRule {
   growX?: number;
 }
 
+/**
+ * The evenly repeating lines that a layer's wires run along. Positions are those of the wires'
+ * center lines, across the direction they run in.
+ */
+export interface Tracks {
+  direction: "horizontal" | "vertical";
+  /** Width of the wires. */
+  width: number;
+  /** The tracks repeat after this distance, starting from the layout's origin. */
+  period: number;
+  /** The positions within a period, in ascending order. */
+  offsets: number[];
+}
+
+/** Largest number of tracks in a period. The shader has room for this many. */
+export const MAX_OFFSETS = 16;
+
 /** One physical layer. All lengths are in nm. */
 export interface TechLayer {
   name: string;
@@ -26,6 +43,8 @@ export interface TechLayer {
   keepInside?: LayerRule;
   /** The parts inside this layer are removed. */
   cutBy?: LayerRule;
+  /** For routing layers. Vias lie on the tracks of the metal above, so they name that layer. */
+  tracks?: (Tracks | { of: string; width: number }) & { source: string };
 }
 
 /** Everything the viewer needs to know about a PDK, apart from its cells. */
@@ -39,6 +58,14 @@ export interface Tech {
   /** The layer that outlines the space a cell takes up in its row. */
   boundary: GdsLayer;
   layers: TechLayer[];
+}
+
+/** The tracks of a layer, or null if it is not a routing layer. */
+export function tracksOf(tech: Tech, { tracks }: TechLayer): Tracks | null {
+  if (!tracks) return null;
+  if (!("of" in tracks)) return tracks;
+  const metal = tech.layers.find(({ name }) => name === tracks.of)?.tracks;
+  return metal && !("of" in metal) ? { ...metal, width: tracks.width } : null;
 }
 
 type Json = Record<string, unknown>;
@@ -75,12 +102,17 @@ export function parseTech(json: unknown): Tech {
     names.add(name);
     checkLayer(layer, `Layer "${name}"`);
   }
+  for (const layer of layers as TechLayer[]) {
+    if (layer.tracks && !tracksOf(json as Tech, layer)) {
+      throw new Error(`Layer "${layer.name}", tracks: of must name a layer with its own tracks`);
+    }
+  }
   return json as Tech;
 }
 
 function checkLayer(layer: Json, where: string) {
   const required = ["name", "gds", "bottom", "thickness", "color", "material", "source"];
-  onlyKeys(layer, [...required, "keepInside", "cutBy"], where);
+  onlyKeys(layer, [...required, "keepInside", "cutBy", "tracks"], where);
   gdsLayer(layer, "gds", where);
   number(layer, "bottom", where);
   if (number(layer, "thickness", where) <= 0) {
@@ -99,6 +131,32 @@ function checkLayer(layer: Json, where: string) {
     onlyKeys(rule, ["gds", "growX"], `${where}, ${key}`);
     gdsLayer(rule, "gds", `${where}, ${key}`);
     if (rule.growX !== undefined) number(rule, "growX", `${where}, ${key}`);
+  }
+  if (layer.tracks !== undefined) {
+    checkTracks(object(layer.tracks, `${where}, tracks`), `${where}, tracks`);
+  }
+}
+
+function checkTracks(tracks: Json, where: string) {
+  text(tracks, "source", where);
+  if (number(tracks, "width", where) <= 0) throw new Error(`${where}: width must be positive`);
+  if (tracks.of !== undefined) {
+    text(tracks, "of", where);
+    return onlyKeys(tracks, ["of", "width", "source"], where);
+  }
+  onlyKeys(tracks, ["direction", "width", "period", "offsets", "source"], where);
+  if (tracks.direction !== "horizontal" && tracks.direction !== "vertical") {
+    throw new Error(`${where}: direction must be horizontal or vertical`);
+  }
+  const period = number(tracks, "period", where);
+  const { offsets } = tracks;
+  const valid =
+    Array.isArray(offsets) &&
+    offsets.length > 0 &&
+    offsets.length <= MAX_OFFSETS &&
+    offsets.every((v, i) => typeof v === "number" && v >= (i ? offsets[i - 1] : 0) && v < period);
+  if (!valid) {
+    throw new Error(`${where}: offsets must be 1 to ${MAX_OFFSETS} ascending positions`);
   }
 }
 

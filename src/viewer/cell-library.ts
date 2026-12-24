@@ -1,5 +1,6 @@
 import { parseGds, type GdsFile, type GdsPolygon } from "@/gds/parse";
 import { toRects, type Rect } from "@/gds/rects";
+import { place, walk } from "@/gds/walk";
 import type { Pdk } from "@/pdk";
 import type { GdsLayer, LayerRule, Tech } from "@/pdk/tech";
 
@@ -25,6 +26,9 @@ export interface CellInfo {
   /** Width of the space the cell takes up in its row, in sites. */
   sites: number;
   boxCount: number;
+  /** Lower left corner of the cell's space in the GDS file, and its size, in grid units. */
+  corner: [x: number, y: number];
+  space: [width: number, height: number];
   /** Extent of the shapes in nm, from the lower left corner of the cell's space. */
   min: [x: number, y: number, z: number];
   max: [x: number, y: number, z: number];
@@ -80,7 +84,9 @@ const libraries = new Map<string, Promise<CellLibrary>>();
 export function loadCellLibrary(pdk: Pdk): Promise<CellLibrary> {
   let library = libraries.get(pdk.id);
   if (!library) {
-    library = fetchCells(pdk).then((gds) => packCells(gds, pdk.tech));
+    library = fetchGds(pdk.cells, `the ${pdk.tech.name} cells`).then((gds) =>
+      packCells(gds, pdk.tech),
+    );
     libraries.set(pdk.id, library);
     // Let the next call try again after a failure.
     library.catch(() => libraries.delete(pdk.id));
@@ -88,29 +94,36 @@ export function loadCellLibrary(pdk: Pdk): Promise<CellLibrary> {
   return library;
 }
 
-async function fetchCells({ cells, tech }: Pdk): Promise<GdsFile> {
-  const response = await fetch(cells);
+/** Loads a gzipped GDS file. The name is for error messages. */
+export async function fetchGds(url: string, name: string): Promise<GdsFile> {
+  const response = await fetch(url);
   if (!response.ok || !response.body) {
-    throw new Error(`Could not load the ${tech.name} cells (HTTP ${response.status})`);
+    throw new Error(`Could not load ${name} (HTTP ${response.status})`);
   }
   const unzipped = response.body.pipeThrough(new DecompressionStream("gzip"));
   return parseGds(await new Response(unzipped).arrayBuffer());
 }
 
-/** Turns GDS cells into the packed form described at `CellLibrary`. */
-export function packCells({ cells, nmPerUnit }: GdsFile, tech: Tech): CellLibrary {
+/** Turns the given cells, or all, into the packed form described at `CellLibrary`. */
+export function packCells(
+  gds: GdsFile,
+  tech: Tech,
+  names: string[] = [...gds.cells.keys()],
+): CellLibrary {
+  const { nmPerUnit } = gds;
   const lowestFirst = [...tech.layers.keys()].sort(
     (a, b) => tech.layers[a].bottom - tech.layers[b].bottom,
   );
   const infos: CellLibrary["cells"] = new Map();
-  const cellData = new DataView(new ArrayBuffer(cells.size * CELL_BYTES));
+  const cellData = new DataView(new ArrayBuffer(names.length * CELL_BYTES));
   const runData: number[] = [];
   const rectData: number[] = [];
   const overhang = { x: 0, y: 0 };
   let boxCount = 0;
   let columnCount = 0;
 
-  for (const [name, polygons] of cells) {
+  for (const name of names) {
+    const polygons = polygonsOf(gds, name);
     const runs = lowestFirst
       .map((layer) => ({ layer, rects: layerRects(polygons, tech, layer, nmPerUnit) }))
       .filter(({ rects }) => rects.length > 0);
@@ -126,13 +139,11 @@ export function packCells({ cells, nmPerUnit }: GdsFile, tech: Tech): CellLibrar
     );
 
     const space = cellSpace(polygons, tech, name);
-    const sites = (space.x1 - space.x0) / (tech.site.width / nmPerUnit);
     const offset = { x: bounds.x0 - space.x0, y: bounds.y0 - space.y0 };
     overhang.x = Math.max(overhang.x, -offset.x, bounds.x1 - space.x1);
     overhang.y = Math.max(overhang.y, -offset.y, bounds.y1 - space.y1);
-    if (!isWhole(sites) || !isWhole((space.y1 - space.y0) / (tech.site.height / nmPerUnit), 1)) {
-      throw new Error(`Cell ${name} does not fit the ${tech.name} rows`);
-    }
+    const sites = sitesOf(space, tech, nmPerUnit);
+    if (sites === null) throw new Error(`Cell ${name} does not fit the ${tech.name} rows`);
 
     const index = infos.size;
     const cellFloats = [
@@ -147,7 +158,9 @@ export function packCells({ cells, nmPerUnit }: GdsFile, tech: Tech): CellLibrar
     columnCount += columnsOf(across);
     infos.set(name, {
       index,
-      sites: Math.round(sites),
+      sites,
+      corner: [space.x0, space.y0],
+      space: [space.x1 - space.x0, space.y1 - space.y0],
       boxCount: runs.reduce((sum, { rects }) => sum + rects.length, 0),
       min: [offset.x * nmPerUnit, offset.y * nmPerUnit, bottom],
       max: [(offset.x + width) * nmPerUnit, (offset.y + height) * nmPerUnit, top],
@@ -208,6 +221,33 @@ function pack(x: number, y: number): number {
   return (x | (y << 16)) >>> 0;
 }
 
+/** Whether something is a standard cell: its outline is one row high and some sites wide. */
+export function fitsRows(gds: GdsFile, tech: Tech, name: string): boolean {
+  const { polygons } = gds.cells.get(name)!;
+  if (outlines(polygons, tech.boundary).length === 0) return false;
+  return sitesOf(cellSpace(polygons, tech, name), tech, gds.nmPerUnit) !== null;
+}
+
+/** All polygons of a cell, including those of the cells in it. */
+function polygonsOf(gds: GdsFile, name: string): GdsPolygon[] {
+  const { polygons, references, skippedPaths } = gds.cells.get(name)!;
+  if (references.length === 0 && skippedPaths === 0) return polygons;
+  const all: GdsPolygon[] = [];
+  walk(gds, name, {
+    polygon({ layer, datatype, points }, placement) {
+      const moved = new Int32Array(points.length);
+      for (let i = 0; i < points.length; i += 2) {
+        moved.set(place(placement, points[i], points[i + 1]), i);
+      }
+      all.push({ layer, datatype, points: moved });
+    },
+    skip() {
+      throw new Error(`Cell ${name} has paths or cells at an angle, which is not supported yet`);
+    },
+  });
+  return all;
+}
+
 /** The space that a cell takes up in its row. */
 function cellSpace(polygons: GdsPolygon[], tech: Tech, name: string): Rect {
   const rects = toRects({ shapes: outlines(polygons, tech.boundary) });
@@ -215,8 +255,12 @@ function cellSpace(polygons: GdsPolygon[], tech: Tech, name: string): Rect {
   return boundsOf(rects);
 }
 
-function isWhole(value: number, expected = Math.round(value)): boolean {
-  return Math.abs(value - expected) < 1e-6;
+/** The width of a space in sites, or null if it does not fit a row. */
+function sitesOf({ x0, y0, x1, y1 }: Rect, { site }: Tech, nmPerUnit: number): number | null {
+  const sites = (x1 - x0) / (site.width / nmPerUnit);
+  const rows = (y1 - y0) / (site.height / nmPerUnit);
+  const fits = Math.abs(sites - Math.round(sites)) < 1e-6 && Math.abs(rows - 1) < 1e-6;
+  return fits ? Math.round(sites) : null;
 }
 
 /** The rectangles of one layer, after applying the tech file's rules for it. */

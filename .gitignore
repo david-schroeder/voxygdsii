@@ -54,6 +54,8 @@ CLAUDE.local.md
 *.oas
 !/e2e/fixtures/**
 !/public/pdks/**
+# designs have their own licenses; the README says how to get them
+/public/pdks/*/designs/
 
 # tech files for PDKs under NDA
 /pdks/private/

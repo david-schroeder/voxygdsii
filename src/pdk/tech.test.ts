@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { describe, expect, test } from "vitest";
 
 import { PDKS } from ".";
-import { parseTech } from "./tech";
+import { parseTech, tracksOf } from "./tech";
 
 const [asap7, sg13g2] = PDKS.map(({ tech }) => tech);
 const layerOf = (tech: typeof asap7, name: string) => {
@@ -53,6 +53,29 @@ describe("parseTech", () => {
     expect(() => parseTech({ ...tech, site: { width: 0, height: 1 } })).toThrow(
       "Tech file, site: width must be positive",
     );
+  });
+
+  const tracks = { direction: "vertical", width: 18, period: 36, offsets: [9], source: "test" };
+
+  test("gives vias the tracks of the metal above", () => {
+    const via = { ...layer, name: "V0", tracks: { of: "M1", width: 14, source: "test" } };
+    const parsed = parseTech({ ...tech, layers: [via, { ...layer, tracks }] });
+    expect(tracksOf(parsed, parsed.layers[0])).toEqual({ ...tracks, width: 14 });
+    expect(tracksOf(parsed, parsed.layers[1])).toEqual(tracks);
+    expect(() => parseTech({ ...tech, layers: [via, layer] })).toThrow(
+      'Layer "V0", tracks: of must name a layer with its own tracks',
+    );
+  });
+
+  test.each([
+    ["direction", "up", "direction must be horizontal or vertical"],
+    ["width", 0, "width must be positive"],
+    ["offsets", [], "offsets must be 1 to 16 ascending positions"],
+    ["offsets", [9, 36], "offsets must be 1 to 16 ascending positions"],
+    ["offsets", [9, 3], "offsets must be 1 to 16 ascending positions"],
+  ])("rejects tracks with a wrong %s", (key, value, message) => {
+    const layers = [{ ...layer, tracks: { ...tracks, [key]: value } }];
+    expect(() => parseTech({ ...tech, layers })).toThrow(`Layer "M1", tracks: ${message}`);
   });
 
   test("rejects duplicate layers", () => {
@@ -111,4 +134,41 @@ test.skipIf(!existsSync(SG13G2_STACK))("SG13G2 heights match the simulation stac
   });
   // The simulation has no polysilicon.
   expect(compared).toHaveLength(sg13g2.layers.length - 1);
+});
+
+const read = (file: string) => readFileSync(file, "utf8");
+/** The direction, pitch and width of every layer in a LEF file, in nm. */
+function lefLayers(file: string) {
+  const layers = new Map<string, { type?: string; direction?: string; width: number }>();
+  for (const [, name, body] of read(file).matchAll(/^LAYER (\S+)\s*\n([\s\S]*?)^END \1\s*$/gm)) {
+    const field = (key: string) => body.match(new RegExp(`^\\s*${key}\\s+([^;]+?)\\s*;`, "m"))?.[1];
+    const width = Math.round(Number(field("WIDTH")) * 1e6) / 1e3;
+    layers.set(name, { type: field("TYPE"), direction: field("DIRECTION")?.toLowerCase(), width });
+  }
+  return layers;
+}
+
+const ASAP7_LEF = join(
+  process.env.ASAP7_ROOT ?? join(homedir(), "asap7"),
+  "asap7sc7p5t_28/techlef_misc/asap7_tech_1x_201209.lef",
+);
+const SG13G2_LEF = join(
+  process.env.SG13G2_ROOT ?? join(homedir(), "IHP-Open-PDK/ihp-sg13g2"),
+  "libs.ref/sg13g2_stdcell/lef/sg13g2_tech.lef",
+);
+test.skipIf(!existsSync(ASAP7_LEF) || !existsSync(SG13G2_LEF)).each([
+  ["ASAP7", asap7, ASAP7_LEF],
+  ["SG13G2", sg13g2, SG13G2_LEF],
+] as const)("%s tracks have the directions and widths of the PDK", (_, tech, file) => {
+  const published = lefLayers(file);
+  const compared: string[] = [];
+  for (const layer of tech.layers) {
+    if (!layer.tracks || "of" in layer.tracks) continue;
+    const { direction, width } = published.get(layer.name)!;
+    expect([layer.name, direction, width]).toEqual([
+      ...[layer.name, layer.tracks.direction, layer.tracks.width],
+    ]);
+    compared.push(layer.name);
+  }
+  expect(compared.length).toBeGreaterThan(5);
 });

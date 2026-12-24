@@ -3,21 +3,31 @@
 import { useEffect, useRef, useState } from "react";
 
 import { PDKS, type Pdk } from "@/pdk";
-import type { View, Viewport } from "@/viewer/viewport";
+import type { Content, View, Viewport } from "@/viewer/viewport";
 
 import { LayerPanel } from "./layer-panel";
 import styles from "./viewer.module.css";
 
 interface Selection {
   pdk: Pdk;
-  /** Null shows a block of random cells. */
-  cellName: string | null;
+  content: Content;
 }
 
-export function Viewer() {
+interface Props {
+  /** URLs of the designs whose files are there. */
+  designs: string[];
+}
+
+/** What to show first: a design if there is one. */
+function defaultOf(pdk: Pdk, designs: string[]): Selection {
+  const design = pdk.designs.find(({ url }) => designs.includes(url));
+  return { pdk, content: design ? { kind: "design", name: design.name } : { kind: "random" } };
+}
+
+export function Viewer({ designs }: Props) {
   const containerRef = useRef<HTMLDivElement>(null);
   const [viewport, setViewport] = useState<Viewport | null>(null);
-  const [selection, setSelection] = useState<Selection>({ pdk: PDKS[0], cellName: null });
+  const [selection, setSelection] = useState(() => defaultOf(PDKS[0], designs));
   const [view, setView] = useState<View | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -49,7 +59,7 @@ export function Viewer() {
   }, []);
 
   useEffect(() => {
-    viewport?.show(selection.pdk, selection.cellName).then(
+    viewport?.show(selection.pdk, selection.content).then(
       (shown) => shown && setView(shown),
       (reason: unknown) => setError(messageOf(reason)),
     );
@@ -67,13 +77,18 @@ export function Viewer() {
       {!error && !view && <p className={styles.message}>Starting GPU…</p>}
       {!error && viewport && view && (
         <>
-          <LayerPanel view={view} onSelect={(pdk, cellName) => setSelection({ pdk, cellName })} />
+          <LayerPanel
+            view={view}
+            designs={designs}
+            onSelectPdk={(pdk) => setSelection(defaultOf(pdk, designs))}
+            onSelectContent={(content) => setSelection({ pdk: view.pdk, content })}
+          />
           <footer className={styles.bar}>
             <span>Drag to orbit · Right-drag or arrow keys to pan · Scroll to zoom</span>
             <button type="button" onClick={() => viewport.resetView()}>
               Reset view
             </button>
-            <span className={styles.stats}>
+            <span className={styles.stats} title={skippedIn(view)}>
               {summaryOf(view)} · <span data-testid="gpu">{viewport.gpuName}</span>
             </span>
           </footer>
@@ -83,12 +98,33 @@ export function Viewer() {
   );
 }
 
-function summaryOf({ rows, cellName }: View): string {
-  const boxes = `${rows.boxCount.toLocaleString("en-US")} boxes`;
-  const cells = rows.cellCount.toLocaleString("en-US");
-  const rowCount = (rows.rowData.length - 1).toLocaleString("en-US");
-  const shown = cellName ? boxes : `${cells} cells in ${rowCount} rows, ${boxes}`;
-  return `${shown} · library ${(rows.library.bytes / 1e6).toFixed(1)} MB`;
+function summaryOf({ layout, wireCount, content }: View): string {
+  const parts = [`${format(layout.boxCount)} boxes`];
+  if (content.kind !== "cell") {
+    parts[0] = `${format(layout.cellCount)} cells in ${format(layout.rowCount)} rows, ${parts[0]}`;
+  }
+  if (wireCount > 0) parts.push(`${format(wireCount)} wires and vias`);
+  const { cells, shapes, other } = layout.skipped;
+  const skipped = [...shapes.values()].reduce((sum, count) => sum + count, cells + other);
+  if (skipped > 0) parts.push(`${format(skipped)} not shown`);
+  parts.push(`library ${(layout.library.bytes / 1e6).toFixed(1)} MB`);
+  return parts.join(" · ");
+}
+
+/** Says what is missing from the picture. */
+function skippedIn({ layout }: View): string | undefined {
+  const { cells, shapes, other } = layout.skipped;
+  const { layers } = layout.library.tech;
+  const lines = [...shapes]
+    .sort(([a], [b]) => layers[a].bottom - layers[b].bottom)
+    .map(([layer, count]) => `${layers[layer].name}: ${format(count)} shapes off the tracks`);
+  if (cells > 0) lines.push(`${format(cells)} cells off the rows`);
+  if (other > 0) lines.push(`${format(other)} paths or cells at odd angles`);
+  return lines.length > 0 ? `Not shown yet:\n${lines.join("\n")}` : undefined;
+}
+
+function format(count: number): string {
+  return count.toLocaleString("en-US");
 }
 
 function messageOf(reason: unknown): string {

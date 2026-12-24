@@ -1,3 +1,5 @@
+import { existsSync } from "node:fs";
+
 import { expect, test, type Page } from "@playwright/test";
 
 import { captureFrames, warmUpGpu } from "./gpu";
@@ -10,6 +12,9 @@ declare global {
 }
 
 const CENTER = { x: 500, y: 350 };
+const GCD = "/pdks/asap7/designs/gcd.gds.gz";
+/** Without the file, the viewer shows random cells first. */
+const hasGcd = existsSync(`public${GCD}`);
 
 /** Finds the cell on screen by looking for pixels that differ from the background. */
 function measureCell(page: Page) {
@@ -78,7 +83,7 @@ test("renders a cell that can be orbited, panned, zoomed and reset", async ({ pa
   await captureFrames(page);
   await page.goto("/");
   await expect(page.getByTestId("gpu")).not.toBeEmpty();
-  await page.getByLabel("Cell").selectOption("INVx1_ASAP7_75t_R");
+  await page.getByLabel("Layout").selectOption("INVx1_ASAP7_75t_R");
 
   const initial = await settledCell(page);
   expect(initial.area).toBeGreaterThan(10_000);
@@ -116,7 +121,7 @@ test("renders a cell that can be orbited, panned, zoomed and reset", async ({ pa
   expect(problems).toEqual([]);
 });
 
-test("shows random rows, switches cells and PDKs, loads each PDK once, rests when idle", async ({
+test("shows a layout, switches layouts and PDKs, loads each file once, rests when idle", async ({
   page,
 }) => {
   await warmUpGpu(page);
@@ -143,17 +148,21 @@ test("shows random rows, switches cells and PDKs, loads each PDK once, rests whe
   const picker = page.getByLabel("PDK");
   await expect(picker).toHaveValue("asap7");
   await expect(page.getByRole("listitem").filter({ hasText: "LISD" })).toContainText("77 to 104");
-  await expect(page.getByText("cells in 2,000 rows")).toBeVisible();
+  const summary = page.locator("footer");
+  await expect(summary).toContainText(hasGcd ? "1,432 cells in 52 rows" : "cells in 10 rows");
+  // The GPU merges the wires. The unit tests get the same number.
+  if (hasGcd) await expect(summary).toContainText("26,969 wires and vias");
   await settle(page);
   await page.evaluate(async () => {
     window.savedFrame = await window.readFrame();
   });
 
-  await page.getByLabel("Cell").selectOption("INVx1_ASAP7_75t_R");
+  await page.getByLabel("Layout").selectOption("INVx1_ASAP7_75t_R");
   await expect.poll(() => differenceFromSaved(page)).toBeGreaterThan(10);
 
   await picker.selectOption("sg13g2");
   await expect(page.getByRole("listitem").filter({ hasText: "GatPoly" })).toBeVisible();
+  await expect(summary).toContainText("cells in 10 rows");
   await settle(page);
   expect(await differenceFromSaved(page)).toBeGreaterThan(10);
 
@@ -162,10 +171,14 @@ test("shows random rows, switches cells and PDKs, loads each PDK once, rests whe
   await settle(page);
   expect(await differenceFromSaved(page)).toBeLessThan(1);
 
-  expect(downloads).toEqual(["/pdks/asap7/cells.gds.gz", "/pdks/sg13g2/cells.gds.gz"]);
+  expect(downloads.sort()).toEqual([
+    "/pdks/asap7/cells.gds.gz",
+    ...(hasGcd ? [GCD] : []),
+    "/pdks/sg13g2/cells.gds.gz",
+  ]);
   const work = await page.evaluate(() => ({ ...window.gpuWork }));
-  // Five buffers for each PDK.
-  expect(work.libraryBuffers).toBe(10);
+  // Five buffers for each PDK, and for the design, which brings its own cells.
+  expect(work.libraryBuffers).toBe(hasGcd ? 15 : 10);
 
   await page.waitForTimeout(500);
   expect(await page.evaluate(() => window.gpuWork.submits)).toBe(work.submits);

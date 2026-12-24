@@ -3,8 +3,8 @@
 # voxy_gds
 
 A web-based 3D GDSII renderer for very large designs: a raytracer built on WebGPU compute shaders. So
-far it shows standard cells from the bundled PDKs: a demo block of six million, or a single cell.
-Opening your own GDSII files is not implemented yet.
+far it shows the standard cells of the bundled PDKs, and `gcd`, a small placed and routed ASAP7
+design, if its file is there. Opening your own GDSII files is not implemented yet.
 
 ## Commands
 
@@ -23,11 +23,14 @@ To launch the app and look at it, use the `run-viewer` skill.
   - `gpu.ts` gets the WebGPU device.
   - `viewport.ts` owns the canvas, camera, controls and frame loop.
   - `cell-library.ts` loads a PDK's standard cells once and packs them for the GPU.
-  - `cell-rows.ts` packs rows of placed cells. A single cell is one row with one cell.
-  - `raytracer.ts` uploads the packed cells and runs the passes. `raytracer.wgsl.ts` has the shaders.
-- `src/gds/`: GDSII parser, and splitting polygons into rectangles
-- `src/pdk/`: one tech file per PDK (layer heights and colors) and their validator
-- `public/pdks/`: the PDKs' standard cells as gzipped GDSII, with their licenses
+  - `design.ts` finds the placed cells and the wires in a GDSII file. It runs in `design.worker.ts`.
+  - `layout.ts` packs placed cells and wires, in any order. It also makes rows of random cells.
+  - `sorter.ts` sorts a layout and merges its wires on the GPU. `sorter.wgsl.ts` has the shaders.
+  - `raytracer.ts` uploads layouts and runs the passes. `raytracer.wgsl.ts` has the shaders.
+- `src/gds/`: GDSII parser, walking through nested cells, and splitting polygons into rectangles
+- `src/pdk/`: one tech file per PDK (layer heights, colors and tracks) and their validator
+- `public/pdks/`: the PDKs' standard cells as gzipped GDSII, with their licenses. Git ignores the
+  `designs` folders in it, because `gcd` has no clear license.
 - `src/components/`: React UI. `viewer.tsx` mounts a `Viewport` and shows its status.
 - `e2e/`: Playwright tests
 
@@ -38,12 +41,26 @@ To launch the app and look at it, use the `run-viewer` skill.
 - **WebGPU on real hardware only.** There is no WebGL2 or software fallback. When a browser can't
   provide it, `acquireGpu` throws an error that tells the user why.
 - **three.js only provides the camera, controls and vector math.** Don't draw with it.
-- **`CellLibrary`, `CellRows` and the WGSL structs describe the same bytes.** Change them together.
+- **`CellLibrary`, `Layout`, `WireLayer` and the WGSL structs describe the same bytes.** Change them
+  together.
 - **Rays find cells through the rows.** `intersectRows` gets the rows from the ray's path at cell
   height, `intersectRow` finds the first cell by binary search and walks to its neighbors, and
   `intersectCell` finds the shape. Shapes reach out of their row, so keep the overhang margins.
+- **Wires lie on tracks.** Each layer's wires are (start, end) pairs, sorted along their track, and
+  they never touch. `intersectWireLayer` visits the tracks below the ray, and `intersectTrack` finds
+  the wire by binary search. Vias are short wires on the tracks of the metal above. Metal inside
+  cells stays in the cell library.
+- **Wires come first.** Their layers don't overlap in height, so the first hit is the closest. Cells
+  are then only searched up to it.
+- **Never drop shapes silently.** Count what can't be drawn in `Layout.skipped`. The status bar
+  shows it.
+- **All wire layers share one buffer.** The trace pass uses all 8 storage buffers that WebGPU
+  guarantees per stage.
+- **Check WGSL on a GPU.** Type checks and unit tests don't compile the shaders. `move` and `from`
+  are reserved words, and `a < b, c > d` is read as a template.
 - **Shader coordinates are relative to a site and row near the camera.** 32-bit floats are too coarse
-  for a whole layout. Go through `startOf` and `startOfRow`.
+  for a whole layout. Go through `startOf` and `startOfRow`. For wires, subtract
+  `cameraCorner` as whole numbers first.
 - **Distant cells are columns, not shapes.** `levelAt` picks a version of the cell whose columns are
   one to two pixels wide. `bakeMain` fills the columns once per PDK, by tracing the real shapes. They
   include all layers, so hiding a layer means baking again.
@@ -64,6 +81,8 @@ To launch the app and look at it, use the `run-viewer` skill.
 - **Never estimate layer heights.** Every layer in a tech file names the published source of its
   height. The unit tests compare them with the PDKs in `~/asap7` and `~/IHP-Open-PDK` if present, or
   in `ASAP7_ROOT` and `SG13G2_ROOT`.
+- **Tracks come from the PDK's LEF or its OpenROAD platform**, and name that source as well. The
+  unit tests compare directions and widths with the LEF.
 - **Layers must not overlap with visible faces in the same plane**, or it is arbitrary which one
   shows. Cut one with the other using `cutBy`, as LISD is cut by LIG. A unit test checks ASAP7.
 - **Tech files for PDKs under NDA** go in `pdks/private/`, which git ignores.

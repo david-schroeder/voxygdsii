@@ -1,4 +1,4 @@
-import { expect, test } from "vitest";
+import { describe, expect, test } from "vitest";
 
 import { parseGds } from "./parse";
 
@@ -18,10 +18,13 @@ const UNITS = record(
 );
 const CELL = record(0x0606, ...new TextEncoder().encode("INV\0"));
 const END = record(0x0400);
+const integers = (...numbers: number[]) =>
+  numbers.flatMap((n) => [n >> 24, n >> 16, n >> 8, n].map((byte) => byte & 0xff));
+const xy = (...points: number[]) => record(0x1003, ...integers(...points));
+const END_OF_ELEMENT = record(0x1100);
 const file = (...records: number[][]) => new Uint8Array(records.flat()).buffer;
 
 test("reads units, cell names and polygons", () => {
-  const points = [-1, 0, 5, 0, 5, 7, -1, 0].flatMap((n) => [n >> 24, n >> 16, n >> 8, n]);
   const { nmPerUnit, cells } = parseGds(
     file(
       HEADER,
@@ -30,19 +33,64 @@ test("reads units, cell names and polygons", () => {
       record(0x0800),
       record(0x0d02, 0, 19),
       record(0x0e02, 0, 251),
-      record(0x1003, ...points.map((byte) => byte & 0xff)),
+      xy(-1, 0, 5, 0, 5, 7, -1, 0),
       record(0x1100),
       END,
     ),
   );
   expect(nmPerUnit).toBeCloseTo(1, 9);
-  expect(cells.get("INV")).toEqual([
-    { layer: 19, datatype: 251, points: new Int32Array([-1, 0, 5, 0, 5, 7]) },
+  expect(cells.get("INV")).toEqual({
+    polygons: [{ layer: 19, datatype: 251, points: new Int32Array([-1, 0, 5, 0, 5, 7]) }],
+    references: [],
+    skippedPaths: 0,
+  });
+});
+
+test("reads references, with their orientation and grid", () => {
+  const name = record(0x1206, ...new TextEncoder().encode("VIA1"));
+  const mirrored = record(0x1a01, 0x80, 0);
+  // 180 as a GDS floating point number: 0.703125 * 16^2.
+  const halfTurn = record(0x1c05, 0x42, 0xb4, 0, 0, 0, 0, 0, 0);
+  const single = [record(0x0a00), name, mirrored, halfTurn, xy(-7, 9), END_OF_ELEMENT];
+  const size = record(0x1302, 0, 3, 0, 2);
+  const grid = [record(0x0b00), name, size, xy(10, 20, 310, 20, 10, 60), END_OF_ELEMENT];
+  const { cells } = parseGds(file(UNITS, CELL, ...single, ...grid, END));
+  const plain = { name: "VIA1", mirrored: false, angle: 0, scale: 1, columns: 1, rows: 1 };
+  expect(cells.get("INV")!.references).toEqual([
+    { ...plain, mirrored: true, angle: 180, x: -7, y: 9, columnStep: [0, 0], rowStep: [0, 0] },
+    { ...plain, x: 10, y: 20, columns: 3, rows: 2, columnStep: [100, 0], rowStep: [0, 20] },
   ]);
 });
 
-test("refuses references instead of dropping them", () => {
-  expect(() => parseGds(file(UNITS, CELL, record(0x0a00), END))).toThrow("Cell INV uses paths");
+describe("paths", () => {
+  const path = (type: number, points: number[], ...extensions: number[][]) => {
+    const start = [record(0x0900), record(0x0d02, 0, 20), record(0x0e02, 0, 0)];
+    const shape = [record(0x2102, 0, type), record(0x0f03, ...integers(8)), ...extensions];
+    const elements = [...start, ...shape, xy(...points), END_OF_ELEMENT];
+    const { polygons, skippedPaths } = parseGds(file(UNITS, CELL, ...elements, END)).cells.get(
+      "INV",
+    )!;
+    return { skippedPaths, rects: polygons.map(({ points: p }) => [p[0], p[1], p[4], p[5]]) };
+  };
+
+  test("end flat, half a width further out, or as given", () => {
+    expect(path(0, [0, 0, 100, 0]).rects).toEqual([[0, -4, 100, 4]]);
+    expect(path(2, [0, 100, 0, 0]).rects).toEqual([[-4, -4, 4, 104]]);
+    const extensions = [record(0x3003, ...integers(1)), record(0x3103, ...integers(20))];
+    expect(path(4, [0, 0, 100, 0], ...extensions).rects).toEqual([[-1, -4, 120, 4]]);
+  });
+
+  test("become one rectangle per segment that fill the corners", () => {
+    expect(path(0, [0, 0, 100, 0, 100, 50]).rects).toEqual([
+      [0, -4, 104, 4],
+      [96, -4, 104, 50],
+    ]);
+  });
+
+  test("are counted if they are diagonal or round", () => {
+    expect(path(0, [0, 0, 100, 100])).toEqual({ rects: [], skippedPaths: 1 });
+    expect(path(1, [0, 0, 100, 0])).toEqual({ rects: [], skippedPaths: 1 });
+  });
 });
 
 test("notices a file that is cut off", () => {

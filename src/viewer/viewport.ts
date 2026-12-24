@@ -4,14 +4,15 @@ import { OrbitControls } from "three/addons/controls/OrbitControls.js";
 import type { Pdk } from "@/pdk";
 
 import { loadCellLibrary } from "./cell-library";
-import { packRows, randomRows, type CellRows } from "./cell-rows";
 import { acquireGpu, type Gpu } from "./gpu";
+import { randomRows, singleCell, type Layout } from "./layout";
+import { loadDesign } from "./load-design";
 import { Raytracer } from "./raytracer";
 
 const MAX_PIXEL_RATIO = 2;
-/** Size of the demo block of random cells. */
-const DEMO_ROWS = 2000;
-const DEMO_CELLS_PER_ROW = 3000;
+/** Size of the block of random cells. */
+const RANDOM_ROWS = 10;
+const RANDOM_CELLS_PER_ROW = 10;
 /** While the camera moves, frames are only smoothed if that takes at most this many ms. */
 const SMOOTH_BUDGET = 12;
 /** While the camera rests, frames refine the image until it has this many rays per pixel. */
@@ -23,12 +24,18 @@ const START_ROWS = 40;
 /** Where the camera starts, as seen from the center of the cells. */
 const HOME_DIRECTION = new Vector3(2.4, -3.2, 2.2).normalize();
 
+/** What can be shown: one of the PDK's designs, one of its cells, or rows of random cells. */
+export type Content = { kind: "design" | "cell"; name: string } | { kind: "random" };
+
 /** What the viewport is showing. */
 export interface View {
   pdk: Pdk;
-  /** The single cell that is shown, or null for the demo block. */
-  cellName: string | null;
-  rows: CellRows;
+  content: Content;
+  layout: Layout;
+  /** Number of wires and vias, after merging those that touch. */
+  wireCount: number;
+  /** All cells of the PDK. */
+  cellNames: string[];
 }
 
 /**
@@ -107,21 +114,30 @@ export class Viewport {
   }
 
   /**
-   * Shows a standard cell, or a block of random ones if `cellName` is null. Returns null
-   * if the viewport was closed or asked for something else in the meantime.
+   * Shows a design or cells. Returns null if the viewport was closed or asked for something
+   * else in the meantime.
    */
-  async show(pdk: Pdk, cellName: string | null): Promise<View | null> {
+  async show(pdk: Pdk, content: Content): Promise<View | null> {
     const request = ++this.latestRequest;
-    const library = await loadCellLibrary(pdk);
-    if (this.stopped || this.latestRequest !== request) return null;
-    const rows = cellName
-      ? packRows(library, [[{ name: cellName, site: 0 }]])
-      : randomRows(library, DEMO_ROWS, DEMO_CELLS_PER_ROW);
-    this.raytracer.setRows(rows);
-    this.frameRows(rows);
+    const isOutdated = () => this.stopped || this.latestRequest !== request;
+    const [library, layout] = await Promise.all([loadCellLibrary(pdk), loadLayout(pdk, content)]);
+    if (isOutdated()) return null;
+    const scene = await this.raytracer.load(layout).catch((error: unknown) => {
+      // Closing the viewport interrupts whatever the GPU is doing.
+      if (this.stopped) return null;
+      throw error;
+    });
+    if (!scene) return null;
+    if (isOutdated()) {
+      this.raytracer.free(scene);
+      return null;
+    }
+    this.raytracer.show(scene);
+    this.frameLayout(layout);
     this.smoothFrameTime = 0;
     this.requestRender();
-    return { pdk, cellName, rows };
+    const { wireCount } = scene;
+    return { pdk, content, layout, wireCount, cellNames: [...library.cells.keys()] };
   }
 
   /** Schedules a redraw. Calls within the same frame are merged. */
@@ -142,8 +158,8 @@ export class Viewport {
     this.gpu.device.destroy();
   }
 
-  /** Points the camera at the cells, from far enough to see all of them if possible. */
-  private frameRows({ library, cellCount, min, max }: CellRows): void {
+  /** Points the camera at a layout, from far enough to see all of it if possible. */
+  private frameLayout({ library, cellCount, min, max }: Layout): void {
     const size = new Vector3(...min).distanceTo(new Vector3(...max));
     const fullView = this.distanceToSee(min, max) * 1.15;
     const rowHeight = library.tech.site.height;
@@ -250,4 +266,15 @@ export class Viewport {
     cancelAnimationFrame(this.frame);
     this.resizeObserver.disconnect();
   }
+}
+
+async function loadLayout(pdk: Pdk, content: Content): Promise<Layout> {
+  if (content.kind === "design") {
+    const design = pdk.designs.find(({ name }) => name === content.name);
+    if (!design) throw new Error(`${pdk.tech.name} has no design called ${content.name}`);
+    return loadDesign(pdk, design);
+  }
+  const library = await loadCellLibrary(pdk);
+  if (content.kind === "cell") return singleCell(library, content.name);
+  return randomRows(library, RANDOM_ROWS, RANDOM_CELLS_PER_ROW);
 }

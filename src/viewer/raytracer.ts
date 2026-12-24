@@ -1,10 +1,14 @@
 import { Vector3, type PerspectiveCamera } from "three";
 
 import { COLUMN_BYTES, type CellLibrary } from "./cell-library";
-import type { CellRows } from "./cell-rows";
-import { RAYTRACER_WGSL } from "./raytracer.wgsl";
+import type { Layout, WireLayer } from "./layout";
+import { MAX_WIRE_LAYERS, RAYTRACER_WGSL } from "./raytracer.wgsl";
+import { Sorter, type SortedWires } from "./sorter";
 
 const CAMERA_BYTES = 80;
+// Size of the WGSL struct `WireLayer`, and where its list starts in `WireLayers`.
+const WIRE_LAYER_BYTES = 128;
+const WIRE_LIST_OFFSET = 16;
 const WORKGROUP_SIZE = 8;
 const BAKE_WORKGROUP_SIZE = 64;
 /** Extra rays for pixels on an edge in smoothed frames. */
@@ -12,14 +16,16 @@ const EDGE_RAYS = 4;
 /** How many samples a smoothed frame counts as. */
 const SMOOTHED_SAMPLES = 1 + EDGE_RAYS;
 
-/** The rows that are being drawn. */
-interface Scene {
-  /** Buffers that belong to these rows only, not to the cell library. */
+/** A layout in GPU memory. */
+export interface Scene {
+  /** Buffers that belong to this layout only, not to the cell library. */
   buffers: GPUBuffer[];
   shapes: GPUBindGroup;
   group: GPUBindGroup;
   library: CellLibrary;
   center: Vector3;
+  /** Number of wires and vias, after merging those that touch. */
+  wireCount: number;
 }
 
 /** A cell library in GPU memory. */
@@ -38,7 +44,7 @@ interface Image {
 }
 
 /**
- * Draws rows of standard cells by tracing a ray through every pixel.
+ * Draws standard cells and the wires above them by tracing a ray through every pixel.
  *
  * The first pass stores what each ray hits. The second turns that into colors and adds them
  * to an average of all frames since the last `restart`, and the third shows that average.
@@ -56,6 +62,7 @@ export class Raytracer {
   private readonly smoothPipeline: GPURenderPipeline;
   private readonly plainPipeline: GPURenderPipeline;
   private readonly showPipeline: GPURenderPipeline;
+  private readonly sorter: Sorter;
   private readonly uploaded = new Map<CellLibrary, UploadedLibrary>();
   private image: Image | null = null;
   private scene: Scene | null = null;
@@ -79,7 +86,8 @@ export class Raytracer {
     const storage = "read-only-storage";
     const cameraLayout = createLayout("uniform");
     this.shapesLayout = createLayout(storage, storage, storage, storage);
-    this.sceneLayout = createLayout("uniform", storage, storage, storage);
+    this.sceneLayout = createLayout("uniform", storage, storage, storage, "uniform", storage);
+    this.sorter = new Sorter(device);
     const bakedLayout = device.createBindGroupLayout({
       entries: [{ binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } }],
     });
@@ -143,7 +151,7 @@ export class Raytracer {
     this.cameraGroup = this.createGroup(cameraLayout, [this.cameraBuffer]);
   }
 
-  /** Whether there are rows to draw and an image to draw them into. */
+  /** Whether there is a layout to draw and an image to draw them into. */
   get isReady(): boolean {
     return this.scene !== null && this.image !== null;
   }
@@ -158,26 +166,39 @@ export class Raytracer {
     this.sampleCount = 0;
   }
 
-  /**
-   * Chooses the rows to draw. In the camera's space, lengths are in nm and the rows
-   * are centered on the origin.
-   */
-  setRows({ library, blockData, rowData, placedData, min, max }: CellRows): void {
-    this.scene?.buffers.forEach((buffer) => buffer.destroy());
+  /** Sorts a layout and copies it to GPU memory. Pass the result to `show` or `free`. */
+  async load(layout: Layout): Promise<Scene> {
+    const { library, min, max } = layout;
     const { shapes, columns } = this.upload(library);
-    const buffers = [
-      this.createBuffer("block", blockData, GPUBufferUsage.UNIFORM),
-      this.createBuffer("rows", rowData),
-      this.createBuffer("placed cells", placedData),
-    ];
-    this.scene = {
+    const { starts, placed } = this.sorter.sortCells(layout);
+    const { wireLayers, wires, wireCount } = await this.loadWires(layout);
+    const block = this.createBuffer("block", blockData(layout), GPUBufferUsage.UNIFORM);
+    const buffers = [block, starts, placed, wireLayers, wires];
+    return {
       buffers,
       shapes,
-      group: this.createGroup(this.sceneLayout, [...buffers, columns]),
+      group: this.createGroup(this.sceneLayout, [
+        ...[block, starts, placed, columns],
+        ...[wireLayers, wires],
+      ]),
       library,
       center: new Vector3(...min).add(new Vector3(...max)).multiplyScalar(0.5),
+      wireCount,
     };
+  }
+
+  /**
+   * Chooses the layout to draw, and frees the one before. In the camera's space, lengths are
+   * in nm and the layout is centered on the origin.
+   */
+  show(scene: Scene): void {
+    if (this.scene) this.free(this.scene);
+    this.scene = scene;
     this.restart();
+  }
+
+  free({ buffers }: Scene): void {
+    buffers.forEach((buffer) => buffer.destroy());
   }
 
   /** Sets the image size in pixels. */
@@ -271,6 +292,52 @@ export class Raytracer {
     this.device.queue.submit([encoder.finish()]);
   }
 
+  /** Sorts the wires and joins all layers in one buffer. The shader can't have more. */
+  private async loadWires({ library, wires: layers }: Layout) {
+    if (layers.length > MAX_WIRE_LAYERS) throw new Error("The layout has too many wire layers");
+    const sorted: { layer: WireLayer; result: SortedWires }[] = [];
+    // One after the other, because sorting takes several times the memory of the result.
+    for (const layer of layers) {
+      sorted.push({ layer, result: await this.sorter.sortWires(layer) });
+    }
+
+    const header = new DataView(
+      new ArrayBuffer(WIRE_LIST_OFFSET + MAX_WIRE_LAYERS * WIRE_LAYER_BYTES),
+    );
+    header.setUint32(0, layers.length, true);
+    const wireCount = sorted.reduce((sum, { result }) => sum + result.wireCount, 0);
+    const trackCount = sorted.reduce((sum, { layer }) => sum + layer.trackCount + 1, 0);
+    const wires = this.device.createBuffer({
+      label: "wires",
+      size: Math.max((trackCount + wireCount * 2) * 4, 4),
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+    });
+    const encoder = this.device.createCommandEncoder();
+    let next = 0;
+    sorted.forEach(({ layer, result }, index) => {
+      const firstTrack = next;
+      const firstWire = firstTrack + layer.trackCount + 1;
+      next = firstWire + result.wireCount * 2;
+      encoder.copyBufferToBuffer(
+        result.starts,
+        0,
+        wires,
+        firstTrack * 4,
+        (firstWire - firstTrack) * 4,
+      );
+      encoder.copyBufferToBuffer(result.wires, 0, wires, firstWire * 4, (next - firstWire) * 4);
+      const offset = WIRE_LIST_OFFSET + index * WIRE_LAYER_BYTES;
+      writeWireLayer(new DataView(header.buffer, offset), layer, library, firstTrack, firstWire);
+    });
+    this.device.queue.submit([encoder.finish()]);
+    for (const { result } of sorted) {
+      result.starts.destroy();
+      result.wires.destroy();
+    }
+    const wireLayers = this.createBuffer("wire layers", header.buffer, GPUBufferUsage.UNIFORM);
+    return { wireLayers, wires, wireCount };
+  }
+
   /** Copies a library to GPU memory the first time it is used, and bakes its columns. */
   private upload(library: CellLibrary): UploadedLibrary {
     let uploaded = this.uploaded.get(library);
@@ -347,4 +414,41 @@ export class Raytracer {
     new Uint32Array(data.buffer)[19] = samples;
     this.device.queue.writeBuffer(this.cameraBuffer, 0, data);
   }
+}
+
+/** The WGSL struct `Block`. */
+function blockData({ library, cellHeights, sites, rowCount }: Layout): Float32Array<ArrayBuffer> {
+  const { nmPerUnit, overhang, tech } = library;
+  return new Float32Array([
+    // One unit more, so that rounding can't make a ray miss a cell it only just touches.
+    ...[overhang.x + 1, overhang.y + 1],
+    ...[tech.site.width / nmPerUnit, tech.site.height / nmPerUnit],
+    ...cellHeights.map((nm) => nm / nmPerUnit),
+    ...[sites, rowCount],
+  ]);
+}
+
+/** Writes the WGSL struct `WireLayer`. */
+function writeWireLayer(
+  data: DataView,
+  { layer, tracks, trackCount, origin, length }: WireLayer,
+  { tech, nmPerUnit }: CellLibrary,
+  firstTrack: number,
+  firstWire: number,
+): void {
+  const { bottom, thickness } = tech.layers[layer];
+  const { direction, width, period, offsets } = tracks;
+  data.setFloat32(0, bottom / nmPerUnit, true);
+  data.setFloat32(4, (bottom + thickness) / nmPerUnit, true);
+  data.setUint32(8, layer, true);
+  data.setUint32(12, direction === "horizontal" ? 0 : 1, true);
+  [origin.across, origin.along, length, period].forEach((v, i) =>
+    data.setInt32(16 + i * 4, v, true),
+  );
+  data.setFloat32(32, width / 2, true);
+  data.setInt32(36, offsets.length, true);
+  data.setInt32(40, trackCount, true);
+  data.setUint32(44, firstTrack, true);
+  data.setUint32(48, firstWire, true);
+  offsets.forEach((offset, i) => data.setInt32(64 + i * 4, offset, true));
 }

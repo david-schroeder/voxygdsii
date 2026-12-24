@@ -1,6 +1,11 @@
+import { MAX_OFFSETS } from "@/pdk/tech";
+
 import { COLUMN_LEVELS, FINEST_COLUMNS, GROUP_SIZE } from "./cell-library";
 
-/** The raytracer's shaders. `CellLibrary` and `CellRows` describe the data they read. */
+/** Most layers with wires or vias that a layout can have. */
+export const MAX_WIRE_LAYERS = 32;
+
+/** The raytracer's shaders. `CellLibrary` and `Layout` describe the data they read. */
 export const RAYTRACER_WGSL = /* wgsl */ `
 // Extra rays for pixels on an edge, to smooth it. Every pixel gets one ray, and these
 // come on top.
@@ -36,7 +41,34 @@ struct Block {
   top: f32,
   // Length of the longest row.
   sites: f32,
+  rows: f32,
 }
+
+// A layer of wires or vias. Its wires lie on tracks, which repeat after a period.
+struct WireLayer {
+  bottom: f32,
+  top: f32,
+  layer: u32,
+  // The axis that the wires run along: 0 for x, 1 for y.
+  along: u32,
+  // Where the first period begins across the tracks, and where wires count from along them.
+  // These are whole numbers from the corner of the first site, to stay exact in any layout.
+  originAcross: i32,
+  originAlong: i32,
+  // Extent along the tracks.
+  length: i32,
+  period: i32,
+  halfWidth: f32,
+  // Number of tracks per period.
+  offsetCount: i32,
+  trackCount: i32,
+  // Where to find the first track and the first wire in the buffer.
+  firstTrack: u32,
+  firstWire: u32,
+  // Where the center lines of the tracks are in a period.
+  offsets: array<vec4i, ${MAX_OFFSETS / 4}>,
+}
+struct WireLayers { count: u32, list: array<WireLayer, ${MAX_WIRE_LAYERS}> }
 
 struct Layer { bottom: f32, top: f32, color: u32 }
 struct Cell {
@@ -80,6 +112,11 @@ const TILTS = vec2f(0.7, 0.3);
 @group(2) @binding(1) var<storage, read> rows: array<u32>;
 @group(2) @binding(2) var<storage, read> placed: array<u32>;
 @group(2) @binding(3) var<storage, read> columns: array<Column>;
+// The layers with wires, from bottom to top.
+@group(2) @binding(4) var<uniform> wireLayers: WireLayers;
+// For every layer: the first wire of each track, and where the last track ends. Then two
+// numbers per wire: its start and end. The wires of a track are sorted and don't touch.
+@group(2) @binding(5) var<storage, read> wires: array<u32>;
 
 struct Ray { origin: vec3f, direction: vec3f, inverse: vec3f }
 
@@ -199,11 +236,8 @@ fn surfaceOf(ray: Ray, hit: Hit, direction: vec3f) -> u32 {
   let rect = rects[hit.rect];
   let low = vec3f(corner(rect.x), layers[hit.layer].bottom);
   let high = vec3f(corner(rect.y), layers[hit.layer].top);
-  // The ray enters the box through the side it reaches last.
   let near = min((low - ray.origin) * ray.inverse, (high - ray.origin) * ray.inverse);
-  var axis = select(0u, 1u, near.y > near.x);
-  axis = select(axis, 2u, near.z > near[axis]);
-  return (hit.layer + 1) | (sideFacing(direction, axis) << 8);
+  return (hit.layer + 1) | (sideFacing(direction, lastAxis(near)) << 8);
 }
 
 // The side across an axis that faces a ray.
@@ -385,7 +419,7 @@ fn intersectRow(ray: Ray, level: i32, row: i32, span: Span, nearest: ptr<functio
 }
 
 fn rowCount() -> i32 {
-  return i32(arrayLength(&rows)) - 1;
+  return i32(block.rows);
 }
 
 fn rowAt(y: f32) -> i32 {
@@ -404,11 +438,11 @@ fn levelAt(distance: f32, noise: f32) -> i32 {
   return clamp(i32(floor(level + (noise - 0.5) * LEVEL_MIX)), -1, ${COLUMN_LEVELS - 1});
 }
 
-// Finds the closest surface in all rows. Cells have a fixed height, so the ray only
+// Finds the closest surface in all rows, up to a distance. Cells have a fixed height, so the ray only
 // passes over a short stretch of ground while it is among them. The rows there follow
 // from their fixed distance, and are visited closest first.
-fn intersectRows(ray: Ray, noise: f32) -> Nearest {
-  let heights = clipToHeights(ray, block.bottom, block.top, Span(0, 1e30));
+fn intersectRows(ray: Ray, noise: f32, end: f32) -> Nearest {
+  let heights = clipToHeights(ray, block.bottom, block.top, Span(0, end));
   let low = vec2f(-camera.site * block.siteWidth, startOfRow(0));
   let high = vec2f((block.sites - camera.site) * block.siteWidth, startOfRow(rowCount()));
   let span = clipToRect(ray, low - block.overhang, high + block.overhang, heights);
@@ -430,11 +464,146 @@ fn intersectRows(ray: Ray, noise: f32) -> Nearest {
   return nearest;
 }
 
+// Whole numbers from the first site's corner to the one that x and y start at.
+fn cameraCorner() -> vec2i {
+  return vec2i(vec2f(camera.site, camera.row)) * vec2i(vec2f(block.siteWidth, block.rowHeight));
+}
+
+// Finds the closest wire or via. Layers don't overlap in height, so the ray passes them one
+// after the other, and the first hit is the closest.
+fn intersectWires(ray: Ray) -> Nearest {
+  for (var i = 0u; i < wireLayers.count; i++) {
+    let index = select(i, wireLayers.count - 1 - i, ray.direction.z < 0);
+    let slab = clipToHeights(ray, wireLayers.list[index].bottom, wireLayers.list[index].top,
+                             Span(0, 1e30));
+    if (slab.near > slab.far) { continue; }
+    let hit = intersectWireLayer(ray, index, slab);
+    if (hit.surface != 0) { return hit; }
+  }
+  return Nearest(1e30, 0);
+}
+
+// Visits the tracks that the ray passes over while it is at the height of the layer.
+fn intersectWireLayer(ray: Ray, index: u32, slab: Span) -> Nearest {
+  let along = wireLayers.list[index].along;
+  let across = 1 - along;
+  let period = wireLayers.list[index].period;
+  let offsetCount = wireLayers.list[index].offsetCount;
+  let trackCount = wireLayers.list[index].trackCount;
+  let halfWidth = wireLayers.list[index].halfWidth;
+  let corner = cameraCorner();
+  let start = f32(wireLayers.list[index].originAlong - corner[along]);
+  let span = clipToAxis(ray, along, start, start + f32(wireLayers.list[index].length), slab);
+  if (span.near > span.far) { return Nearest(0, 0); }
+
+  // Count periods from the one at the camera, so that positions near it are exact.
+  let toCorner = corner[across] - wireLayers.list[index].originAcross;
+  let cameraPeriod = i32(floor(f32(toCorner) / f32(period)));
+  let base = f32(cameraPeriod * period - toCorner);
+  let forward = ray.direction[across] > 0;
+  let step = select(-1, 1, forward);
+  // One unit more, so that rounding can't make the ray miss a track it only just touches.
+  let margin = f32(step) * (halfWidth + 1);
+  let enter = ray.origin[across] + span.near * ray.direction[across] - margin;
+  let leave = ray.origin[across] + span.far * ray.direction[across] + margin;
+  let lowest = f32(-cameraPeriod - 1);
+  let highest = f32((trackCount - 1) / offsetCount - cameraPeriod + 1);
+  let first = i32(clamp(floor((enter - base) / f32(period)), lowest, highest)) + cameraPeriod;
+  var track = first * offsetCount + select(offsetCount - 1, 0, forward);
+  track = select(min(track, trackCount - 1), max(track, 0), forward);
+
+  for (; track >= 0 && track < trackCount; track += step) {
+    let offset = track % offsetCount;
+    let center = base + f32((track / offsetCount - cameraPeriod) * period
+                            + wireLayers.list[index].offsets[offset / 4][offset % 4]);
+    if ((center - leave) * f32(step) > 0) { break; }
+    let part = clipToAxis(ray, across, center - halfWidth, center + halfWidth, span);
+    if (part.near > part.far) { continue; }
+    let hit = intersectTrack(ray, index, u32(track), center, part);
+    if (hit.surface != 0) { return hit; }
+  }
+  return Nearest(0, 0);
+}
+
+// Finds the first wire that the ray hits while it is over a track.
+fn intersectTrack(ray: Ray, index: u32, track: u32, center: f32, span: Span) -> Nearest {
+  let at = wireLayers.list[index].firstTrack + track;
+  let first = wires[at];
+  let end = wires[at + 1];
+  if (first == end) { return Nearest(0, 0); }
+
+  let along = wireLayers.list[index].along;
+  let origin = wireLayers.list[index].originAlong - cameraCorner()[along];
+  let firstWire = wireLayers.list[index].firstWire;
+  let a = ray.origin[along] + span.near * ray.direction[along];
+  let b = ray.origin[along] + span.far * ray.direction[along];
+
+  // Find the last wire that starts at or before a.
+  var found = first;
+  var count = end - first;
+  while (count > 1) {
+    let half = count / 2;
+    let goRight = f32(i32(wires[firstWire + (found + half) * 2]) + origin) <= a;
+    found = select(found, found + half, goRight);
+    count = select(half, count - half, goRight);
+  }
+
+  // The ray hits that wire, or else the next one in its direction. If the camera is inside
+  // the first wire, look through it.
+  let forward = ray.direction[along] > 0;
+  for (var i = 0; i < 2; i++) {
+    let place = firstWire + found * 2;
+    let low = f32(i32(wires[place]) + origin);
+    let high = f32(i32(wires[place + 1]) + origin);
+    if (select(high >= b, low <= b, forward) && select(low <= a, high >= a, forward)) {
+      let hit = intersectWire(ray, index, center, vec2f(low, high));
+      if (hit.surface != 0) { return hit; }
+    }
+    if (forward) {
+      found++;
+      if (found == end) { break; }
+    } else {
+      if (found == first) { break; }
+      found--;
+    }
+  }
+  return Nearest(0, 0);
+}
+
+fn intersectWire(ray: Ray, index: u32, center: f32, ends: vec2f) -> Nearest {
+  let along = wireLayers.list[index].along;
+  let halfWidth = wireLayers.list[index].halfWidth;
+  var low = vec3f(center - halfWidth, center - halfWidth, wireLayers.list[index].bottom);
+  var high = vec3f(center + halfWidth, center + halfWidth, wireLayers.list[index].top);
+  low[along] = ends.x;
+  high[along] = ends.y;
+  let a = (low - ray.origin) * ray.inverse;
+  let b = (high - ray.origin) * ray.inverse;
+  let near = min(a, b);
+  let far = max(a, b);
+  let axis = lastAxis(near);
+  let distance = near[axis];
+  if (distance <= 0 || distance > min(far.x, min(far.y, far.z)) * SEAL) { return Nearest(0, 0); }
+  let layer = wireLayers.list[index].layer;
+  return Nearest(distance, (layer + 1) | (sideFacing(ray.direction, axis) << 8));
+}
+
+// The axis with the largest value. A ray enters a box through the side it reaches last.
+fn lastAxis(near: vec3f) -> u32 {
+  let axis = select(0u, 1u, near.y > near.x);
+  return select(axis, 2u, near.z > near[axis]);
+}
+
 // Follows a ray through a point of the image. Rays of the same pixel need different numbers.
 fn trace(point: vec2f, ray: u32) -> Nearest {
   // Interleaved gradient noise: neighboring pixels get very different values.
   let pattern = 52.9829189 * fract(dot(floor(point), vec2f(0.06711056, 0.00583715)));
-  return intersectRows(rayThrough(point), fract(pattern + f32(ray) * 0.618034));
+  let line = rayThrough(point);
+  // Wires hide most of the cells, so look for them first.
+  let wire = intersectWires(line);
+  let cell = intersectRows(line, fract(pattern + f32(ray) * 0.618034), wire.distance);
+  if (cell.surface != 0) { return cell; }
+  return wire;
 }
 
 // ---- Pass 1: one ray per pixel. Stores the distance (as f32 bits) and the surface.

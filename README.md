@@ -2,8 +2,9 @@
 
 A web-based 3D GDSII renderer for very large designs.
 
-So far it raytraces the standard cells of ASAP7 and IHP SG13G2: a block of six million random cells,
-or any single cell you pick. Opening your own GDSII files is not implemented yet.
+So far it raytraces the standard cells of ASAP7 and IHP SG13G2, and `gcd`, a small placed and routed
+ASAP7 design, if you [add its file](#example-design). Wires and vias are drawn if they lie on the tracks of their layer. The status bar
+counts the rest, such as wide power straps. Opening your own GDSII files is not implemented yet.
 
 ## Opening the viewer
 
@@ -57,3 +58,19 @@ The browser tests need a GPU. See [CLAUDE.md](CLAUDE.md) for the code layout and
 | ------ | ----------------------------------- | ------------------------------------------------ |
 | ASAP7  | `asap7sc7p5t_28`, regular threshold | [BSD 3-Clause](public/pdks/asap7/LICENSE)        |
 | SG13G2 | `sg13g2_stdcell`                    | [Apache License 2.0](public/pdks/sg13g2/LICENSE) |
+
+## Example design
+
+`gcd` is not in this repository, because its source code names no license. To add it, build it with
+[OpenROAD-flow-scripts](https://github.com/The-OpenROAD-Project/OpenROAD-flow-scripts) and copy the
+result. Then restart or rebuild the viewer:
+
+```bash
+make -C OpenROAD-flow-scripts/flow DESIGN_CONFIG=./designs/asap7/gcd/config.mk
+mkdir -p public/pdks/asap7/designs
+gzip -c OpenROAD-flow-scripts/flow/results/asap7/gcd/base/6_final.gds \
+  > public/pdks/asap7/designs/gcd.gds.gz
+```
+
+Another version of the flow can give a slightly different layout. The tests that compare exact numbers
+only run if the file is there, and may then need new ones.

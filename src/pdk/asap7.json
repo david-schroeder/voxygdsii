@@ -121,7 +121,14 @@
       "thickness": 36,
       "color": "#4d66a8",
       "material": "metal",
-      "source": "Table 3.1 in V. Vashishtha, Predictive Process Design Kits for the 7 nm and 5 nm Technology Nodes, ASU 2019"
+      "source": "Table 3.1 in V. Vashishtha, Predictive Process Design Kits for the 7 nm and 5 nm Technology Nodes, ASU 2019",
+      "tracks": {
+        "direction": "vertical",
+        "width": 18,
+        "period": 36,
+        "offsets": [9],
+        "source": "OpenROAD-flow-scripts, platforms/asap7/openRoad/make_tracks.tcl; width from asap7_tech_1x_201209.lef"
+      }
     },
     {
       "name": "V1",
@@ -130,7 +137,12 @@
       "thickness": 39.6,
       "color": "#8c91b3",
       "material": "metal",
-      "source": "Table 3.1 in V. Vashishtha, Predictive Process Design Kits for the 7 nm and 5 nm Technology Nodes, ASU 2019"
+      "source": "Table 3.1 in V. Vashishtha, Predictive Process Design Kits for the 7 nm and 5 nm Technology Nodes, ASU 2019",
+      "tracks": {
+        "of": "M2",
+        "width": 18,
+        "source": "asap7_tech_1x_201209.lef, VIA12"
+      }
     },
     {
       "name": "M2",
@@ -139,7 +151,14 @@
       "thickness": 36,
       "color": "#705ea8",
       "material": "metal",
-      "source": "Table 3.1 in V. Vashishtha, Predictive Process Design Kits for the 7 nm and 5 nm Technology Nodes, ASU 2019"
+      "source": "Table 3.1 in V. Vashishtha, Predictive Process Design Kits for the 7 nm and 5 nm Technology Nodes, ASU 2019",
+      "tracks": {
+        "direction": "horizontal",
+        "width": 18,
+        "period": 270,
+        "offsets": [0, 45, 81, 117, 153, 189, 225],
+        "source": "OpenROAD-flow-scripts, platforms/asap7/openRoad/make_tracks.tcl; width from asap7_tech_1x_201209.lef"
+      }
     },
     {
       "name": "V2",
@@ -148,7 +167,12 @@
       "thickness": 39.6,
       "color": "#739e99",
       "material": "metal",
-      "source": "Table 3.1 in V. Vashishtha, Predictive Process Design Kits for the 7 nm and 5 nm Technology Nodes, ASU 2019"
+      "source": "Table 3.1 in V. Vashishtha, Predictive Process Design Kits for the 7 nm and 5 nm Technology Nodes, ASU 2019",
+      "tracks": {
+        "of": "M3",
+        "width": 18,
+        "source": "asap7_tech_1x_201209.lef, VIA23"
+      }
     },
     {
       "name": "M3",
@@ -157,7 +181,14 @@
       "thickness": 36,
       "color": "#338782",
       "material": "metal",
-      "source": "Table 3.1 in V. Vashishtha, Predictive Process Design Kits for the 7 nm and 5 nm Technology Nodes, ASU 2019"
+      "source": "Table 3.1 in V. Vashishtha, Predictive Process Design Kits for the 7 nm and 5 nm Technology Nodes, ASU 2019",
+      "tracks": {
+        "direction": "vertical",
+        "width": 18,
+        "period": 36,
+        "offsets": [9],
+        "source": "OpenROAD-flow-scripts, platforms/asap7/openRoad/make_tracks.tcl; width from asap7_tech_1x_201209.lef"
+      }
     },
     {
       "name": "V3",
@@ -166,7 +197,12 @@
       "thickness": 39.6,
       "color": "#9ba940",
       "material": "metal",
-      "source": "Table 3.1 in V. Vashishtha, Predictive Process Design Kits for the 7 nm and 5 nm Technology Nodes, ASU 2019"
+      "source": "Table 3.1 in V. Vashishtha, Predictive Process Design Kits for the 7 nm and 5 nm Technology Nodes, ASU 2019",
+      "tracks": {
+        "of": "M4",
+        "width": 24,
+        "source": "asap7_tech_1x_201209.lef, VIA34"
+      }
     },
     {
       "name": "M4",
@@ -175,7 +211,14 @@
       "thickness": 48,
       "color": "#93e837",
       "material": "metal",
-      "source": "Table 3.1 in V. Vashishtha, Predictive Process Design Kits for the 7 nm and 5 nm Technology Nodes, ASU 2019"
+      "source": "Table 3.1 in V. Vashishtha, Predictive Process Design Kits for the 7 nm and 5 nm Technology Nodes, ASU 2019",
+      "tracks": {
+        "direction": "horizontal",
+        "width": 24,
+        "period": 48,
+        "offsets": [12],
+        "source": "OpenROAD-flow-scripts, platforms/asap7/openRoad/make_tracks.tcl; width from asap7_tech_1x_201209.lef"
+      }
     },
     {
       "name": "V4",
@@ -184,7 +227,12 @@
       "thickness": 52.8,
       "color": "#deac5e",
       "material": "metal",
-      "source": "Table 3.1 in V. Vashishtha, Predictive Process Design Kits for the 7 nm and 5 nm Technology Nodes, ASU 2019"
+      "source": "Table 3.1 in V. Vashishtha, Predictive Process Design Kits for the 7 nm and 5 nm Technology Nodes, ASU 2019",
+      "tracks": {
+        "of": "M5",
+        "width": 24,
+        "source": "asap7_tech_1x_201209.lef, VIA45"
+      }
     },
     {
       "name": "M5",
@@ -193,7 +241,14 @@
       "thickness": 48,
       "color": "#dcd146",
       "material": "metal",
-      "source": "Table 3.1 in V. Vashishtha, Predictive Process Design Kits for the 7 nm and 5 nm Technology Nodes, ASU 2019"
+      "source": "Table 3.1 in V. Vashishtha, Predictive Process Design Kits for the 7 nm and 5 nm Technology Nodes, ASU 2019",
+      "tracks": {
+        "direction": "vertical",
+        "width": 24,
+        "period": 48,
+        "offsets": [12],
+        "source": "OpenROAD-flow-scripts, platforms/asap7/openRoad/make_tracks.tcl; width from asap7_tech_1x_201209.lef"
+      }
     },
     {
       "name": "V5",
@@ -202,7 +257,12 @@
       "thickness": 52.8,
       "color": "#ffe6bf",
       "material": "metal",
-      "source": "Table 3.1 in V. Vashishtha, Predictive Process Design Kits for the 7 nm and 5 nm Technology Nodes, ASU 2019"
+      "source": "Table 3.1 in V. Vashishtha, Predictive Process Design Kits for the 7 nm and 5 nm Technology Nodes, ASU 2019",
+      "tracks": {
+        "of": "M6",
+        "width": 32,
+        "source": "asap7_tech_1x_201209.lef, VIA56"
+      }
     },
     {
       "name": "M6",
@@ -211,7 +271,14 @@
       "thickness": 64,
       "color": "#ffe6bf",
       "material": "metal",
-      "source": "Table 3.1 in V. Vashishtha, Predictive Process Design Kits for the 7 nm and 5 nm Technology Nodes, ASU 2019"
+      "source": "Table 3.1 in V. Vashishtha, Predictive Process Design Kits for the 7 nm and 5 nm Technology Nodes, ASU 2019",
+      "tracks": {
+        "direction": "horizontal",
+        "width": 32,
+        "period": 64,
+        "offsets": [16],
+        "source": "OpenROAD-flow-scripts, platforms/asap7/openRoad/make_tracks.tcl; width from asap7_tech_1x_201209.lef"
+      }
     },
     {
       "name": "V6",
@@ -220,7 +287,12 @@
       "thickness": 70.4,
       "color": "#ff8000",
       "material": "metal",
-      "source": "Table 3.1 in V. Vashishtha, Predictive Process Design Kits for the 7 nm and 5 nm Technology Nodes, ASU 2019"
+      "source": "Table 3.1 in V. Vashishtha, Predictive Process Design Kits for the 7 nm and 5 nm Technology Nodes, ASU 2019",
+      "tracks": {
+        "of": "M7",
+        "width": 32,
+        "source": "asap7_tech_1x_201209.lef, VIA67"
+      }
     },
     {
       "name": "M7",
@@ -229,7 +301,14 @@
       "thickness": 64,
       "color": "#ff8000",
       "material": "metal",
-      "source": "Table 3.1 in V. Vashishtha, Predictive Process Design Kits for the 7 nm and 5 nm Technology Nodes, ASU 2019"
+      "source": "Table 3.1 in V. Vashishtha, Predictive Process Design Kits for the 7 nm and 5 nm Technology Nodes, ASU 2019",
+      "tracks": {
+        "direction": "vertical",
+        "width": 32,
+        "period": 64,
+        "offsets": [16],
+        "source": "OpenROAD-flow-scripts, platforms/asap7/openRoad/make_tracks.tcl; width from asap7_tech_1x_201209.lef"
+      }
     },
     {
       "name": "V7",
@@ -238,7 +317,12 @@
       "thickness": 70.4,
       "color": "#ff8000",
       "material": "metal",
-      "source": "Table 3.1 in V. Vashishtha, Predictive Process Design Kits for the 7 nm and 5 nm Technology Nodes, ASU 2019"
+      "source": "Table 3.1 in V. Vashishtha, Predictive Process Design Kits for the 7 nm and 5 nm Technology Nodes, ASU 2019",
+      "tracks": {
+        "of": "M8",
+        "width": 32,
+        "source": "asap7_tech_1x_201209.lef, VIA78"
+      }
     },
     {
       "name": "M8",
@@ -247,7 +331,14 @@
       "thickness": 80,
       "color": "#e61f0d",
       "material": "metal",
-      "source": "Table 3.1 in V. Vashishtha, Predictive Process Design Kits for the 7 nm and 5 nm Technology Nodes, ASU 2019"
+      "source": "Table 3.1 in V. Vashishtha, Predictive Process Design Kits for the 7 nm and 5 nm Technology Nodes, ASU 2019",
+      "tracks": {
+        "direction": "horizontal",
+        "width": 40,
+        "period": 80,
+        "offsets": [36],
+        "source": "OpenROAD-flow-scripts, platforms/asap7/openRoad/make_tracks.tcl; width from asap7_tech_1x_201209.lef"
+      }
     },
     {
       "name": "V8",
@@ -256,7 +347,12 @@
       "thickness": 88,
       "color": "#e61f0d",
       "material": "metal",
-      "source": "Table 3.1 in V. Vashishtha, Predictive Process Design Kits for the 7 nm and 5 nm Technology Nodes, ASU 2019"
+      "source": "Table 3.1 in V. Vashishtha, Predictive Process Design Kits for the 7 nm and 5 nm Technology Nodes, ASU 2019",
+      "tracks": {
+        "of": "M9",
+        "width": 40,
+        "source": "asap7_tech_1x_201209.lef, VIA89"
+      }
     },
     {
       "name": "M9",
@@ -265,7 +361,14 @@
       "thickness": 80,
       "color": "#5e00e6",
       "material": "metal",
-      "source": "Table 3.1 in V. Vashishtha, Predictive Process Design Kits for the 7 nm and 5 nm Technology Nodes, ASU 2019"
+      "source": "Table 3.1 in V. Vashishtha, Predictive Process Design Kits for the 7 nm and 5 nm Technology Nodes, ASU 2019",
+      "tracks": {
+        "direction": "vertical",
+        "width": 40,
+        "period": 80,
+        "offsets": [36],
+        "source": "OpenROAD-flow-scripts, platforms/asap7/openRoad/make_tracks.tcl; width from asap7_tech_1x_201209.lef"
+      }
     }
   ]
 }

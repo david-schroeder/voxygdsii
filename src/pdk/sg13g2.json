@@ -52,7 +52,12 @@
       "thickness": 540,
       "color": "#ccccff",
       "material": "metal",
-      "source": "libs.tech/klayout/tech/d25/sg13g2_beol.lyd25"
+      "source": "libs.tech/klayout/tech/d25/sg13g2_beol.lyd25",
+      "tracks": {
+        "of": "Metal2",
+        "width": 190,
+        "source": "libs.ref/sg13g2_stdcell/lef/sg13g2_tech.lef"
+      }
     },
     {
       "name": "Metal2",
@@ -61,7 +66,14 @@
       "thickness": 490,
       "color": "#ccccd9",
       "material": "metal",
-      "source": "libs.tech/klayout/tech/d25/sg13g2_beol.lyd25"
+      "source": "libs.tech/klayout/tech/d25/sg13g2_beol.lyd25",
+      "tracks": {
+        "direction": "vertical",
+        "width": 200,
+        "period": 480,
+        "offsets": [0],
+        "source": "libs.ref/sg13g2_stdcell/lef/sg13g2_tech.lef"
+      }
     },
     {
       "name": "Via2",
@@ -70,7 +82,12 @@
       "thickness": 540,
       "color": "#ff3736",
       "material": "metal",
-      "source": "libs.tech/klayout/tech/d25/sg13g2_beol.lyd25"
+      "source": "libs.tech/klayout/tech/d25/sg13g2_beol.lyd25",
+      "tracks": {
+        "of": "Metal3",
+        "width": 190,
+        "source": "libs.ref/sg13g2_stdcell/lef/sg13g2_tech.lef"
+      }
     },
     {
       "name": "Metal3",
@@ -79,7 +96,14 @@
       "thickness": 490,
       "color": "#d80000",
       "material": "metal",
-      "source": "libs.tech/klayout/tech/d25/sg13g2_beol.lyd25"
+      "source": "libs.tech/klayout/tech/d25/sg13g2_beol.lyd25",
+      "tracks": {
+        "direction": "horizontal",
+        "width": 200,
+        "period": 420,
+        "offsets": [0],
+        "source": "libs.ref/sg13g2_stdcell/lef/sg13g2_tech.lef"
+      }
     },
     {
       "name": "Via3",
@@ -88,7 +112,12 @@
       "thickness": 540,
       "color": "#9ba940",
       "material": "metal",
-      "source": "libs.tech/klayout/tech/d25/sg13g2_beol.lyd25"
+      "source": "libs.tech/klayout/tech/d25/sg13g2_beol.lyd25",
+      "tracks": {
+        "of": "Metal4",
+        "width": 190,
+        "source": "libs.ref/sg13g2_stdcell/lef/sg13g2_tech.lef"
+      }
     },
     {
       "name": "Metal4",
@@ -97,7 +126,14 @@
       "thickness": 490,
       "color": "#93e837",
       "material": "metal",
-      "source": "libs.tech/klayout/tech/d25/sg13g2_beol.lyd25"
+      "source": "libs.tech/klayout/tech/d25/sg13g2_beol.lyd25",
+      "tracks": {
+        "direction": "vertical",
+        "width": 200,
+        "period": 480,
+        "offsets": [0],
+        "source": "libs.ref/sg13g2_stdcell/lef/sg13g2_tech.lef"
+      }
     },
     {
       "name": "Via4",
@@ -106,7 +142,12 @@
       "thickness": 540,
       "color": "#deac5e",
       "material": "metal",
-      "source": "libs.tech/klayout/tech/d25/sg13g2_beol.lyd25"
+      "source": "libs.tech/klayout/tech/d25/sg13g2_beol.lyd25",
+      "tracks": {
+        "of": "Metal5",
+        "width": 190,
+        "source": "libs.ref/sg13g2_stdcell/lef/sg13g2_tech.lef"
+      }
     },
     {
       "name": "Metal5",
@@ -115,7 +156,14 @@
       "thickness": 490,
       "color": "#dcd146",
       "material": "metal",
-      "source": "libs.tech/klayout/tech/d25/sg13g2_beol.lyd25"
+      "source": "libs.tech/klayout/tech/d25/sg13g2_beol.lyd25",
+      "tracks": {
+        "direction": "horizontal",
+        "width": 200,
+        "period": 420,
+        "offsets": [0],
+        "source": "libs.ref/sg13g2_stdcell/lef/sg13g2_tech.lef"
+      }
     },
     {
       "name": "TopVia1",
@@ -124,7 +172,12 @@
       "thickness": 850,
       "color": "#ffe6bf",
       "material": "metal",
-      "source": "libs.tech/klayout/tech/d25/sg13g2_beol.lyd25"
+      "source": "libs.tech/klayout/tech/d25/sg13g2_beol.lyd25",
+      "tracks": {
+        "of": "TopMetal1",
+        "width": 420,
+        "source": "libs.ref/sg13g2_stdcell/lef/sg13g2_tech.lef"
+      }
     },
     {
       "name": "MIM",
@@ -151,7 +204,14 @@
       "thickness": 2000,
       "color": "#ffe6bf",
       "material": "metal",
-      "source": "libs.tech/klayout/tech/d25/sg13g2_beol.lyd25"
+      "source": "libs.tech/klayout/tech/d25/sg13g2_beol.lyd25",
+      "tracks": {
+        "direction": "vertical",
+        "width": 1640,
+        "period": 3280,
+        "offsets": [1640],
+        "source": "libs.ref/sg13g2_stdcell/lef/sg13g2_tech.lef"
+      }
     },
     {
       "name": "TopVia2",
@@ -160,7 +220,12 @@
       "thickness": 2800,
       "color": "#ff8000",
       "material": "metal",
-      "source": "libs.tech/klayout/tech/d25/sg13g2_beol.lyd25"
+      "source": "libs.tech/klayout/tech/d25/sg13g2_beol.lyd25",
+      "tracks": {
+        "of": "TopMetal2",
+        "width": 900,
+        "source": "libs.ref/sg13g2_stdcell/lef/sg13g2_tech.lef"
+      }
     },
     {
       "name": "TopMetal2",
@@ -169,7 +234,14 @@
       "thickness": 3000,
       "color": "#ff8000",
       "material": "metal",
-      "source": "libs.tech/klayout/tech/d25/sg13g2_beol.lyd25"
+      "source": "libs.tech/klayout/tech/d25/sg13g2_beol.lyd25",
+      "tracks": {
+        "direction": "horizontal",
+        "width": 2000,
+        "period": 4000,
+        "offsets": [2000],
+        "source": "libs.ref/sg13g2_stdcell/lef/sg13g2_tech.lef"
+      }
     }
   ]
 }
