@@ -249,6 +249,7 @@ function commonRepeat(wires: RecordList, runs: RecordList): Repeat | null {
     }
   }
 
+  // The first chunk of the list has some 16,000 wires, which is enough.
   const [sample = new Int32Array(0)] = wires.chunks();
   const sampled = sample.length / WIRE_NUMBERS;
   const order = Array.from({ length: sampled }, (_, i) => i * WIRE_NUMBERS).sort(
