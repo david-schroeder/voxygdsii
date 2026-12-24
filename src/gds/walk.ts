@@ -1,6 +1,5 @@
 import {
   GRID_NUMBERS,
-  SINGLE_NUMBERS,
   unpackReference,
   type GdsCell,
   type GdsFile,
@@ -13,8 +12,10 @@ export interface PlacedCell extends Orientation {
   name: string;
   /** Null if the file doesn't have it. */
   cell: GdsCell | null;
-  /** x, y of its origin. */
-  places: RecordList;
+  /** How many places there are. */
+  count: number;
+  /** x, y of its origin at each place, in several parts. */
+  places: Int32Array[];
 }
 
 /**
@@ -30,7 +31,7 @@ export function placeCells(
   top: string,
   isClosed: (name: string) => boolean = () => false,
 ): { placed: PlacedCell[]; skipped: number } {
-  // Cells that are complete come last, so in reverse, outer cells come first.
+  // Cells are added after those inside them, so in reverse, outer cells come first.
   const order = new Set<string>();
   const started = new Set<string>();
   const visit = (name: string) => {
@@ -44,95 +45,88 @@ export function placeCells(
 
   const placed: PlacedCell[] = [];
   const groups = new Map([...order].map((name) => [name, [] as PlacedCell[]]));
-  const groupOf = (name: string, orientation: Orientation): PlacedCell => {
+  const addPlaces = (name: string, orientation: Orientation, places: Int32Array[]) => {
     const group = groups.get(name)!;
     const index = orientation.quarterTurns + (orientation.mirrored ? 4 : 0);
     const cell = cells.get(name) ?? null;
-    return (group[index] ??= { ...orientation, name, cell, places: new RecordList() });
+    const { places: known } = (group[index] ??= {
+      ...{ ...orientation, name, cell, count: 0, places: [] },
+    });
+    for (const part of places) known.push(part);
+    group[index].count += places.reduce((sum, { length }) => sum + length / 2, 0);
   };
-  groupOf(top, { mirrored: false, quarterTurns: 0 }).places.append([0, 0]);
+  addPlaces(top, { mirrored: false, quarterTurns: 0 }, [new Int32Array(2)]);
   let skipped = 0;
   for (const name of [...order].reverse()) {
     for (const outer of groups.get(name)!.filter(Boolean)) {
       placed.push(outer);
-      const { cell, places } = outer;
+      const { cell, count } = outer;
       if (!cell || isClosed(name)) continue;
-      const outerPlaces = [...places.chunks()];
-      const copies = places.length / 2;
-      skipped += cell.skippedPaths * copies;
-      // The first number of a reference is the same for all with the same cell and orientation.
-      const targets = new Map<number, RecordList | null>();
-      eachReference(cell, (bits, x, y) => {
-        let target = targets.get(bits);
-        if (target === undefined) {
-          const { name, orientation } = unpackReference(bits);
-          target = orientation && groupOf(names[name], combine(outer, orientation)).places;
-          targets.set(bits, target);
+      skipped += count * cell.skippedPaths;
+      for (const [bits, inner] of placesIn(cell)) {
+        const { name: index, orientation } = unpackReference(bits);
+        if (!orientation) {
+          skipped += (count * inner.length) / 2;
+          continue;
         }
-        if (!target) {
-          skipped += copies;
-          return;
-        }
-        const [movedX, movedY] = turn(outer, x, y);
-        for (const chunk of outerPlaces) {
-          for (let i = 0; i < chunk.length; i += 2) {
-            const at = target.reserve(2);
-            target.current[at] = chunk[i] + movedX;
-            target.current[at + 1] = chunk[i + 1] + movedY;
-          }
-        }
-      });
+        // The outermost cell isn't moved, so its lists don't have to be copied.
+        const places = name === top ? [...inner.chunks()] : movePlaces(inner, outer);
+        addPlaces(names[index], combine(outer, orientation), places);
+      }
     }
   }
   return { placed, skipped };
 }
 
-/** Calls back for every cell that is placed in another one, also for every one of a grid. */
-function eachReference(
-  { references }: GdsCell,
-  visit: (bits: number, x: number, y: number) => void,
-): void {
-  for (const chunk of references.single.chunks()) {
-    for (let i = 0; i < chunk.length; i += SINGLE_NUMBERS) {
-      visit(chunk[i], chunk[i + 1], chunk[i + 2]);
-    }
-  }
+/** All places of the cells inside a cell, by cell and orientation. Takes grids apart. */
+function* placesIn({ references }: GdsCell): Generator<[bits: number, places: RecordList]> {
+  yield* references.single;
   for (const chunk of references.grids.chunks()) {
     for (let i = 0; i < chunk.length; i += GRID_NUMBERS) {
       const [bits, x, y, columns, rows, ...reach] = chunk.subarray(i, i + GRID_NUMBERS);
       const [columnX, columnY] = [reach[0] / columns, reach[1] / columns];
       const [rowX, rowY] = [reach[2] / rows, reach[3] / rows];
+      const places = new RecordList();
       for (let row = 0; row < rows; row++) {
         for (let column = 0; column < columns; column++) {
-          visit(bits, x + column * columnX + row * rowX, y + column * columnY + row * rowY);
+          const at = places.reserve(2);
+          places.current[at] = x + column * columnX + row * rowX;
+          places.current[at + 1] = y + column * columnY + row * rowY;
+        }
+      }
+      yield [bits, places];
+    }
+  }
+}
+
+/** Moves places inside a cell to every place of the cell itself. */
+function movePlaces(inner: RecordList, outer: PlacedCell): Int32Array[] {
+  const moved = new RecordList();
+  for (const chunk of inner.chunks()) {
+    for (let i = 0; i < chunk.length; i += 2) {
+      const [x, y] = turn(outer, chunk[i], chunk[i + 1]);
+      for (const places of outer.places) {
+        for (let j = 0; j < places.length; j += 2) {
+          const at = moved.reserve(2);
+          moved.current[at] = places[j] + x;
+          moved.current[at + 1] = places[j + 1] + y;
         }
       }
     }
   }
+  return [...moved.chunks()];
 }
 
 /** How often a cell places others, by the index of their name. */
 function copiesIn({ references: { single, grids } }: GdsCell): Map<number, number> {
   const copies = new Map<number, number>();
-  const count = (bits: number, more: number) => {
+  const add = (bits: number, count: number) => {
     const { name } = unpackReference(bits);
-    copies.set(name, (copies.get(name) ?? 0) + more);
+    copies.set(name, (copies.get(name) ?? 0) + count);
   };
-  // The same cell often comes many times in a row.
-  let [last, repeats] = [0, 0];
-  for (const chunk of single.chunks()) {
-    for (let i = 0; i < chunk.length; i += SINGLE_NUMBERS) {
-      if (chunk[i] !== last) {
-        if (repeats > 0) count(last, repeats);
-        [last, repeats] = [chunk[i], 0];
-      }
-      repeats++;
-    }
-  }
-  if (repeats > 0) count(last, repeats);
+  for (const [bits, places] of single) add(bits, places.length / 2);
   for (const chunk of grids.chunks()) {
-    for (let i = 0; i < chunk.length; i += GRID_NUMBERS)
-      count(chunk[i], chunk[i + 3] * chunk[i + 4]);
+    for (let i = 0; i < chunk.length; i += GRID_NUMBERS) add(chunk[i], chunk[i + 3] * chunk[i + 4]);
   }
   return copies;
 }

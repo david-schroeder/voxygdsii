@@ -12,18 +12,17 @@ export interface Shapes {
   outlines: RecordList;
 }
 
-/** Cells that are placed inside another one. */
+/** Cells that are placed inside another one. `unpackReference` tells which, and how turned. */
 export interface References {
-  /** Index into `GdsFile.names` and orientation as one number, x, y. */
-  single: RecordList;
+  /** x, y of each place, by cell and orientation. The same few come millions of times. */
+  single: Map<number, RecordList>;
   /**
-   * Grids of cells: the same three numbers, columns, rows, and how far the grid reaches: x and
-   * y after all columns, x and y after all rows.
+   * Grids of cells: cell and orientation, x, y, columns, rows, and how far the grid reaches: x
+   * and y after all columns, x and y after all rows.
    */
   grids: RecordList;
 }
 
-export const SINGLE_NUMBERS = 3;
 export const GRID_NUMBERS = 9;
 
 /** How a cell is turned. It is mirrored upside down before the rotation. */
@@ -54,13 +53,13 @@ export function layerKey(layer: number, datatype: number): number {
   return layer * 0x10000 + datatype;
 }
 
-// The first number of a reference, from the lowest bit: quarter turns, whether it is mirrored,
+// Cell and orientation of a reference, from the lowest bit: quarter turns, whether it is mirrored,
 // whether it is at an odd angle or scaled, and the index of the name.
 const MIRRORED = 4;
 const ODD = 8;
 const NAME_SHIFT = 4;
 
-/** Takes the first number of a reference apart. The orientation is null if it is an odd one. */
+/** Takes the cell and orientation of a reference apart. The orientation is null if it is odd. */
 export function unpackReference(bits: number): { name: number; orientation: Orientation | null } {
   const orientation = { mirrored: (bits & MIRRORED) !== 0, quarterTurns: bits & 3 };
   return { name: bits >>> NAME_SHIFT, orientation: (bits & ODD) !== 0 ? null : orientation };
@@ -121,7 +120,8 @@ export class GdsParser {
   private pointNumbers = 0;
   private width = 0;
   private pathType = 0;
-  private readonly extensions: [begin: number, end: number] = [0, 0];
+  private beginExtension = 0;
+  private endExtension = 0;
   private name = 0;
   private mirrored = false;
   private angle = 0;
@@ -229,10 +229,10 @@ export class GdsParser {
         this.pathType = view.getInt16(start);
         break;
       case BGNEXTN:
-        this.extensions[0] = view.getInt32(start);
+        this.beginExtension = view.getInt32(start);
         break;
       case ENDEXTN:
-        this.extensions[1] = view.getInt32(start);
+        this.endExtension = view.getInt32(start);
         break;
       case LAYER:
         this.layer = view.getInt16(start);
@@ -263,7 +263,8 @@ export class GdsParser {
     this.datatype = 0;
     this.width = 0;
     this.pathType = 0;
-    this.extensions.fill(0);
+    this.beginExtension = 0;
+    this.endExtension = 0;
     this.mirrored = false;
     this.angle = 0;
     this.scale = 1;
@@ -329,7 +330,7 @@ export class GdsParser {
 
   /** Adds a path as one rectangle per segment. */
   private addPath(): void {
-    const { points, width, pathType, extensions } = this;
+    const { points, width, pathType } = this;
     const half = width / 2;
     const last = this.pointNumbers - 4;
     let supported = pathType !== 1 && width > 0;
@@ -340,16 +341,28 @@ export class GdsParser {
       this.cell.skippedPaths++;
       return;
     }
-    const [begin, end] = pathType === 4 ? extensions : pathType === 2 ? [half, half] : [0, 0];
+    let [begin, end] = [0, 0];
+    if (pathType === 2) [begin, end] = [half, half];
+    else if (pathType === 4) [begin, end] = [this.beginExtension, this.endExtension];
     for (let i = 0; i <= last; i += 2) {
-      const [x0, y0, x1, y1] = points.subarray(i, i + 4);
+      const x0 = points[i];
+      const y0 = points[i + 1];
+      const x1 = points[i + 2];
+      const y1 = points[i + 3];
       // Segments that meet in a corner overlap there.
       const before = i === 0 ? begin : half;
       const after = i === last ? end : half;
-      const [dx, dy] = [Math.sign(x1 - x0), Math.sign(y1 - y0)];
-      const xs = [x0 - dx * before - Math.abs(dy) * half, x1 + dx * after + Math.abs(dy) * half];
-      const ys = [y0 - dy * before - Math.abs(dx) * half, y1 + dy * after + Math.abs(dx) * half];
-      this.addRect(Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys));
+      const dx = Math.sign(x1 - x0);
+      const dy = Math.sign(y1 - y0);
+      const [aroundX, aroundY] = [Math.abs(dy) * half, Math.abs(dx) * half];
+      const [startX, endX] = [x0 - dx * before, x1 + dx * after];
+      const [startY, endY] = [y0 - dy * before, y1 + dy * after];
+      this.addRect(
+        Math.min(startX, endX) - aroundX,
+        Math.min(startY, endY) - aroundY,
+        Math.max(startX, endX) + aroundX,
+        Math.max(startY, endY) + aroundY,
+      );
     }
   }
 
@@ -365,10 +378,11 @@ export class GdsParser {
     const [x, y] = points;
     if (columns === 1 && rows === 1) {
       const { single } = this.cell.references;
-      const at = single.reserve(SINGLE_NUMBERS);
-      single.current[at] = bits;
-      single.current[at + 1] = x;
-      single.current[at + 2] = y;
+      let places = single.get(bits);
+      if (!places) single.set(bits, (places = new RecordList()));
+      const at = places.reserve(2);
+      places.current[at] = x;
+      places.current[at + 1] = y;
       return;
     }
     const { grids } = this.cell.references;
@@ -385,7 +399,7 @@ export function parseGds(bytes: Uint8Array): GdsFile {
 }
 
 function emptyCell(): GdsCell {
-  const references = { single: new RecordList(), grids: new RecordList() };
+  const references = { single: new Map(), grids: new RecordList() };
   return { shapes: new Map(), references, skippedPaths: 0 };
 }
 

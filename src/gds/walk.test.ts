@@ -1,7 +1,6 @@
 import { expect, test } from "vitest";
 
 import { parseGds, type GdsFile, type Orientation } from "./parse";
-import type { RecordList } from "./record-list";
 import { gdsFile, rect, reference } from "./test-file";
 import { placeCells, topCells, turn } from "./walk";
 
@@ -25,9 +24,9 @@ function pointsOf(gds: GdsFile, top: string) {
   const missing = placed.filter(({ cell }) => !cell).map(({ name }) => name);
   return { points, skipped, missing };
 }
-const placesIn = (places: RecordList) =>
-  [...places.chunks()].flatMap((chunk) =>
-    Array.from({ length: chunk.length / 2 }, (_, i) => chunk.slice(i * 2, i * 2 + 2)),
+const placesIn = (places: Int32Array[]) =>
+  places.flatMap((part) =>
+    Array.from({ length: part.length / 2 }, (_, i) => part.slice(i * 2, i * 2 + 2)),
   );
 function pointAt([left, bottom]: Iterable<number>, turned: Orientation, x: number, y: number) {
   const [dx, dy] = turn(turned, x, y);

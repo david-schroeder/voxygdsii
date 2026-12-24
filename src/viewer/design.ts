@@ -41,7 +41,7 @@ interface PlacedStandardCell {
   flipY: boolean;
   /** From the cell's place to the lower left corner of its space. */
   corner: [x: number, y: number];
-  places: RecordList;
+  places: Int32Array[];
 }
 
 /**
@@ -63,11 +63,11 @@ export function readDesign(gds: GdsFile, tech: Tech): Layout {
   skipped.other = other;
 
   const standardCells: PlacedStandardCell[] = [];
-  for (const { name, places, mirrored, quarterTurns } of placed) {
+  for (const { name, count, places, mirrored, quarterTurns } of placed) {
     const info = cells.get(name);
     if (!info) continue;
     if (quarterTurns % 2 === 1) {
-      skipped.cells += places.length / 2;
+      skipped.cells += count;
       continue;
     }
     const [left, bottom] = info.corner;
@@ -82,7 +82,7 @@ export function readDesign(gds: GdsFile, tech: Tech): Layout {
   const origin = { x: firstLine(standardCells, 0, site.x), y: firstLine(standardCells, 1, site.y) };
   for (const { info, flipX, flipY, corner, places } of standardCells) {
     const [left, bottom] = [corner[0] - origin.x, corner[1] - origin.y];
-    for (const chunk of places.chunks()) {
+    for (const chunk of places) {
       for (let i = 0; i < chunk.length; i += 2) {
         const column = nearInteger((chunk[i] + left) / site.x);
         const row = nearInteger((chunk[i + 1] + bottom) / site.y);
@@ -94,14 +94,12 @@ export function readDesign(gds: GdsFile, tech: Tech): Layout {
 
   // Now that all cells are known, it is clear which shapes they hide.
   const layerOf = drawnLayers(builder, library, origin);
-  for (const { name, cell, places, ...orientation } of placed) {
+  for (const { name, cell, count, places, ...orientation } of placed) {
     if (cells.has(name)) continue;
-    const count = places.length / 2;
     if (!cell) {
       skipped.missing.set(name, (skipped.missing.get(name) ?? 0) + count);
       continue;
     }
-    const chunks = [...places.chunks()];
     for (const [key, shapes] of cell.shapes) {
       const layer = layerOf(key);
       // Labels, outlines and other drawings that aren't part of the chip.
@@ -114,7 +112,7 @@ export function readDesign(gds: GdsFile, tech: Tech): Layout {
       const slanted = addRects(shapes.outlines, cut);
       if (slanted > 0) builder.skipShapes(layer.index, slanted * count);
       for (const boxes of [shapes.rects, cut]) {
-        builder.hiddenCount += addBoxes(layer, boxes, orientation, chunks);
+        builder.hiddenCount += addBoxes(layer, boxes, orientation, places);
       }
     }
   }
@@ -336,7 +334,7 @@ function toUnits(tracks: Tracks, nmPerUnit: number): Tracks {
 function firstLine(placed: PlacedStandardCell[], axis: 0 | 1, step: number): number {
   const counts = new Map<number, { count: number; first: number }>();
   for (const { corner, places } of placed) {
-    for (const chunk of places.chunks()) {
+    for (const chunk of places) {
       for (let i = axis; i < chunk.length; i += 2) {
         const position = chunk[i] + corner[axis];
         const phase = position - Math.floor(position / step + 1e-6) * step;

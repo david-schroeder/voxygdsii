@@ -285,9 +285,9 @@ function outlinesOf(gds: GdsFile, name: string): Outlines | null {
     for (const [key, points] of eachOutline(cell!)) {
       const known = outlines.get(key) ?? [];
       outlines.set(key, known);
-      for (const chunk of places.chunks()) {
-        for (let i = 0; i < chunk.length; i += 2) {
-          known.push(movedOutline(points, orientation, chunk[i], chunk[i + 1]));
+      for (const part of places) {
+        for (let i = 0; i < part.length; i += 2) {
+          known.push(movedOutline(points, orientation, part[i], part[i + 1]));
         }
       }
     }
