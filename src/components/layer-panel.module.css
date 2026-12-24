@@ -12,10 +12,6 @@
 
 .panel select,
 .panel button {
-  display: block;
-  width: 100%;
-  margin-bottom: 0.375rem;
-  padding: 0.25rem 0.4rem;
   font: inherit;
   font-size: 0.8125rem;
   color: var(--foreground);
@@ -24,12 +20,26 @@
   border-radius: 4px;
 }
 
+.panel select,
+.panel > button {
+  display: block;
+  width: 100%;
+  margin-bottom: 0.375rem;
+  padding: 0.25rem 0.4rem;
+}
+
 .panel button {
   cursor: pointer;
 }
 
 .panel button:hover {
   background: #262e39;
+}
+
+.panel button:disabled {
+  color: var(--muted);
+  cursor: default;
+  background: none;
 }
 
 .status,
@@ -55,32 +65,93 @@
   }
 }
 
+.all {
+  display: flex;
+  gap: 0.375rem;
+  margin: 0.5rem 0;
+}
+
+.panel .all button {
+  flex: 1;
+  padding: 0.1rem 0.4rem;
+  font-size: 0.75rem;
+}
+
 .panel ul {
   padding: 0;
-  margin: 0.5rem 0 0;
+  margin: 0;
   list-style: none;
 }
 
 .panel li {
+  position: relative;
   display: flex;
-  gap: 0.5rem;
   align-items: center;
   line-height: 1.5;
 }
 
-.panel .unused {
+.panel li:hover {
+  background: rgb(255 255 255 / 6%);
+}
+
+/* The layout has nothing on these. */
+.panel li[data-unused="true"] {
   opacity: 0.4;
 }
 
-.swatch {
+.panel label {
+  display: flex;
+  flex: 1;
+  gap: 0.5rem;
+  align-items: center;
+  cursor: pointer;
+}
+
+.panel label:has(input:not(:checked)) {
+  color: var(--muted);
+}
+
+/* A square in the color of the layer. Only its outline is left if the layer is hidden. */
+.panel input[type="checkbox"] {
   width: 0.7rem;
   height: 0.7rem;
+  margin: 0;
+  appearance: none;
+  cursor: pointer;
+  border: 1.5px solid currentcolor;
   border-radius: 2px;
+}
+
+.panel input[type="checkbox"]:checked {
+  background: currentcolor;
+}
+
+.panel input[type="checkbox"]:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
 }
 
 .heights {
   padding-left: 1rem;
-  margin-left: auto;
   font-variant-numeric: tabular-nums;
   color: var(--muted);
+}
+
+/* This takes the place of the heights while the mouse is over the layer. */
+.panel li button {
+  position: absolute;
+  right: 0;
+  padding: 0 0.4rem;
+  font-size: 0.6875rem;
+  opacity: 0;
+}
+
+.panel li:hover button,
+.panel li button:focus-visible {
+  opacity: 1;
+}
+
+.panel li:hover .heights,
+.panel li:has(button:focus-visible) .heights {
+  visibility: hidden;
 }

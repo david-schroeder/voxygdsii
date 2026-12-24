@@ -1,10 +1,10 @@
-import type { TechLayer } from "@/pdk/tech";
+import type { Tech, TechLayer } from "@/pdk/tech";
 
 import type { CellLibrary } from "./cell-library";
 import { BLOCK, COVERAGE_WGSL, WORKGROUP_BLOCKS } from "./coverage.wgsl";
 import type { Layout } from "./layout";
 import type { LooseLayer } from "./loose-layers";
-import { checkSize, type SortedLayer } from "./sorter";
+import { checkSize } from "./sorter";
 
 /** Most memory that the maps of a layout may take. Larger layouts get coarser ones. */
 const MAX_BYTES = 256e6;
@@ -14,6 +14,18 @@ const LEVELS = 6;
 const SIZE_STEP = BLOCK * 2 ** (LEVELS - 1);
 /** Rows of texture data have to start at multiples of this many bytes. */
 const ROW_BYTES = 256;
+
+// Ends of a via that metal covers.
+const COVERED_TOP = 1;
+const COVERED_BOTTOM = 2;
+
+/** The lists of a layer that rays search, in GPU memory. Null if it has no such shapes. */
+export interface LooseLists {
+  /** As in `SortedWires`. */
+  wires: { starts: GPUBufferBinding; wires: GPUBufferBinding } | null;
+  /** As in `SortedBoxes`. */
+  boxes: { starts: GPUBufferBinding; pieces: GPUBufferBinding } | null;
+}
 
 /**
  * How to map which share of each square of a layer is covered by its shapes. Rays from far away
@@ -30,26 +42,31 @@ export interface CoveragePlan {
 }
 
 /**
- * Plans the maps. Vias only get one if they are taller than a square is wide. Metal hides most of
- * the others, and colors are as close to those of the real shapes without them.
+ * Plans the maps of all layers that aren't hidden. Vias with metal on both ends only get one if
+ * they are taller than a square is wide. The metal hides most of the others, and colors are as
+ * close to those of the real shapes without them. `hidden` has indices into `Tech.layers`.
  */
 export function planCoverage(
   loose: LooseLayer[],
   { tech, nmPerUnit }: Pick<CellLibrary, "tech" | "nmPerUnit">,
   bytesPerSquare: number,
   largestSize: number,
+  hidden: ReadonlySet<number> = new Set(),
 ): CoveragePlan {
-  const techLayerOf = (index: number) => tech.layers[loose[index].layer];
-  const flat = [...loose.keys()].filter((index) => !isVia(techLayerOf(index)));
-  if (flat.length === 0) {
+  const visible = [...loose.keys()].filter((index) => !hidden.has(loose[index].layer));
+  const always = visible.filter(
+    (index) => coveredEnds(tech, loose[index].layer, hidden) !== (COVERED_TOP | COVERED_BOTTOM),
+  );
+  if (always.length === 0) {
     return { layers: [], squareBits: 0, width: SIZE_STEP, height: SIZE_STEP };
   }
   // The narrowest wires are about 8 times narrower than these squares.
-  let squareBits = Math.min(...flat.map((index) => loose[index].bins.bits)) - 1;
+  let squareBits = Math.min(...always.map((index) => loose[index].bins.bits)) - 1;
   for (; ; squareBits++) {
     const square = 2 ** squareBits;
-    const layers = [...loose.keys()].filter(
-      (index) => flat.includes(index) || techLayerOf(index).thickness > square * nmPerUnit,
+    const layers = visible.filter(
+      (index) =>
+        always.includes(index) || tech.layers[loose[index].layer].thickness > square * nmPerUnit,
     );
     const [width, height] = (["width", "height"] as const).map((side) => {
       const squares = Math.max(...layers.map((index) => loose[index].bins[side])) / square;
@@ -67,9 +84,19 @@ function mapBytes(width: number, height: number, bytesPerSquare: number): number
   return (width * height * bytesPerSquare * 4) / 3;
 }
 
-/** Vias lie on the tracks of the metal above, so they name that layer. */
-export function isVia({ tracks }: TechLayer): boolean {
-  return tracks !== undefined && "of" in tracks;
+/**
+ * Which ends of a via can't be seen because of the metal there, as the shader has it: 1 for the
+ * top, plus 2 for the bottom. It is 0 for all layers that aren't vias.
+ */
+export function coveredEnds({ layers }: Tech, layer: number, hidden: ReadonlySet<number>): number {
+  const { tracks, bottom } = layers[layer];
+  // Vias lie on the tracks of the metal above, so they name that layer.
+  if (!tracks || !("of" in tracks)) return 0;
+  const isCovered = (isMetal: (layer: TechLayer) => boolean) =>
+    !hidden.has(layers.findIndex(isMetal));
+  const above = isCovered(({ name }) => name === tracks.of);
+  const below = isCovered((metal) => Math.abs(metal.bottom + metal.thickness - bottom) < 0.001);
+  return (above ? COVERED_TOP : 0) | (below ? COVERED_BOTTOM : 0);
 }
 
 /** Draws the maps on the GPU, from the sorted shapes. */
@@ -93,9 +120,9 @@ export class CoverageMapper {
     );
   }
 
-  plan({ loose, library }: Layout): CoveragePlan {
+  plan({ loose, library }: Layout, hidden: ReadonlySet<number>): CoveragePlan {
     const { maxTextureDimension2D } = this.device.limits;
-    return planCoverage(loose, library, this.bytesPerSquare, maxTextureDimension2D);
+    return planCoverage(loose, library, this.bytesPerSquare, maxTextureDimension2D, hidden);
   }
 
   /** Size of a single layer's map, in bytes. */
@@ -120,7 +147,7 @@ export class CoverageMapper {
     index: number,
     { squareBits, width, height }: CoveragePlan,
     layer: LooseLayer,
-    { wires, boxes }: SortedLayer,
+    { wires, boxes }: LooseLists,
   ): void {
     const { device } = this;
     const encoder = device.createCommandEncoder();
@@ -133,8 +160,8 @@ export class CoverageMapper {
     };
     const { STORAGE, UNIFORM, COPY_SRC, COPY_DST } = GPUBufferUsage;
     // Stands in for the lists that the layer doesn't have.
-    const nothing = createBuffer(16, STORAGE);
-    let finer = nothing;
+    const nothing = { buffer: createBuffer(16, STORAGE) };
+    let finer: GPUBufferBinding = nothing;
     for (let level = 0; level < LEVELS; level++) {
       const columns = width / BLOCK / 2 ** level;
       const rows = height / BLOCK / 2 ** level;
@@ -148,14 +175,14 @@ export class CoverageMapper {
       sizes.set(shapeSizes(layer), 4);
       const uniform = createBuffer(sizes.byteLength, UNIFORM | COPY_DST);
       device.queue.writeBuffer(uniform, 0, sizes);
-      const coarser = createBuffer(Math.max(columns * rows * 8, 16), STORAGE);
+      const coarser = { buffer: createBuffer(Math.max(columns * rows * 8, 16), STORAGE) };
       const data = createBuffer(bytesPerRow * lines, STORAGE | COPY_SRC);
 
       const pipeline = level === 0 ? this.measure : this.halve;
       const lists = [wires?.starts, wires?.wires, boxes?.starts, boxes?.pieces];
-      const buffers: [number, GPUBuffer][] =
+      const inputs: [number, GPUBufferBinding][] =
         level === 0
-          ? lists.map((buffer, i) => [i + 1, buffer ?? nothing] as [number, GPUBuffer])
+          ? lists.map((list, i) => [i + 1, list ?? nothing] as [number, GPUBufferBinding])
           : [[5, finer]];
       const pass = encoder.beginComputePass();
       pass.setPipeline(pipeline);
@@ -164,11 +191,11 @@ export class CoverageMapper {
         device.createBindGroup({
           layout: pipeline.getBindGroupLayout(0),
           entries: [
-            [0, uniform] as const,
-            ...buffers,
+            [0, { buffer: uniform }] as const,
+            ...inputs,
             [6, coarser] as const,
-            [7, data] as const,
-          ].map(([binding, buffer]) => ({ binding, resource: { buffer } })),
+            [7, { buffer: data }] as const,
+          ].map(([binding, resource]) => ({ binding, resource })),
         }),
       );
       pass.dispatchWorkgroups(

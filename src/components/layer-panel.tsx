@@ -17,17 +17,17 @@ interface Props {
   onOpenFile: (file: File) => void;
   onSelectPdk: (pdk: Pdk) => void;
   onSelectContent: (content: Content) => void;
+  /** Gets the layers to hide, as indices into `Tech.layers`. All others are shown. */
+  onHideLayers: (hidden: ReadonlySet<number>) => void;
 }
 
-/** Lets the user pick a PDK and what to show, and lists the layers from top to bottom. */
+/** Lets the user pick a PDK, what to show, and which layers of it. */
 export function LayerPanel(props: Props) {
   const { view, designs, file, status, problem } = props;
-  const { onOpenFile, onSelectPdk, onSelectContent } = props;
+  const { onOpenFile, onSelectPdk, onSelectContent, onHideLayers } = props;
   const fileInput = useRef<HTMLInputElement>(null);
-  const { pdk, layout } = view;
-  const { layers } = pdk.tech;
+  const { pdk } = view;
   const cellNames = view.cellNames.toSorted((a, b) => a.localeCompare(b, "en", { numeric: true }));
-  const highestFirst = [...layers.keys()].sort((a, b) => layers[b].bottom - layers[a].bottom);
 
   return (
     <aside className={styles.panel}>
@@ -92,18 +92,65 @@ export function LayerPanel(props: Props) {
           {problem}
         </p>
       )}
+      <LayerList view={view} onHide={onHideLayers} />
+    </aside>
+  );
+}
+
+/** All layers from top to bottom, with checkboxes to show and hide them. */
+function LayerList({
+  view: { pdk, layout, hidden },
+  onHide,
+}: {
+  view: View;
+  onHide: Props["onHideLayers"];
+}) {
+  const { layers } = pdk.tech;
+  const all = [...layers.keys()];
+  const highestFirst = all.toSorted((a, b) => layers[b].bottom - layers[a].bottom);
+
+  function toggle(index: number) {
+    const changed = new Set(hidden);
+    if (!changed.delete(index)) changed.add(index);
+    onHide(changed);
+  }
+
+  return (
+    <section aria-label="Layers">
+      <div className={styles.all}>
+        <button type="button" disabled={hidden.size === 0} onClick={() => onHide(new Set())}>
+          Show all
+        </button>
+        <button
+          type="button"
+          disabled={hidden.size === layers.length}
+          onClick={() => onHide(new Set(all))}
+        >
+          Hide all
+        </button>
+      </div>
       <ul>
         {highestFirst.map((index) => {
           const { name, color, bottom, thickness, source } = layers[index];
           const top = Number((bottom + thickness).toFixed(1));
           return (
-            <li
-              key={name}
-              className={layout.layers.has(index) ? undefined : styles.unused}
-              title={`Height from: ${source}`}
-            >
-              <span className={styles.swatch} style={{ background: color }} />
-              {name}
+            <li key={name} data-unused={!layout.layers.has(index)} title={`Height from: ${source}`}>
+              <label>
+                <input
+                  type="checkbox"
+                  style={{ color }}
+                  checked={!hidden.has(index)}
+                  onChange={() => toggle(index)}
+                />
+                {name}
+              </label>
+              <button
+                type="button"
+                aria-label={`Show only ${name}`}
+                onClick={() => onHide(new Set(all.filter((other) => other !== index)))}
+              >
+                only
+              </button>
               <span className={styles.heights}>
                 {bottom} to {top} nm
               </span>
@@ -111,7 +158,7 @@ export function LayerPanel(props: Props) {
           );
         })}
       </ul>
-    </aside>
+    </section>
   );
 }
 

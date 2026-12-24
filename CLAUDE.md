@@ -78,6 +78,9 @@ To launch the app and look at it, use the `run-viewer` skill.
   a bin.
 - **Rays step from bin to bin** in `intersectLooseLayer`. A map with one bit per bin and list tells
   them where there is nothing.
+- **Hidden layers cost nothing.** `Raytracer.hide` leaves them out of the list of loose layers, and
+  gives them a height in the cells that no ray reaches. It also redraws the maps and columns. With a
+  layer hidden, images should be the same as if nothing had been drawn on it.
 - **Loose shapes come first.** Some layers overlap in height, so all layers are searched up to the
   closest hit. Cells are then only searched up to it.
 - **Handle all places of a cell at once.** `placeCells` lists them by cell and orientation. Designs
@@ -96,14 +99,15 @@ To launch the app and look at it, use the `run-viewer` skill.
   `cameraCorner` as whole numbers first.
 - **Distant cells are columns, not shapes.** `levelAt` picks a version of the cell whose columns are
   one to two pixels wide. `bakeMain` fills the columns once per PDK, by tracing the real shapes. They
-  include all layers, so hiding a layer means baking again.
+  average the visible layers, so hiding one means baking again.
 - **Distant wires and boxes are maps.** Each layer has one, with squares that hold which share of
   them is covered, and coarser versions of it. `blendLayers` reads them instead of searching shapes,
   once a pixel is wider than a third of a square. It treats layers as independent of each other.
-- **Vias only have a map if they are taller than a square is wide,** like SG13G2's TopVia2. Without
-  it, gaps open below its wide straps. In ASAP7, maps for vias would double the memory without
-  getting colors closer to the real ones. Only their walls count, as metal covers their tops. A
-  layer is a via if its tracks are those `of` another one.
+- **Vias only have a map if they are taller than a square is wide,** like SG13G2's TopVia2, or if the
+  metal above or below them is hidden. Without one, gaps open below TopVia2's wide straps, and vias
+  whose metal is hidden vanish. In ASAP7, maps for all vias would double the memory without getting
+  colors closer to the real ones. Only the walls count where metal covers an end. A layer is a via if
+  its tracks are those `of` another one.
 - **Maps are a texture,** because all storage buffers are taken. It is compressed (BC4) if the GPU can.
   All maps together stay below `MAX_BYTES`, so large layouts get wider squares.
 - **Coverage is exact.** `measure` counts overlapping shapes once. SRAM cells overlap a lot, and

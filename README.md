@@ -40,6 +40,11 @@ that are in no other, it shows the largest.
 Without a file of your own, you can look at the PDKs' standard cells, or [add an
 example](#example-design).
 
+### Layers
+
+The list on the left shows and hides layers. Point at a layer and choose _only_ to hide all others.
+Hidden layers stay hidden in other layouts of the same PDK, until you reload the page.
+
 ### Controls
 
 | Input                    | Action                  |

@@ -43,6 +43,8 @@ export interface View {
   layout: Layout;
   /** All cells of the PDK. */
   cellNames: string[];
+  /** Layers that aren't drawn, as indices into `Tech.layers`. */
+  hidden: ReadonlySet<number>;
   memory: GpuMemory;
   /** How long reading the file took, in ms. Null if the layout doesn't come from a file. */
   readTime: number | null;
@@ -94,6 +96,9 @@ export class Viewport {
   /** How long a smoothed frame takes, in ms. A new scene counts as fast until it proves slow. */
   private smoothFrameTime = 0;
   private stopped = false;
+  private pdk: Pdk | null = null;
+  /** Every PDK keeps its hidden layers when another layout is shown. */
+  private readonly hiddenLayers = new Map<Pdk, ReadonlySet<number>>();
   private readonly history = new FrameHistory();
   private readonly listeners = new Set<() => void>();
   private stats: Stats;
@@ -182,12 +187,14 @@ export class Viewport {
       throw error;
     });
     if (!scene) return null;
-    const sortTime = performance.now() - start;
     if (isOutdated()) {
       this.raytracer.free(scene);
       return null;
     }
-    this.raytracer.show(scene);
+    const hidden = this.hiddenLayers.get(pdk) ?? new Set();
+    this.raytracer.show(scene, hidden);
+    const sortTime = performance.now() - start;
+    this.pdk = pdk;
     // Every file brings its own cells, so don't let them pile up.
     if (this.fileLibrary && this.fileLibrary !== layout.library) {
       this.raytracer.forget(this.fileLibrary);
@@ -198,10 +205,21 @@ export class Viewport {
     this.history.clear();
     this.requestRender();
     return {
-      ...{ pdk, content, layout, readTime, sortTime },
+      ...{ pdk, content, layout, hidden, readTime, sortTime },
       cellNames: [...library.cells.keys()],
-      memory: { ...scene.memory, libraries: this.raytracer.libraryBytes },
+      memory: this.raytracer.memory,
     };
+  }
+
+  /**
+   * Hides layers, as indices into `Tech.layers`, and shows all others. This also applies to other
+   * layouts that are made with the same PDK. Returns what it changes in the view.
+   */
+  hideLayers(hidden: ReadonlySet<number>): Pick<View, "hidden" | "memory"> {
+    if (this.pdk) this.hiddenLayers.set(this.pdk, hidden);
+    this.raytracer.hide(hidden);
+    this.requestRender();
+    return { hidden, memory: this.raytracer.memory };
   }
 
   /** Schedules a redraw. Calls within the same frame are merged. */

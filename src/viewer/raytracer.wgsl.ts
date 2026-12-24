@@ -92,8 +92,8 @@ struct CoveredLayer {
   // The map's corner, in whole numbers from the corner of the first site.
   corner: vec2i,
   layer: u32,
-  // This is 1 for vias. There is metal above and below them, so only their walls can be seen.
-  isVia: u32,
+  // For vias with metal above, 1, plus 2 with metal below. Only their walls can be seen from there.
+  coveredEnds: u32,
 }
 struct Coverage {
   count: u32,
@@ -108,6 +108,7 @@ struct Coverage {
   @align(16) list: array<CoveredLayer, ${MAX_LOOSE_LAYERS}>,
 }
 
+// The shapes in the cells use these heights. Those of hidden layers are out of reach.
 struct Layer { bottom: f32, top: f32, color: u32 }
 struct Cell {
   // Lower left corner of the shapes, from the corner of the cell's space in its row.
@@ -130,8 +131,8 @@ struct Column {
   top: f32,
   // The average color from straight above, without light.
   above: u32,
-  // The average color from below, with light. Few look at chips from there, so it is the same
-  // for all angles.
+  // The average color of the shapes from below, with light, and the share of the column that they
+  // cover. Few look at chips from there, so it is the same for all angles.
   below: u32,
   // From each of TILTS: for the sides +x, -x, +y, -y and +z, the average color of the visible
   // faces that point that way, and their area compared to those that point up.
@@ -150,7 +151,7 @@ const TILTS = vec2f(0.7, 0.3);
 @group(2) @binding(1) var<storage, read> rows: array<u32>;
 @group(2) @binding(2) var<storage, read> placed: array<u32>;
 @group(2) @binding(3) var<storage, read> columns: array<Column>;
-// The layers with shapes outside the cells, from the lowest bottom to the highest.
+// The visible layers with shapes outside the cells, from the lowest bottom to the highest.
 @group(2) @binding(4) var<uniform> looseLayers: LooseLayers;
 // For every layer:
 // - the map of bins, with one bit per bin, row by row. If there are both wires and boxes, the
@@ -351,8 +352,8 @@ fn gridOf(cell: Cell, level: u32) -> vec2i {
 }
 
 // Finds the closest column of a cell whose space starts at the given corner.
-fn intersectColumns(ray: Ray, cell: Cell, level: u32, space: vec2f, flip: vec2<bool>, span: Span,
-                    nearest: ptr<function, Nearest>) {
+fn intersectColumns(ray: Ray, cell: Cell, level: u32, space: vec2f, flip: vec2<bool>, noise: f32,
+                    span: Span, nearest: ptr<function, Nearest>) {
   let local = toCell(ray, cell, space, flip);
   let bounds = clipToRect(local, vec2f(0), cell.space,
                           clipToHeights(local, cell.bottom, cell.top, span));
@@ -379,7 +380,10 @@ fn intersectColumns(ray: Ray, cell: Cell, level: u32, space: vec2f, flip: vec2<b
     let far = min(bounds.far, min(leave.x, leave.y));
     let atTop = (columns[index].top - local.origin.z) * local.inverse.z;
     let isBelow = local.origin.z + near * local.direction.z <= columns[index].top;
-    if (isBelow || (local.direction.z < 0 && atTop <= far)) {
+    // From above, there is only the background behind the gaps, and it is part of the color. From
+    // below, wires can be there, so as many rays pass as there are gaps.
+    let isGap = local.direction.z > 0 && noise >= unpack4x8unorm(columns[index].below).w;
+    if (!isGap && (isBelow || (local.direction.z < 0 && atTop <= far))) {
       let distance = select(max(atTop, near), near, isBelow);
       *nearest = Nearest(distance, surfaceOfColumn(index, local.direction, ray.direction));
       return;
@@ -430,7 +434,7 @@ fn columnColor(color: vec3f) -> u32 {
   return IS_COLUMN | pack4x8unorm(vec4f(color, 0));
 }
 
-fn intersectPlaced(ray: Ray, level: i32, index: u32, y: f32, span: Span,
+fn intersectPlaced(ray: Ray, level: i32, index: u32, y: f32, noise: f32, span: Span,
                    nearest: ptr<function, Nearest>) {
   let bits = placed[index];
   let cell = cells[(bits >> 2) & 0xfff];
@@ -439,7 +443,7 @@ fn intersectPlaced(ray: Ray, level: i32, index: u32, y: f32, span: Span,
   if (level < 0) {
     intersectShapes(ray, cell, space, flip, span, nearest);
   } else {
-    intersectColumns(ray, cell, u32(level), space, flip, span, nearest);
+    intersectColumns(ray, cell, u32(level), space, flip, noise, span, nearest);
   }
 }
 
@@ -449,7 +453,8 @@ fn overhangAt(level: i32) -> vec2f {
 }
 
 // Visits the cells of a row that the span passes, closest first.
-fn intersectRow(ray: Ray, level: i32, row: i32, span: Span, nearest: ptr<function, Nearest>) {
+fn intersectRow(ray: Ray, level: i32, row: i32, noise: f32, span: Span,
+                nearest: ptr<function, Nearest>) {
   let first = rows[row];
   let end = rows[row + 1];
   if (first == end) { return; }
@@ -461,7 +466,7 @@ fn intersectRow(ray: Ray, level: i32, row: i32, span: Span, nearest: ptr<functio
 
   loop {
     let far = min(span.far, (*nearest).distance);
-    intersectPlaced(ray, level, i, y, Span(span.near, far), nearest);
+    intersectPlaced(ray, level, i, y, noise, Span(span.near, far), nearest);
 
     // Go on until the next cell is behind the end of the span or the closest hit.
     let reach = ray.origin.x + min(far, (*nearest).distance) * ray.direction.x;
@@ -515,7 +520,7 @@ fn intersectRows(ray: Ray, noise: f32, end: f32) -> Nearest {
     let y = startOfRow(row);
     let part = clipToAxis(ray, 1, y - overhang, y + block.rowHeight + overhang, span);
     if (part.near > nearest.distance) { break; }
-    if (part.near <= part.far) { intersectRow(ray, level, row, part, &nearest); }
+    if (part.near <= part.far) { intersectRow(ray, level, row, noise, part, &nearest); }
     if (row == last) { break; }
   }
   return nearest;
@@ -813,6 +818,7 @@ fn widthAt(distance: f32) -> f32 {
 // independent of each other.
 fn blendLayers(ray: Ray, width: f32, noise: f32) -> Nearest {
   let isDown = ray.direction.z < 0;
+  let entrance = select(2u, 1u, isDown);
   if (!isDown) {
     let cell = intersectRows(ray, noise, 1e30);
     if (cell.surface != 0) { return cell; }
@@ -846,7 +852,8 @@ fn blendLayers(ray: Ray, width: f32, noise: f32) -> Nearest {
       / max(walls.x + walls.y, 1e-9);
 
     let before = open;
-    if (steps > 1 && layer.isVia == 0) {
+    let hasFace = (layer.coveredEnds & entrance) == 0;
+    if (steps > 1 && hasFace) {
       let share = coveredShare(ray, enter, corner, index, along, across);
       color += open * share * litColor(layer.layer, sideFacing(ray.direction, 2));
       open *= 1 - share;
@@ -855,7 +862,7 @@ fn blendLayers(ray: Ray, width: f32, noise: f32) -> Nearest {
       let at = mix(enter, leave, step / steps);
       let share = coveredShare(ray, at, corner, index, along, across);
       // With a single step, it stands for the face that the ray enters through, too.
-      if (steps == 1 && layer.isVia == 0) {
+      if (steps == 1 && hasFace) {
         color += open * share * litColor(layer.layer, sideFacing(ray.direction, 2));
         open *= 1 - share;
       }
@@ -997,7 +1004,7 @@ fn showMain(@builtin(position) position: vec4f) -> @location(0) vec4f {
   return vec4f(pow(color, vec3f(1 / 2.2)), 1);
 }
 
-// ---- Before the first frame: averages the shapes of every cell into columns.
+// ---- When layers are shown or hidden: averages the visible shapes of every cell into columns.
 
 @group(2) @binding(0) var<storage, read_write> baked: array<Column>;
 
@@ -1077,12 +1084,12 @@ fn bakeMain(@builtin(global_invocation_id) id: vec3u) {
     above += unlit(hit.surface, 4);
     let upwards = tilted(i, TILTS[0]) * vec3f(1, 1, -1);
     let under = traceAmongCopies(rayFrom(vec3f(point, cell.bottom - 1), upwards), cell);
-    below += vec4f(shade(under.surface), 1);
+    if (under.surface != 0) { below += vec4f(shade(under.surface), 1); }
   }
   height /= f32(STRAIGHT_RAYS);
   baked[id.x].top = height;
   baked[id.x].above = packAverage(above, 0);
-  baked[id.x].below = packAverage(below, 0);
+  baked[id.x].below = packAverage(below, MAX_AREA * below.w / f32(STRAIGHT_RAYS));
 
   // Seen at an angle, walls show as well, and hide some of what lies between them.
   for (var tilt = 0u; tilt < 2; tilt++) {

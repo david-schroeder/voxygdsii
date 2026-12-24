@@ -17,7 +17,7 @@ export const FINEST_COLUMNS = 8;
 export const COLUMN_LEVELS = Math.log2(FINEST_COLUMNS) + 1;
 
 // Sizes of the WGSL structs `Layer`, `Cell` and `Column`.
-const LAYER_BYTES = 12;
+export const LAYER_BYTES = 12;
 export const CELL_BYTES = 48;
 export const COLUMN_BYTES = 52;
 

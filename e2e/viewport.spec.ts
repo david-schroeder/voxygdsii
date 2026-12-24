@@ -57,6 +57,14 @@ async function settledCell(page: Page) {
   return measureCell(page);
 }
 
+function colorAtCenter(page: Page) {
+  return page.evaluate(async () => {
+    const { data, width, height } = await window.readFrame();
+    const at = (Math.floor(height / 2) * width + Math.floor(width / 2)) * 4;
+    return [...data.slice(at, at + 3)];
+  });
+}
+
 /** The average difference between this frame and the saved one, from 0 to 255. */
 function differenceFromSaved(page: Page) {
   return page.evaluate(async () => {
@@ -260,22 +268,62 @@ test("keeps the color of metal when zooming out to where maps replace the shapes
   const buffer = Buffer.from(gdsFile({ plate: [rect(40, 0, 0, 40_000, 40_000)] }));
   await page.getByLabel("GDSII file").setInputFiles({ name: "plate.gds", mimeType: "", buffer });
   await expect(fact(page, "Shapes outside cells")).toHaveText("1");
-  const colorAtCenter = () =>
-    page.evaluate(async () => {
-      const { data, width, height } = await window.readFrame();
-      const at = (Math.floor(height / 2) * width + Math.floor(width / 2)) * 4;
-      return [...data.slice(at, at + 3)];
-    });
   await settle(page);
-  const near = await colorAtCenter();
+  const near = await colorAtCenter(page);
 
   await page.mouse.move(CENTER.x, CENTER.y);
   await page.mouse.wheel(0, 3000);
   const plate = await settledCell(page);
   expect(plate.area).toBeGreaterThan(5_000);
   expect(plate.area).toBeLessThan(100_000);
-  const far = await colorAtCenter();
+  const far = await colorAtCenter(page);
   far.forEach((value, i) => expect(Math.abs(value - near[i])).toBeLessThan(4));
+});
+
+test("hides layers near and far, and keeps them hidden in other layouts", async ({ page }) => {
+  await warmUpGpu(page);
+  await captureFrames(page);
+  await page.goto("/");
+  await expect(fact(page, "Standard cells")).toBeVisible();
+  // Plates of ASAP7's M5 and M4, one above the other.
+  const plates = [50, 40].map((layer) => rect(layer, 0, 0, 40_000, 40_000));
+  const buffer = Buffer.from(gdsFile({ plates }));
+  await page.getByLabel("GDSII file").setInputFiles({ name: "plates.gds", mimeType: "", buffer });
+  await expect(fact(page, "Shapes outside cells")).toHaveText("2");
+  const center = async () => {
+    await settle(page);
+    return colorAtCenter(page);
+  };
+  const isClose = (a: number[], b: number[]) => a.every((value, i) => Math.abs(value - b[i]) < 4);
+  const layer = (name: string) => page.getByRole("checkbox", { name, exact: true });
+
+  const near = { M5: await center(), M4: [0], nothing: [0] };
+  await layer("M5").uncheck();
+  near.M4 = await center();
+  await layer("M4").uncheck();
+  near.nothing = await center();
+  expect(isClose(near.M5, near.M4)).toBe(false);
+  expect(near.nothing).toEqual([14, 17, 22]);
+
+  await page.mouse.move(CENTER.x, CENTER.y);
+  await page.mouse.wheel(0, 3000);
+  expect(await center()).toEqual(near.nothing);
+  await layer("M4").check();
+  expect(isClose(await center(), near.M4)).toBe(true);
+  await page.getByRole("button", { name: "Show all" }).click();
+  expect(isClose(await center(), near.M5)).toBe(true);
+
+  await page.getByRole("listitem").filter({ hasText: "M4" }).hover();
+  await page.getByRole("button", { name: "Show only M4" }).click();
+  expect(isClose(await center(), near.M4)).toBe(true);
+  await page.getByLabel("Layout").selectOption("INVx1_ASAP7_75t_R");
+  await expect(fact(page, "Standard cells")).toHaveText("1");
+  await expect(layer("Gate")).not.toBeChecked();
+  expect((await settledCell(page)).area).toBe(0);
+  await layer("Gate").check();
+  expect((await settledCell(page)).area).toBeGreaterThan(1_000);
+  await page.getByLabel("PDK").selectOption("sg13g2");
+  await expect(layer("GatPoly")).toBeChecked();
 });
 
 test("opens designs with millions of shapes, which several workers read", async ({ page }) => {

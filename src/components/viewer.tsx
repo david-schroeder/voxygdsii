@@ -125,6 +125,7 @@ export function Viewer({ designs }: Props) {
               onOpenFile={openFile}
               onSelectPdk={(pdk) => setSelection(defaultOf(pdk, designs))}
               onSelectContent={(content) => setSelection({ pdk: view.pdk, content })}
+              onHideLayers={(hidden) => setView({ ...view, ...viewport.hideLayers(hidden) })}
             />
             <footer className={styles.bar}>
               <span>Drag to orbit · Right-drag or arrow keys to pan · Scroll to zoom</span>

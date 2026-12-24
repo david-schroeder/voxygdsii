@@ -3,7 +3,7 @@ import { describe, expect, test } from "vitest";
 import { PDKS } from "@/pdk";
 import type { Tracks } from "@/pdk/tech";
 
-import { planCoverage } from "./coverage";
+import { coveredEnds, planCoverage } from "./coverage";
 import { LooseLayerBuilder } from "./loose-layers";
 
 const [{ tech }, { tech: tallTech }] = PDKS;
@@ -20,6 +20,23 @@ function layerWith(name: string, track: number, length: number, { layers } = tec
   builder.addWire(track, 0, length, false);
   return builder.finish(origin);
 }
+
+const indicesOf = (names: string[], { layers } = tech) =>
+  new Set(names.map((name) => layers.findIndex((layer) => layer.name === name)));
+
+test.each([tech, tallTech])("finds the metal on both ends of every via ($name)", (tech) => {
+  const vias = [...tech.layers.keys()].filter((layer) => {
+    const { tracks } = tech.layers[layer];
+    return tracks && "of" in tracks;
+  });
+  expect(vias.length).toBeGreaterThan(5);
+  for (const via of vias) expect(coveredEnds(tech, via, new Set())).toBe(3);
+  const [v3, m3, m4] = [...indicesOf(["V3", "M3", "M4"])];
+  if (tech.name !== "ASAP7") return;
+  expect(coveredEnds(tech, v3, new Set([m4]))).toBe(2);
+  expect(coveredEnds(tech, v3, new Set([m3]))).toBe(1);
+  expect(coveredEnds(tech, m3, new Set())).toBe(0);
+});
 
 describe("planCoverage", () => {
   test("covers the largest layer with squares half as wide as a bin", () => {
@@ -47,6 +64,18 @@ describe("planCoverage", () => {
       planCoverage(loose, { tech: tallTech, nmPerUnit }, 0.5, 8192).layers;
     expect(plan(1)).toEqual([0, 1, 2, 3, 4]);
     expect(plan(2)).toEqual([0, 3, 4]);
+  });
+
+  test("leaves out hidden layers, and maps vias that lose their metal", () => {
+    const names = ["M2", "V2", "M3", "V3", "M4"];
+    const loose = names.map((name) => layerWith(name, 1, 100));
+    const plan = (...hidden: string[]) =>
+      planCoverage(loose, library, 0.5, 8192, indicesOf(hidden)).layers.map((i) => names[i]);
+    expect(plan()).toEqual(["M2", "M3", "M4"]);
+    expect(plan("M4")).toEqual(["M2", "M3", "V3"]);
+    expect(plan("M3")).toEqual(["M2", "V2", "V3", "M4"]);
+    expect(plan("M3", "V2")).toEqual(["M2", "V3", "M4"]);
+    expect(plan(...names)).toEqual([]);
   });
 
   test("uses wider squares for layouts that would take too much memory or space", () => {

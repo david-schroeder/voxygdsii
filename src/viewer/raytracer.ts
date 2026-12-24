@@ -1,7 +1,7 @@
 import { Vector3, type PerspectiveCamera } from "three";
 
-import { COLUMN_BYTES, type CellLibrary } from "./cell-library";
-import { CoverageMapper, isVia, type CoveragePlan } from "./coverage";
+import { COLUMN_BYTES, LAYER_BYTES, type CellLibrary } from "./cell-library";
+import { coveredEnds, CoverageMapper, type CoveragePlan, type LooseLists } from "./coverage";
 import type { FrameTime } from "./frame-history";
 import { GpuTimer } from "./gpu-timer";
 import type { Layout } from "./layout";
@@ -23,6 +23,8 @@ const BAKE_WORKGROUP_SIZE = 64;
 const SMALLEST_BUFFER = 64;
 /** Rays that hit the ground at a flat angle average up to this many places in a map. */
 const MAP_SAMPLES = 8;
+/** The height of hidden layers, which no ray through a cell can reach. In grid units. */
+const OUT_OF_REACH = 1e9;
 /** Extra rays for pixels on an edge in smoothed frames. */
 const EDGE_RAYS = 4;
 /** How many samples a smoothed frame counts as. */
@@ -32,24 +34,50 @@ const [TRACE, SHADE, SHOW] = [0, 1, 2];
 /** Per pixel, in the textures for hits and for the average. */
 const IMAGE_PIXEL_BYTES = 16;
 
-/** A layout in GPU memory. */
+/** A layout in GPU memory. None of this depends on which layers are visible. */
 export interface Scene {
-  /** Buffers that belong to this layout only, not to the cell library. */
+  layout: Layout;
+  center: Vector3;
+  /** The first cell of each row, and the sorted cells. */
+  starts: GPUBuffer;
+  placed: GPUBuffer;
+  /** The lists of all loose layers. */
+  shapes: GPUBuffer;
+  /** Where they are, by layer, as in `Layout.loose`. */
+  loose: SortedLoose[];
+}
+
+/** Where the lists of a loose layer are in the buffer that all layers share. */
+interface SortedLoose {
+  lists: LooseLists;
+  /** Where they start, counted in numbers. A list that the layer doesn't have is at 0. */
+  places: { mark: number; track: number; wire: number; row: number; piece: number };
+  repeat: Repeat | null;
+  /** Bytes. */
+  memory: Omit<LooseMemory, "map">;
+}
+
+/** What rays need to know about the visible layers of the scene. */
+interface VisibleLayers {
   buffers: GPUBuffer[];
   /** How much of each layer is covered from place to place, for distant views. */
   coverage: GPUTexture;
-  shapes: GPUBindGroup;
   group: GPUBindGroup;
-  library: CellLibrary;
-  center: Vector3;
-  memory: Pick<GpuMemory, "loose" | "cells">;
+  /** Size of the map of each layer, as in `Layout.loose`. */
+  mapBytes: number[];
 }
 
 /** A cell library in GPU memory. */
 interface UploadedLibrary {
   buffers: GPUBuffer[];
+  /** The WGSL list of `Layer`. */
+  layers: GPUBuffer;
   shapes: GPUBindGroup;
   columns: GPUBuffer;
+  /** All layers that its cells have, as indices into `Tech.layers`. */
+  used: Set<number>;
+  /** Which of them were hidden when the columns were baked. Null before that. */
+  hidden: string | null;
 }
 
 /** What depends on the image size. */
@@ -88,6 +116,8 @@ export class Raytracer {
   private readonly uploaded = new Map<CellLibrary, UploadedLibrary>();
   private image: Image | null = null;
   private scene: Scene | null = null;
+  /** Belongs to the scene. */
+  private visible: VisibleLayers | null = null;
   private sampleCount = 0;
 
   constructor(
@@ -197,10 +227,15 @@ export class Raytracer {
     return this.sampleCount;
   }
 
-  /** Size of all cell libraries in GPU memory, in bytes. */
-  get libraryBytes(): number {
-    const buffers = [...this.uploaded.values()].flatMap(({ buffers }) => buffers);
-    return buffers.reduce((sum, { size }) => sum + size, 0);
+  /** What takes GPU memory, apart from the image. */
+  get memory(): GpuMemory {
+    const { scene, visible } = this;
+    const libraries = [...this.uploaded.values()].flatMap(({ buffers }) => buffers);
+    return {
+      loose: scene?.loose.map(({ memory }, i) => ({ ...memory, map: visible!.mapBytes[i] })) ?? [],
+      cells: scene ? scene.starts.size + scene.placed.size : 0,
+      libraries: libraries.reduce((sum, { size }) => sum + size, 0),
+    };
   }
 
   /** Size of the image in GPU memory, in bytes. The browser's own copies come on top. */
@@ -215,24 +250,12 @@ export class Raytracer {
 
   /** Sorts a layout and copies it to GPU memory. Pass the result to `show` or `free`. */
   async load(layout: Layout): Promise<Scene> {
-    const { library, min, max } = layout;
-    const { shapes, columns } = this.upload(library);
+    const { min, max } = layout;
     const { starts, placed } = this.sorter.sortCells(layout);
-    const loose = await this.loadLoose(layout);
-    const block = this.createBuffer("block", blockData(layout), GPUBufferUsage.UNIFORM);
-    const buffers = [block, starts, placed, loose.layers, loose.shapes, loose.covered];
     return {
-      buffers,
-      coverage: loose.coverage,
-      shapes,
-      group: this.createGroup(
-        this.sceneLayout,
-        [block, starts, placed, columns, loose.layers, loose.shapes, loose.covered],
-        [loose.coverage.createView({ dimension: "2d-array" }), this.sampler],
-      ),
-      library,
+      ...{ layout, starts, placed },
+      ...(await this.loadLoose(layout)),
       center: new Vector3(...min).add(new Vector3(...max)).multiplyScalar(0.5),
-      memory: { loose: loose.memory, cells: starts.size + placed.size },
     };
   }
 
@@ -240,15 +263,29 @@ export class Raytracer {
    * Chooses the layout to draw, and frees the one before. In the camera's space, lengths are
    * in nm and the layout is centered on the origin.
    */
-  show(scene: Scene): void {
+  show(scene: Scene, hidden: ReadonlySet<number> = new Set()): void {
     if (this.scene) this.free(this.scene);
     this.scene = scene;
+    this.hide(hidden);
+  }
+
+  /** Leaves these layers out, as indices into `Tech.layers`, and shows all others. */
+  hide(hidden: ReadonlySet<number>): void {
+    const { scene } = this;
+    if (!scene) return;
+    this.freeVisible();
+    this.visible = this.prepareVisible(scene, hidden);
     this.restart();
   }
 
-  free({ buffers, coverage }: Scene): void {
-    buffers.forEach((buffer) => buffer.destroy());
-    coverage.destroy();
+  free({ starts, placed, shapes }: Scene): void {
+    [starts, placed, shapes].forEach((buffer) => buffer.destroy());
+  }
+
+  private freeVisible(): void {
+    this.visible?.buffers.forEach((buffer) => buffer.destroy());
+    this.visible?.coverage.destroy();
+    this.visible = null;
   }
 
   /** Frees a cell library. The layout that is shown must not use it. */
@@ -319,12 +356,13 @@ export class Raytracer {
     share: number,
     timer: ReturnType<GpuTimer["start"]>,
   ): void {
-    const { scene, image } = this;
-    if (!scene || !image) return;
+    const { scene, visible, image } = this;
+    if (!scene || !visible || !image) return;
+    const { shapes } = this.upload(scene.layout.library);
     this.writeCamera(camera, scene, samples);
     const encoder = this.device.createCommandEncoder();
     const setGroups = (pass: GPUComputePassEncoder | GPURenderPassEncoder, hits: GPUBindGroup) =>
-      [this.cameraGroup, scene.shapes, scene.group, hits].forEach((group, index) =>
+      [this.cameraGroup, shapes, visible.group, hits].forEach((group, index) =>
         pass.setBindGroup(index, group),
       );
 
@@ -362,53 +400,39 @@ export class Raytracer {
     this.device.queue.submit([encoder.finish()]);
   }
 
-  /**
-   * Sorts what is outside the cells, and joins it in one buffer. The shader can't have more.
-   * Also draws the maps for distant views.
-   */
-  private async loadLoose(layout: Layout) {
-    const { library, loose } = layout;
+  /** Sorts what is outside the cells, and joins it in one buffer. The shader can't have more. */
+  private async loadLoose({ loose }: Layout): Promise<Pick<Scene, "shapes" | "loose">> {
     if (loose.length > MAX_LOOSE_LAYERS) throw new Error("The layout has too many layers");
     const { device } = this;
-    const header = new DataView(
-      new ArrayBuffer(LOOSE_LIST_OFFSET + MAX_LOOSE_LAYERS * LOOSE_LAYER_BYTES),
-    );
-    header.setUint32(0, loose.length, true);
     const parts: { from: GPUBuffer; at: number; numbers: number }[] = [];
+    // Lists can only be bound on their own if they start at a multiple of this.
+    const alignment = device.limits.minStorageBufferOffsetAlignment / 4;
     let size = 0;
     const add = (from: GPUBuffer, numbers: number) => {
-      parts.push({ from, at: size, numbers });
-      size += numbers;
-      return size - numbers;
+      const part = { from, at: size, numbers };
+      parts.push(part);
+      size += Math.ceil(numbers / alignment) * alignment;
+      return part;
     };
-    const plan = this.mapper.plan(layout);
-    const coverage = this.mapper.createTexture(plan);
-    const memory: LooseMemory[] = [];
+    const sorted = [];
     // One after the other, because sorting takes several times the memory of the result.
-    for (const [index, layer] of loose.entries()) {
-      const sorted = await this.sorter.sortLayer(layer);
-      const { map, wires, boxes } = sorted;
-      const place = plan.layers.indexOf(index);
-      if (place >= 0) this.mapper.draw(coverage, place, plan, layer, sorted);
+    for (const layer of loose) {
+      const { map, wires, boxes } = await this.sorter.sortLayer(layer);
       const start = size;
-      const places = {
+      const lists = {
         mark: add(map, mapSize(layer).numbers),
-        track: wires ? add(wires.starts, layer.wires!.trackCount + 1) : 0,
-        wire: wires ? add(wires.wires, wires.wireCount * 2) : 0,
-        row: boxes ? add(boxes.starts, layer.bins.rows + 1) : 0,
-        piece: boxes ? add(boxes.pieces, boxes.pieceCount * 2) : 0,
+        track: wires && add(wires.starts, layer.wires!.trackCount + 1),
+        wire: wires && add(wires.wires, wires.wireCount * 2),
+        row: boxes && add(boxes.starts, layer.bins.rows + 1),
+        piece: boxes && add(boxes.pieces, boxes.pieceCount * 2),
       };
-      const offset = LOOSE_LIST_OFFSET + index * LOOSE_LAYER_BYTES;
-      const data = new DataView(header.buffer, offset);
-      writeLooseLayer(data, layer, library, places, wires?.repeat ?? null);
-      const [wireBytes, boxBytes] = [wires?.wireCount ?? 0, boxes?.pieceCount ?? 0].map(
-        (count) => count * 8,
+      const [wireBytes, boxBytes] = [lists.wire, lists.piece].map(
+        (list) => (list?.numbers ?? 0) * 4,
       );
-      memory.push({
-        wires: wireBytes,
-        boxes: boxBytes,
-        search: (size - start) * 4 - wireBytes - boxBytes,
-        map: place >= 0 ? this.mapper.sizeOf(plan) : 0,
+      const search = (size - start) * 4 - wireBytes - boxBytes;
+      sorted.push({
+        ...{ lists, repeat: wires?.repeat ?? null },
+        memory: { wires: wireBytes, boxes: boxBytes, search },
       });
     }
 
@@ -422,19 +446,65 @@ export class Raytracer {
     }
     device.queue.submit([encoder.finish()]);
     for (const { from } of parts) from.destroy();
-    const layers = this.createBuffer("loose layers", header.buffer, GPUBufferUsage.UNIFORM);
-    const covered = coverageData(plan, loose, library);
+    const bindingOf = ({ at, numbers }: { at: number; numbers: number }) => {
+      // Bindings can't be empty.
+      return { buffer: shapes, offset: at * 4, size: Math.max(numbers, 2) * 4 };
+    };
     return {
-      ...{ layers, shapes, coverage, memory },
-      covered: this.createBuffer("coverage", covered, GPUBufferUsage.UNIFORM),
+      shapes,
+      loose: sorted.map(({ lists: { mark, track, wire, row, piece }, ...rest }) => ({
+        ...rest,
+        lists: {
+          wires: track && wire && { starts: bindingOf(track), wires: bindingOf(wire) },
+          boxes: row && piece && { starts: bindingOf(row), pieces: bindingOf(piece) },
+        },
+        places: {
+          ...{ mark: mark.at, track: track?.at ?? 0, wire: wire?.at ?? 0 },
+          ...{ row: row?.at ?? 0, piece: piece?.at ?? 0 },
+        },
+      })),
     };
   }
 
-  /** Copies a library to GPU memory the first time it is used, and bakes its columns. */
+  /**
+   * Tells the shader about all layers that aren't hidden, and draws their maps for distant views.
+   * Cells whose visible layers have changed are baked again.
+   */
+  private prepareVisible(scene: Scene, hidden: ReadonlySet<number>): VisibleLayers {
+    const { layout, starts, placed, shapes } = scene;
+    const library = this.upload(layout.library);
+    this.bake(library, layout.library, hidden);
+
+    const plan = this.mapper.plan(layout, hidden);
+    const coverage = this.mapper.createTexture(plan);
+    for (const [place, index] of plan.layers.entries()) {
+      this.mapper.draw(coverage, place, plan, layout.loose[index], scene.loose[index].lists);
+    }
+
+    const { UNIFORM } = GPUBufferUsage;
+    const hasCells = !library.used.isSubsetOf(hidden);
+    const block = this.createBuffer("block", blockData(layout, hasCells), UNIFORM);
+    const looseLayers = this.createBuffer("loose layers", looseLayerData(scene, hidden), UNIFORM);
+    const covered = this.createBuffer("coverage", coverageData(plan, layout, hidden), UNIFORM);
+    return {
+      buffers: [block, looseLayers, covered],
+      coverage,
+      group: this.createGroup(
+        this.sceneLayout,
+        [block, starts, placed, library.columns, looseLayers, shapes, covered],
+        [coverage.createView({ dimension: "2d-array" }), this.sampler],
+      ),
+      mapBytes: layout.loose.map((_, index) =>
+        plan.layers.includes(index) ? this.mapper.sizeOf(plan) : 0,
+      ),
+    };
+  }
+
+  /** Copies a library to GPU memory the first time it is used. */
   private upload(library: CellLibrary): UploadedLibrary {
     let uploaded = this.uploaded.get(library);
     if (!uploaded) {
-      const { layerData, cellData, runData, rectData, columnCount } = library;
+      const { layerData, cellData, runData, rectData, columnCount, cells } = library;
       const columns = this.device.createBuffer({
         label: "cell library",
         size: Math.max(columnCount * COLUMN_BYTES, SMALLEST_BUFFER),
@@ -443,21 +513,38 @@ export class Raytracer {
       const buffers = [layerData, cellData, runData, rectData].map((data) =>
         this.createBuffer("cell library", data),
       );
-      const shapes = this.createGroup(this.shapesLayout, buffers);
-
-      const encoder = this.device.createCommandEncoder();
-      const bake = encoder.beginComputePass();
-      bake.setPipeline(this.bakePipeline);
-      bake.setBindGroup(1, shapes);
-      bake.setBindGroup(2, this.createGroup(this.bakePipeline.getBindGroupLayout(2), [columns]));
-      bake.dispatchWorkgroups(Math.ceil(columnCount / BAKE_WORKGROUP_SIZE));
-      bake.end();
-      this.device.queue.submit([encoder.finish()]);
-
-      uploaded = { buffers: [...buffers, columns], shapes, columns };
+      uploaded = {
+        ...{ buffers: [...buffers, columns], layers: buffers[0], columns },
+        shapes: this.createGroup(this.shapesLayout, buffers),
+        used: new Set([...cells.values()].flatMap(({ layers }) => [...layers])),
+        hidden: null,
+      };
       this.uploaded.set(library, uploaded);
     }
     return uploaded;
+  }
+
+  /** Hides layers of a library's cells, and bakes the columns that stand in for the others. */
+  private bake(uploaded: UploadedLibrary, library: CellLibrary, hidden: ReadonlySet<number>): void {
+    const { layers, shapes, columns, used } = uploaded;
+    const changed = [...used].filter((layer) => hidden.has(layer)).join();
+    if (changed === uploaded.hidden) return;
+    uploaded.hidden = changed;
+
+    const data = library.layerData.slice(0);
+    for (const layer of used) {
+      if (hidden.has(layer)) new Float32Array(data, layer * LAYER_BYTES, 2).fill(OUT_OF_REACH);
+    }
+    this.device.queue.writeBuffer(layers, 0, data);
+
+    const encoder = this.device.createCommandEncoder();
+    const pass = encoder.beginComputePass();
+    pass.setPipeline(this.bakePipeline);
+    pass.setBindGroup(1, shapes);
+    pass.setBindGroup(2, this.createGroup(this.bakePipeline.getBindGroupLayout(2), [columns]));
+    pass.dispatchWorkgroups(Math.ceil(library.columnCount / BAKE_WORKGROUP_SIZE));
+    pass.end();
+    this.device.queue.submit([encoder.finish()]);
   }
 
   private createGroup(
@@ -485,8 +572,8 @@ export class Raytracer {
   }
 
   /** Writes the shader's `Camera` struct. */
-  private writeCamera(camera: PerspectiveCamera, { library, center }: Scene, samples: number) {
-    const { nmPerUnit, tech } = library;
+  private writeCamera(camera: PerspectiveCamera, { layout, center }: Scene, samples: number) {
+    const { nmPerUnit, tech } = layout.library;
     camera.updateMatrixWorld();
     const position = camera.position.clone().add(center);
     const site = Math.floor(position.x / tech.site.width);
@@ -512,22 +599,26 @@ export class Raytracer {
 }
 
 /** The WGSL struct `Block`. */
-function blockData({ library, cellHeights, sites, rowCount }: Layout): Float32Array<ArrayBuffer> {
+function blockData(
+  { library, cellHeights, sites, rowCount }: Layout,
+  hasCells: boolean,
+): Float32Array<ArrayBuffer> {
   const { nmPerUnit, overhang, tech } = library;
   return new Float32Array([
     // One unit more, so that rounding can't make a ray miss a cell it only just touches.
     ...[overhang.x + 1, overhang.y + 1],
     ...[tech.site.width / nmPerUnit, tech.site.height / nmPerUnit],
     ...cellHeights.map((nm) => nm / nmPerUnit),
-    ...[sites, rowCount],
+    // Without rows, rays don't look for cells.
+    ...[sites, hasCells ? rowCount : 0],
   ]);
 }
 
 /** The WGSL struct `Coverage`. */
 function coverageData(
   { layers, squareBits, width, height }: CoveragePlan,
-  loose: LooseLayer[],
-  { tech, nmPerUnit }: CellLibrary,
+  { loose, library: { tech, nmPerUnit } }: Layout,
+  hidden: ReadonlySet<number>,
 ): ArrayBuffer {
   const data = new DataView(
     new ArrayBuffer(COVERED_LIST_OFFSET + MAX_LOOSE_LAYERS * COVERED_LAYER_BYTES),
@@ -548,18 +639,33 @@ function coverageData(
     data.setInt32(offset + 16, bins.x, true);
     data.setInt32(offset + 20, bins.y, true);
     data.setUint32(offset + 24, layer, true);
-    data.setUint32(offset + 28, isVia(tech.layers[layer]) ? 1 : 0, true);
+    data.setUint32(offset + 28, coveredEnds(tech, layer, hidden), true);
   });
   return data.buffer as ArrayBuffer;
 }
 
-/** Writes the WGSL struct `LooseLayer`. The places are where its lists start in the buffer. */
+/** The WGSL struct `LooseLayers`, with all layers that aren't hidden. */
+function looseLayerData(
+  { layout: { loose, library }, loose: sorted }: Scene,
+  hidden: ReadonlySet<number>,
+): ArrayBuffer {
+  const data = new ArrayBuffer(LOOSE_LIST_OFFSET + MAX_LOOSE_LAYERS * LOOSE_LAYER_BYTES);
+  let count = 0;
+  for (const [index, layer] of loose.entries()) {
+    if (hidden.has(layer.layer)) continue;
+    const offset = LOOSE_LIST_OFFSET + count++ * LOOSE_LAYER_BYTES;
+    writeLooseLayer(new DataView(data, offset), layer, library, sorted[index]);
+  }
+  new DataView(data).setUint32(0, count, true);
+  return data;
+}
+
+/** Writes the WGSL struct `LooseLayer`. */
 function writeLooseLayer(
   data: DataView,
   { layer, bins, wires }: LooseLayer,
   { tech, nmPerUnit }: CellLibrary,
-  places: { mark: number; track: number; wire: number; row: number; piece: number },
-  repeat: Repeat | null,
+  { places, repeat }: SortedLoose,
 ): void {
   const { bottom, thickness } = tech.layers[layer];
   data.setFloat32(0, bottom / nmPerUnit, true);
