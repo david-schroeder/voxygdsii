@@ -8,7 +8,7 @@ import type { Tracks } from "@/pdk/tech";
 
 import { packCells } from "./cell-library";
 import { LayoutBuilder } from "./layout";
-import { bitsOf, splitRuns, unpackWire, type LooseLayer } from "./loose-layers";
+import { bitsOf, LooseLayerBuilder, splitRuns, unpackWire, type LooseLayer } from "./loose-layers";
 
 const [{ cells, tech }] = PDKS;
 const file = gunzipSync(readFileSync(`public${cells}`));
@@ -17,12 +17,18 @@ const layerOf = (name: string) => tech.layers.findIndex((layer) => layer.name ==
 const [M3, V3, M4] = ["M3", "V3", "M4"].map(layerOf);
 const tracks: Tracks = { direction: "vertical", width: 4, period: 20, offsets: [2, 13] };
 
-/** Fills a layout that has a single cell otherwise. */
-function build(add: (builder: LayoutBuilder) => void, origin?: { x: number; y: number }) {
+/** A layout with a single cell and one layer outside of it. */
+function build(
+  layer: number,
+  tracks: Tracks | null,
+  add: (builder: LooseLayerBuilder) => void,
+  origin = { x: 0, y: 0 },
+) {
   const builder = new LayoutBuilder(library);
   builder.addCell([...library.cells.values()][0], 0, 0, false, false);
-  add(builder);
-  return builder.finish(origin);
+  const looseBuilder = new LooseLayerBuilder(layer, tracks);
+  add(looseBuilder);
+  return builder.finish([looseBuilder.finish(origin)]);
 }
 function wiresOf({ wires }: LooseLayer) {
   const { shapes, lengthBits, startBits } = wires!;
@@ -56,9 +62,11 @@ function piecesOf({ bins, boxes }: LooseLayer) {
 describe("wires", () => {
   test("count from the first period and the first site", () => {
     const { loose, max } = build(
+      M3,
+      tracks,
       (builder) => {
-        builder.looseLayer(M3, tracks).addWire(5, -30, 70, false);
-        builder.looseLayer(M3, tracks).addWire(8, 100, 101, true);
+        builder.addWire(5, -30, 70, false);
+        builder.addWire(8, 100, 101, true);
       },
       { x: 15, y: -5 },
     );
@@ -78,9 +86,9 @@ describe("wires", () => {
 
   test("are split if they are too long to pack", () => {
     // These need 30 bits for the start and 22 for the track, which leaves 10.
-    const { loose } = build((builder) => {
-      builder.looseLayer(M3, tracks).addWire(2 ** 22 - 1, 2 ** 29, 2 ** 29 + 2500, false);
-      builder.looseLayer(M3, tracks).addWire(0, 0, 1, false);
+    const { loose } = build(M3, tracks, (builder) => {
+      builder.addWire(2 ** 22 - 1, 2 ** 29, 2 ** 29 + 2500, false);
+      builder.addWire(0, 0, 1, false);
     });
     expect(loose[0].wires!.lengthBits).toBe(10);
     expect(wiresOf(loose[0])).toEqual([
@@ -96,11 +104,11 @@ describe("runs", () => {
   const repeat = { length: 6, step: 10 };
 
   test("hold shapes that repeat in the most common way", () => {
-    const { loose, looseCount } = build((builder) => {
-      builder.looseLayer(V3, tracks).addRun(0, 100, 50, repeat);
-      builder.looseLayer(V3, tracks).addRun(1, 100, 2, { length: 6, step: 15 });
-      builder.looseLayer(V3, tracks).addWire(1, 20, 40, false);
-      builder.looseLayer(V3, tracks).addWire(1, 50, 56, true);
+    const { loose, looseCount } = build(V3, tracks, (builder) => {
+      builder.addRun(0, 100, 50, repeat);
+      builder.addRun(1, 100, 2, { length: 6, step: 15 });
+      builder.addWire(1, 20, 40, false);
+      builder.addWire(1, 50, 56, true);
     });
     expect(loose[0].wires!.repeat).toEqual(repeat);
     expect(wiresOf(loose[0])).toEqual([
@@ -134,20 +142,18 @@ describe("runs", () => {
 
   test("are found among single shapes, but only if many are alike", () => {
     const repeatOf = (single: number, repeated: number) =>
-      build((builder) => {
-        for (let i = 0; i < single; i++)
-          builder.looseLayer(M3, tracks).addWire(i + 10, 0, 6, false);
-        for (let i = 0; i < repeated; i++)
-          builder.looseLayer(M3, tracks).addWire(3, i * 10, i * 10 + 6, false);
+      build(M3, tracks, (builder) => {
+        for (let i = 0; i < single; i++) builder.addWire(i + 10, 0, 6, false);
+        for (let i = 0; i < repeated; i++) builder.addWire(3, i * 10, i * 10 + 6, false);
       }).loose[0].wires!.repeat;
     expect(repeatOf(5, 20)).toEqual(repeat);
     expect(repeatOf(20, 3)).toBeNull();
   });
 
   test("are split between shapes if they are too long to pack", () => {
-    const { loose } = build((builder) => {
-      builder.looseLayer(V3, tracks).addRun(2 ** 22 - 1, 2 ** 29, 150, repeat);
-      builder.looseLayer(V3, tracks).addWire(0, 0, 6, false);
+    const { loose } = build(V3, tracks, (builder) => {
+      builder.addRun(2 ** 22 - 1, 2 ** 29, 150, repeat);
+      builder.addWire(0, 0, 6, false);
     });
     // 1023 units have room for 102 shapes.
     expect(wiresOf(loose[0]).slice(1)).toEqual([
@@ -164,10 +170,9 @@ test("boxes are cut along the bins", () => {
     [324, 40, 1348, 1064],
   ];
   const { loose } = build(
-    (builder) =>
-      boxes.forEach(([x0, y0, x1, y1], i) =>
-        builder.looseLayer(M4, null).addBox(x0, y0, x1, y1, i === 2),
-      ),
+    M4,
+    null,
+    (builder) => boxes.forEach(([x0, y0, x1, y1], i) => builder.addBox(x0, y0, x1, y1, i === 2)),
     { x: -10, y: 20 },
   );
   const [{ bins, wires }] = loose;

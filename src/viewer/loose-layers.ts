@@ -12,6 +12,8 @@ import type { Tracks } from "@/pdk/tech";
 export interface LooseLayer {
   /** Index into `Tech.layers`. */
   layer: number;
+  /** Number of shapes, with every one of a run. */
+  count: number;
   bins: Bins;
   wires: PackedWires | null;
   boxes: PackedBoxes | null;
@@ -158,12 +160,12 @@ export class LooseLayerBuilder {
 
   /** `origin` is the corner of the first site, from the design's origin. */
   finish(origin: { x: number; y: number }): LooseLayer {
-    const { layer, tracks } = this;
+    const { layer, count, tracks } = this;
     const repeat = commonRepeat(this.wires, this.runs);
     this.joinRuns(repeat);
     const wires = tracks && packWires(tracks, repeat, this.wires, origin);
     const bins = this.chooseBins(wires, origin);
-    return { layer, bins, wires, boxes: packBoxes(this.boxes, bins, origin) };
+    return { layer, count, bins, wires, boxes: packBoxes(this.boxes, bins, origin) };
   }
 
   /** Adds runs to the wires, as one if they repeat in the most common way, or else as many. */

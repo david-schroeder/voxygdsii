@@ -1,7 +1,5 @@
-import type { Tracks } from "@/pdk/tech";
-
 import type { CellInfo, CellLibrary } from "./cell-library";
-import { LooseLayerBuilder, NumberList, type LooseLayer } from "./loose-layers";
+import { NumberList, type LooseLayer } from "./loose-layers";
 
 // How a placed cell fits into 32 bits. The site comes first, so sorting the numbers
 // sorts the cells by x.
@@ -67,7 +65,7 @@ export function unpackCell(bits: number) {
   };
 }
 
-/** Collects cells and loose shapes in any order. */
+/** Collects cells in any order. */
 export class LayoutBuilder {
   readonly skipped: Skipped = {
     ...{ cells: 0, shapes: new Map(), other: 0, missing: new Map(), tops: 0 },
@@ -76,7 +74,6 @@ export class LayoutBuilder {
   private readonly cells = new NumberList();
   /** The cell types that occur, by their index. */
   private readonly used: CellInfo[] = [];
-  private readonly loose = new Map<number, LooseLayerBuilder>();
   private readonly low = { x: Infinity, y: Infinity };
   private readonly high = { x: -Infinity, y: -Infinity };
   private boxCount = 0;
@@ -119,25 +116,12 @@ export class LayoutBuilder {
     else skipped.shapes.set(layer, (skipped.shapes.get(layer) ?? 0) + count);
   }
 
-  /**
-   * Where to add what lies outside the cells on a layer. Its tracks are in whole grid units, and
-   * track 0 is the first one after the design's origin.
-   */
-  looseLayer(layer: number, tracks: Tracks | null): LooseLayerBuilder {
-    let builder = this.loose.get(layer);
-    if (!builder) this.loose.set(layer, (builder = new LooseLayerBuilder(layer, tracks)));
-    return builder;
-  }
-
-  /** `origin` is where row 0 and its first site start, in grid units from the design's origin. */
-  finish(origin: { x: number; y: number } = { x: 0, y: 0 }): Layout {
-    const builders = [...this.loose.values()].filter(({ count }) => count > 0);
-    if (this.cells.length + builders.length === 0) throw new Error("There is nothing to show");
+  /** Takes the layers of what is outside the cells, in any order. */
+  finish(looseLayers: LooseLayer[] = []): Layout {
+    if (this.cells.length + looseLayers.length === 0) throw new Error("There is nothing to show");
     const { library, low, high } = this;
     const { layers } = library.tech;
-    const loose = builders
-      .map((builder) => builder.finish(origin))
-      .sort((a, b) => layers[a.layer].bottom - layers[b.layer].bottom);
+    const loose = looseLayers.toSorted((a, b) => layers[a.layer].bottom - layers[b.layer].bottom);
     for (const { bins } of loose) {
       const corners = [bins.x, bins.y, bins.x + bins.width, bins.y + bins.height];
       const [x0, y0, x1, y1] = corners.map((v) => v * library.nmPerUnit);
@@ -163,7 +147,7 @@ export class LayoutBuilder {
       ]),
       cells: new Uint32Array(this.cells.values),
       loose,
-      looseCount: builders.reduce((sum, { count }) => sum + count, 0),
+      looseCount: loose.reduce((sum, { count }) => sum + count, 0),
       hiddenCount: this.hiddenCount,
       skipped: this.skipped,
     };
