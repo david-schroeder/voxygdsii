@@ -2,8 +2,11 @@ import { Vector3, type PerspectiveCamera } from "three";
 
 import { COLUMN_BYTES, type CellLibrary } from "./cell-library";
 import { CoverageMapper, isVia, type CoveragePlan } from "./coverage";
+import type { FrameTime } from "./frame-history";
+import { GpuTimer } from "./gpu-timer";
 import type { Layout } from "./layout";
 import type { LooseLayer, Repeat } from "./loose-layers";
+import type { GpuMemory, LooseMemory } from "./memory";
 import { MAX_LOOSE_LAYERS, RAYTRACER_WGSL } from "./raytracer.wgsl";
 import { checkSize, mapSize, Sorter } from "./sorter";
 
@@ -24,6 +27,10 @@ const MAP_SAMPLES = 8;
 const EDGE_RAYS = 4;
 /** How many samples a smoothed frame counts as. */
 const SMOOTHED_SAMPLES = 1 + EDGE_RAYS;
+// What takes turns on the GPU to draw a frame.
+const [TRACE, SHADE, SHOW] = [0, 1, 2];
+/** Per pixel, in the textures for hits and for the average. */
+const IMAGE_PIXEL_BYTES = 16;
 
 /** A layout in GPU memory. */
 export interface Scene {
@@ -35,6 +42,7 @@ export interface Scene {
   group: GPUBindGroup;
   library: CellLibrary;
   center: Vector3;
+  memory: Pick<GpuMemory, "loose" | "cells">;
 }
 
 /** A cell library in GPU memory. */
@@ -75,6 +83,8 @@ export class Raytracer {
   private readonly sorter: Sorter;
   private readonly mapper: CoverageMapper;
   private readonly sampler: GPUSampler;
+  /** Null if the browser can't measure GPU time. */
+  private readonly timer: GpuTimer | null;
   private readonly uploaded = new Map<CellLibrary, UploadedLibrary>();
   private image: Image | null = null;
   private scene: Scene | null = null;
@@ -109,6 +119,7 @@ export class Raytracer {
     );
     this.sorter = new Sorter(device);
     this.mapper = new CoverageMapper(device);
+    this.timer = GpuTimer.create(device, 3);
     this.sampler = device.createSampler({
       ...{ minFilter: "linear", magFilter: "linear", mipmapFilter: "linear" },
       maxAnisotropy: MAP_SAMPLES,
@@ -186,6 +197,17 @@ export class Raytracer {
     return this.sampleCount;
   }
 
+  /** Size of all cell libraries in GPU memory, in bytes. */
+  get libraryBytes(): number {
+    const buffers = [...this.uploaded.values()].flatMap(({ buffers }) => buffers);
+    return buffers.reduce((sum, { size }) => sum + size, 0);
+  }
+
+  /** Size of the image in GPU memory, in bytes. The browser's own copies come on top. */
+  get imageBytes(): number {
+    return this.image ? this.canvas.width * this.canvas.height * IMAGE_PIXEL_BYTES : 0;
+  }
+
   /** Makes the next frame start a new image instead of refining the current one. */
   restart(): void {
     this.sampleCount = 0;
@@ -210,6 +232,7 @@ export class Raytracer {
       ),
       library,
       center: new Vector3(...min).add(new Vector3(...max)).multiplyScalar(0.5),
+      memory: { loose: loose.memory, cells: starts.size + placed.size },
     };
   }
 
@@ -268,23 +291,34 @@ export class Raytracer {
    *
    * A smoothed frame adds more rays to pixels on an edge. That can take several times as
    * long, but looks better while the camera moves and there is no time to refine.
+   *
+   * Returns how long the frame takes, or null if that isn't measured.
    */
-  render(camera: PerspectiveCamera, smooth: boolean): void {
+  async render(camera: PerspectiveCamera, smooth: boolean): Promise<FrameTime | null> {
     const samples = smooth ? SMOOTHED_SAMPLES : 1;
-    this.draw(camera, smooth, this.sampleCount, samples / (this.sampleCount + samples));
+    const timer = this.timer?.start() ?? null;
+    this.draw(camera, smooth, this.sampleCount, samples / (this.sampleCount + samples), timer);
     this.sampleCount += samples;
+    const times = await timer?.read();
+    return times ? { trace: times[TRACE], shade: times[SHADE], show: times[SHOW] } : null;
   }
 
   /** Measures how long the first smoothed frame of a new image takes, in ms. Shows nothing. */
   async timeSmoothing(camera: PerspectiveCamera): Promise<number> {
     const start = performance.now();
-    this.draw(camera, true, 0, 0);
+    this.draw(camera, true, 0, 0, null);
     await this.device.queue.onSubmittedWorkDone();
     return performance.now() - start;
   }
 
   /** Adds a frame to the image that has the given samples already. It gets `share` of it. */
-  private draw(camera: PerspectiveCamera, smooth: boolean, samples: number, share: number): void {
+  private draw(
+    camera: PerspectiveCamera,
+    smooth: boolean,
+    samples: number,
+    share: number,
+    timer: ReturnType<GpuTimer["start"]>,
+  ): void {
     const { scene, image } = this;
     if (!scene || !image) return;
     this.writeCamera(camera, scene, samples);
@@ -294,7 +328,7 @@ export class Raytracer {
         pass.setBindGroup(index, group),
       );
 
-    const trace = encoder.beginComputePass();
+    const trace = encoder.beginComputePass({ timestampWrites: timer?.pass(TRACE) });
     trace.setPipeline(this.tracePipeline);
     setGroups(trace, image.writeHits);
     trace.dispatchWorkgroups(
@@ -305,6 +339,7 @@ export class Raytracer {
 
     const shade = encoder.beginRenderPass({
       colorAttachments: [{ view: image.average, loadOp: "load", storeOp: "store" }],
+      timestampWrites: timer?.pass(SHADE),
     });
     shade.setPipeline(smooth ? this.smoothPipeline : this.plainPipeline);
     setGroups(shade, image.readHits);
@@ -316,12 +351,14 @@ export class Raytracer {
       colorAttachments: [
         { view: this.context.getCurrentTexture().createView(), loadOp: "clear", storeOp: "store" },
       ],
+      timestampWrites: timer?.pass(SHOW),
     });
     show.setPipeline(this.showPipeline);
     show.setBindGroup(0, image.readAverage);
     show.draw(3);
     show.end();
 
+    timer?.finish(encoder);
     this.device.queue.submit([encoder.finish()]);
   }
 
@@ -346,12 +383,14 @@ export class Raytracer {
     };
     const plan = this.mapper.plan(layout);
     const coverage = this.mapper.createTexture(plan);
+    const memory: LooseMemory[] = [];
     // One after the other, because sorting takes several times the memory of the result.
     for (const [index, layer] of loose.entries()) {
       const sorted = await this.sorter.sortLayer(layer);
       const { map, wires, boxes } = sorted;
       const place = plan.layers.indexOf(index);
       if (place >= 0) this.mapper.draw(coverage, place, plan, layer, sorted);
+      const start = size;
       const places = {
         mark: add(map, mapSize(layer).numbers),
         track: wires ? add(wires.starts, layer.wires!.trackCount + 1) : 0,
@@ -362,6 +401,15 @@ export class Raytracer {
       const offset = LOOSE_LIST_OFFSET + index * LOOSE_LAYER_BYTES;
       const data = new DataView(header.buffer, offset);
       writeLooseLayer(data, layer, library, places, wires?.repeat ?? null);
+      const [wireBytes, boxBytes] = [wires?.wireCount ?? 0, boxes?.pieceCount ?? 0].map(
+        (count) => count * 8,
+      );
+      memory.push({
+        wires: wireBytes,
+        boxes: boxBytes,
+        search: (size - start) * 4 - wireBytes - boxBytes,
+        map: place >= 0 ? this.mapper.sizeOf(plan) : 0,
+      });
     }
 
     const bytes = Math.max(size, 1) * 4;
@@ -377,7 +425,7 @@ export class Raytracer {
     const layers = this.createBuffer("loose layers", header.buffer, GPUBufferUsage.UNIFORM);
     const covered = coverageData(plan, loose, library);
     return {
-      ...{ layers, shapes, coverage },
+      ...{ layers, shapes, coverage, memory },
       covered: this.createBuffer("coverage", covered, GPUBufferUsage.UNIFORM),
     };
   }

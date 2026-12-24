@@ -6,6 +6,7 @@ import { PDKS, type Pdk } from "@/pdk";
 import type { Content, View, Viewport } from "@/viewer/viewport";
 
 import { LayerPanel } from "./layer-panel";
+import { StatsPanel } from "./stats-panel";
 import styles from "./viewer.module.css";
 
 interface Selection {
@@ -23,9 +24,6 @@ interface Props {
   /** URLs of the designs whose files are there. */
   designs: string[];
 }
-
-/** How many missing cells to list by name. */
-const LISTED_NAMES = 20;
 
 /** What to show first: a design if there is one. */
 function defaultOf(pdk: Pdk, designs: string[]): Selection {
@@ -107,37 +105,37 @@ export function Viewer({ designs }: Props) {
       onDragLeave={onDrag}
       onDrop={onDrag}
     >
-      <div ref={containerRef} className={styles.canvas} />
+      <div className={styles.viewport}>
+        <div ref={containerRef} className={styles.canvas} />
 
-      {(error || (!view && problem)) && (
-        <p className={styles.message} role="alert">
-          {error ?? problem}
-        </p>
-      )}
-      {!error && !problem && !view && <p className={styles.message}>Starting GPU…</p>}
-      {!error && viewport && view && (
-        <>
-          <LayerPanel
-            view={view}
-            designs={designs}
-            file={opened?.pdk === view.pdk ? opened.file : null}
-            status={isLoading ? `Loading ${nameOf(selection.content)}…` : null}
-            problem={problem}
-            onOpenFile={openFile}
-            onSelectPdk={(pdk) => setSelection(defaultOf(pdk, designs))}
-            onSelectContent={(content) => setSelection({ pdk: view.pdk, content })}
-          />
-          <footer className={styles.bar}>
-            <span>Drag to orbit · Right-drag or arrow keys to pan · Scroll to zoom</span>
-            <button type="button" onClick={() => viewport.resetView()}>
-              Reset view
-            </button>
-            <span className={styles.stats} title={skippedIn(view)}>
-              {summaryOf(view)} · <span data-testid="gpu">{viewport.gpuName}</span>
-            </span>
-          </footer>
-        </>
-      )}
+        {(error || (!view && problem)) && (
+          <p className={styles.message} role="alert">
+            {error ?? problem}
+          </p>
+        )}
+        {!error && !problem && !view && <p className={styles.message}>Starting GPU…</p>}
+        {!error && viewport && view && (
+          <>
+            <LayerPanel
+              view={view}
+              designs={designs}
+              file={opened?.pdk === view.pdk ? opened.file : null}
+              status={isLoading ? `Loading ${nameOf(selection.content)}…` : null}
+              problem={problem}
+              onOpenFile={openFile}
+              onSelectPdk={(pdk) => setSelection(defaultOf(pdk, designs))}
+              onSelectContent={(content) => setSelection({ pdk: view.pdk, content })}
+            />
+            <footer className={styles.bar}>
+              <span>Drag to orbit · Right-drag or arrow keys to pan · Scroll to zoom</span>
+              <button type="button" onClick={() => viewport.resetView()}>
+                Reset view
+              </button>
+            </footer>
+          </>
+        )}
+      </div>
+      {!error && <StatsPanel viewport={viewport} view={view} />}
     </div>
   );
 }
@@ -145,48 +143,6 @@ export function Viewer({ designs }: Props) {
 function nameOf(content: Content): string {
   if (content.kind === "random") return "random rows";
   return content.kind === "file" ? content.file.name : content.name;
-}
-
-function summaryOf({ layout, content }: View): string {
-  const parts: string[] = [];
-  if (layout.cellCount > 0) {
-    const { cellCount, rowCount } = layout;
-    const cells = `${format(cellCount)} cells in ${format(rowCount)} rows, `;
-    parts.push(`${content.kind === "cell" ? "" : cells}${format(layout.boxCount)} boxes`);
-  }
-  if (layout.looseCount > 0) parts.push(`${format(layout.looseCount)} wires and vias`);
-  const { cells, shapes, other, missing, tops } = layout.skipped;
-  const counts = [cells, other, tops, ...shapes.values(), ...missing.values()];
-  const skipped = counts.reduce((sum, count) => sum + count, 0);
-  if (skipped > 0) parts.push(`${format(skipped)} not shown`);
-  parts.push(`library ${(layout.library.bytes / 1e6).toFixed(1)} MB`);
-  return parts.join(" · ");
-}
-
-/** Says what is missing from the picture. */
-function skippedIn({ layout }: View): string | undefined {
-  const { cells, shapes, other, missing, tops } = layout.skipped;
-  const { layers } = layout.library.tech;
-  const lines = [...shapes]
-    .sort(([a], [b]) => layers[a].bottom - layers[b].bottom)
-    .map(
-      ([layer, count]) =>
-        `${layers[layer].name}: ${format(count)} shapes with slanted edges or cut by other layers`,
-    );
-  if (cells > 0) lines.push(`${format(cells)} cells off the rows`);
-  if (other > 0) lines.push(`${format(other)} paths or cells at odd angles`);
-  if (tops > 0) lines.push(`${format(tops)} cells outside the largest one`);
-  if (missing.size > 0) {
-    const names = [...missing].map(([name, count]) => `  ${name} × ${format(count)}`);
-    const listed = names.slice(0, LISTED_NAMES);
-    lines.push("Cells that the file doesn't have:", ...listed);
-    if (names.length > listed.length) lines.push(`  and ${names.length - listed.length} others`);
-  }
-  return lines.length > 0 ? `Not shown yet:\n${lines.join("\n")}` : undefined;
-}
-
-function format(count: number): string {
-  return count.toLocaleString("en-US");
 }
 
 function messageOf(reason: unknown): string {

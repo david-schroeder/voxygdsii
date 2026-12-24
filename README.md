@@ -4,7 +4,7 @@ A web-based 3D GDSII renderer for very large designs.
 
 It raytraces placed and routed designs and single blocks made with ASAP7 or IHP SG13G2. Everything
 is drawn, including off-track shapes and metal fill, except for shapes with slanted edges and cells
-that are turned by 90° or off the rows. The status bar counts what is missing.
+that are turned by 90° or off the rows. The panel on the right counts what is missing.
 
 ## Opening the viewer
 
@@ -48,8 +48,9 @@ example](#example-design).
 | Right-drag or arrow keys | Pan                     |
 | Scroll                   | Zoom towards the cursor |
 
-Arrow keys work once you have clicked the viewport. The status bar shows which GPU is in use. The
-viewer asks for the discrete one, but browsers treat that as a hint.
+Arrow keys work once you have clicked the viewport. The panel on the right shows which GPU is in
+use, how fast it draws, and what takes memory. The viewer asks for the discrete GPU, but browsers
+treat that as a hint.
 
 ## Development
 

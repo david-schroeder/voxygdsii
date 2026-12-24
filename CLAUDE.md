@@ -35,6 +35,8 @@ To launch the app and look at it, use the `run-viewer` skill.
   - `coverage.ts` draws maps of how much of each layer is covered, for distant views.
     `coverage.wgsl.ts` has the shaders.
   - `raytracer.ts` uploads layouts and runs the passes. `raytracer.wgsl.ts` has the shaders.
+  - `gpu-timer.ts` measures how long each pass takes, `frame-history.ts` remembers it for the latest
+    frames, and `memory.ts` describes what takes memory.
 - `src/gds/`: reading GDSII files.
   - `load.ts` streams a file through `parse.ts`, which keeps it as plain numbers in `record-list.ts`.
   - `walk.ts` finds all places of nested cells, and `rects.ts` splits polygons into rectangles.
@@ -42,13 +44,20 @@ To launch the app and look at it, use the `run-viewer` skill.
 - `src/pdk/`: one tech file per PDK (layer heights, colors and tracks) and their validator
 - `public/pdks/`: the PDKs' standard cells as gzipped GDSII, with their licenses. Git ignores the
   `designs` folders in it, because `gcd` has no clear license.
-- `src/components/`: React UI. `viewer.tsx` mounts a `Viewport` and shows its status.
+- `src/components/`: React UI. `viewer.tsx` mounts a `Viewport`, `layer-panel.tsx` lies on top of it,
+  and `stats-panel.tsx` is next to it. `side-panel.tsx` is the frame for panels like that one.
 - `e2e/`: Playwright tests
+
+## UI rules
+
+- **Side panels can be resized and collapsed.** Put new ones in a `SidePanel`. It has limits for its
+  width, a button at the top that collapses it, and remembers both.
 
 ## Rendering rules
 
 - **Keep per-frame and per-shape work out of React.** React mounts the viewport and draws the UI
-  around it. Scene state lives in `src/viewer/`.
+  around it. Scene state lives in `src/viewer/`. Statistics go through `Viewport.onStats`, which
+  calls React 4 times per second at most.
 - **WebGPU on real hardware only.** There is no WebGL2 or software fallback. When a browser can't
   provide it, `acquireGpu` throws an error that tells the user why.
 - **three.js only provides the camera, controls and vector math.** Don't draw with it.
@@ -76,8 +85,8 @@ To launch the app and look at it, use the `run-viewer` skill.
   of. Don't create objects or look things up by name for each.
 - **Shapes that cells hide are dropped**, and counted in `Layout.hiddenCount`. Only what lies fully
   inside the metal of the cells in one row is hidden.
-- **Never drop shapes silently.** Count what can't be drawn in `Layout.skipped`. The status bar
-  shows it.
+- **Never drop shapes silently.** Count what can't be drawn in `Layout.skipped`. The panel
+  with statistics shows it.
 - **All loose shapes share one buffer.** The trace pass uses all 8 storage buffers that WebGPU
   guarantees per stage.
 - **Check WGSL on a GPU.** Type checks and unit tests don't compile the shaders. `move` and `from`
@@ -109,6 +118,8 @@ To launch the app and look at it, use the `run-viewer` skill.
   a permanent loop. The canvas has `aria-busy="false"` once the image is finished.
 - **The world is Z-up.** Layouts lie in the XY plane and layers stack along +Z.
 - **Free what you allocate.** Destroy GPU textures and buffers that are replaced.
+- **Count what you allocate.** `GpuMemory` and `imageBytes` should add up to everything on the GPU,
+  except for buffers of a few kB.
 - **Effects go after the trace pass.** It stores the distance for every pixel, and the layer and side,
   or for columns the color.
 

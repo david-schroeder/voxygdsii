@@ -55,12 +55,16 @@ export function planCoverage(
       const squares = Math.max(...layers.map((index) => loose[index].bins[side])) / square;
       return Math.max(Math.ceil(squares / SIZE_STEP), 1) * SIZE_STEP;
     });
-    // All coarser versions together add a third.
-    const bytes = (layers.length * width * height * bytesPerSquare * 4) / 3;
+    const bytes = layers.length * mapBytes(width, height, bytesPerSquare);
     if (bytes <= MAX_BYTES && Math.max(width, height) <= largestSize) {
       return { layers, squareBits, width, height };
     }
   }
+}
+
+/** Size of a map with all its versions. All coarser ones together add a third. */
+function mapBytes(width: number, height: number, bytesPerSquare: number): number {
+  return (width * height * bytesPerSquare * 4) / 3;
 }
 
 /** Vias lie on the tracks of the metal above, so they name that layer. */
@@ -92,6 +96,11 @@ export class CoverageMapper {
   plan({ loose, library }: Layout): CoveragePlan {
     const { maxTextureDimension2D } = this.device.limits;
     return planCoverage(loose, library, this.bytesPerSquare, maxTextureDimension2D);
+  }
+
+  /** Size of a single layer's map, in bytes. */
+  sizeOf({ width, height }: CoveragePlan): number {
+    return mapBytes(width, height, this.bytesPerSquare);
   }
 
   /** Creates an empty texture for the maps, with one layer for each. */

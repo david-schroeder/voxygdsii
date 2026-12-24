@@ -66,6 +66,14 @@ function differenceFromSaved(page: Page) {
   });
 }
 
+const statistics = (page: Page) => page.getByRole("complementary", { name: "Statistics" });
+
+/** A number in the panel with statistics. */
+function fact(page: Page, name: string) {
+  const term = page.getByRole("term").filter({ hasText: new RegExp(`^${name}$`) });
+  return statistics(page).locator("dl > div", { has: term }).getByRole("definition");
+}
+
 async function drag(page: Page, button: "left" | "right", dx: number, dy: number) {
   await page.mouse.move(CENTER.x, CENTER.y);
   await page.mouse.down({ button });
@@ -150,10 +158,12 @@ test("shows a layout, switches layouts and PDKs, loads each file once, rests whe
   const picker = page.getByLabel("PDK");
   await expect(picker).toHaveValue("asap7");
   await expect(page.getByRole("listitem").filter({ hasText: "LISD" })).toContainText("77 to 104");
-  const summary = page.locator("footer");
-  await expect(summary).toContainText(hasGcd ? "1,432 cells in 52 rows" : "cells in 10 rows");
-  if (hasGcd) await expect(summary).toContainText("33,861 wires and vias");
-  await expect(summary).not.toContainText("not shown");
+  await expect(fact(page, "Rows")).toHaveText(hasGcd ? "52" : "10");
+  if (hasGcd) {
+    await expect(fact(page, "Standard cells")).toHaveText("1,432");
+    await expect(fact(page, "Shapes outside cells")).toHaveText("33,861");
+  }
+  await expect(statistics(page)).not.toContainText("not shown");
   await settle(page);
   await page.evaluate(async () => {
     window.savedFrame = await window.readFrame();
@@ -164,7 +174,7 @@ test("shows a layout, switches layouts and PDKs, loads each file once, rests whe
 
   await picker.selectOption("sg13g2");
   await expect(page.getByRole("listitem").filter({ hasText: "GatPoly" })).toBeVisible();
-  await expect(summary).toContainText("cells in 10 rows");
+  await expect(fact(page, "Rows")).toHaveText("10");
   await settle(page);
   expect(await differenceFromSaved(page)).toBeGreaterThan(10);
 
@@ -192,18 +202,17 @@ test("opens the user's own files, picked or dropped, and explains what it can't 
   await warmUpGpu(page);
   await captureFrames(page);
   await page.goto("/");
-  const summary = page.locator("footer");
   const layouts = page.getByLabel("Layout");
   const input = page.getByLabel("GDSII file");
-  await expect(summary).toContainText("cells in");
+  await expect(fact(page, "Standard cells")).toBeVisible();
   await page.getByLabel("PDK").selectOption("asap7");
 
   // Metal of SG13G2 without any standard cells, while ASAP7 is chosen.
   const block = gdsFile({ block: [rect(8, 0, 0, 5000, 5000), rect(10, 2000, -3000, 3000, 9000)] });
   const buffer = Buffer.from(block);
   await input.setInputFiles({ name: "block.gds", mimeType: "", buffer });
-  await expect(summary).toContainText("2 wires and vias");
-  await expect(summary).not.toContainText("cells in");
+  await expect(fact(page, "Shapes outside cells")).toHaveText("2");
+  await expect(fact(page, "Standard cells")).toBeHidden();
   await expect(page.getByLabel("PDK")).toHaveValue("sg13g2");
   await expect(layouts.locator("option:checked")).toHaveText("block.gds");
   await settle(page);
@@ -218,11 +227,11 @@ test("opens the user's own files, picked or dropped, and explains what it can't 
 
   await layouts.selectOption("random");
   await expect(problem).toBeHidden();
-  await expect(summary).toContainText("cells in 10 rows");
+  await expect(fact(page, "Rows")).toHaveText("10");
   await settle(page);
   expect(await differenceFromSaved(page)).toBeGreaterThan(10);
   await layouts.selectOption("file");
-  await expect(summary).toContainText("2 wires and vias");
+  await expect(fact(page, "Shapes outside cells")).toHaveText("2");
   await settle(page);
   expect(await differenceFromSaved(page)).toBeLessThan(1);
 
@@ -235,7 +244,7 @@ test("opens the user's own files, picked or dropped, and explains what it can't 
     [...gzipSync(gdsFile({ block: [rect(20, 0, 0, 900, 72)] }))],
   );
   await page.locator("canvas").first().dispatchEvent("drop", { dataTransfer: transfer });
-  await expect(summary).toContainText("1 wires and vias");
+  await expect(fact(page, "Shapes outside cells")).toHaveText("1");
   await expect(page.getByLabel("PDK")).toHaveValue("asap7");
   await expect(layouts.locator("option:checked")).toHaveText("dropped.gds.gz");
 });
@@ -246,13 +255,11 @@ test("keeps the color of metal when zooming out to where maps replace the shapes
   await warmUpGpu(page);
   await captureFrames(page);
   await page.goto("/");
-  await expect(page.locator("footer")).toContainText("cells in");
+  await expect(fact(page, "Standard cells")).toBeVisible();
   // A plate of ASAP7's M4 that fills the view at first.
   const buffer = Buffer.from(gdsFile({ plate: [rect(40, 0, 0, 40_000, 40_000)] }));
   await page.getByLabel("GDSII file").setInputFiles({ name: "plate.gds", mimeType: "", buffer });
-  // The design before it has cells, and the number of its wires can end in 1, too.
-  await expect(page.locator("footer")).not.toContainText("cells in");
-  await expect(page.locator("footer")).toContainText("1 wires and vias");
+  await expect(fact(page, "Shapes outside cells")).toHaveText("1");
   const colorAtCenter = () =>
     page.evaluate(async () => {
       const { data, width, height } = await window.readFrame();
@@ -275,15 +282,84 @@ test("opens designs with millions of shapes, which several workers read", async 
   await warmUpGpu(page);
   await captureFrames(page);
   await page.goto("/");
-  const summary = page.locator("footer");
-  await expect(summary).toContainText("cells in");
+  await expect(fact(page, "Standard cells")).toBeVisible();
   // A via with metal on both ends, 1000 x 1400 times.
   const via = [19, 21, 20].map((layer) => rect(layer, -36, -36, 36, 36));
   const grid = reference("VIA", 180, 180, { grid: [1000, 1400, 144, 1080] });
   const buffer = Buffer.from(gdsFile({ VIA: via, top: [grid] }, 0.25));
   await page.getByLabel("GDSII file").setInputFiles({ name: "vias.gds", mimeType: "", buffer });
-  await expect(summary).toContainText("4,200,000 wires and vias");
+  await expect(fact(page, "Shapes outside cells")).toHaveText("4,200,000");
   expect((await settledCell(page)).area).toBeGreaterThan(10_000);
+});
+
+test("tells how fast it draws and what takes memory", async ({ page }) => {
+  await warmUpGpu(page);
+  await captureFrames(page);
+  await page.goto("/");
+  await settle(page);
+  await expect(fact(page, "Rays per pixel")).toHaveText("32");
+  await expect(fact(page, "Image")).toHaveText("1000 × 700");
+  const image = statistics(page).getByRole("row", { name: /^Image/ });
+  await expect(image).toContainText("11.2 MB");
+
+  const numberOf = async (name: string) => parseFloat(await fact(page, name).innerText());
+  expect(await numberOf("Frames per second")).toBeGreaterThan(1);
+  if (
+    await page.evaluate(async () =>
+      (await navigator.gpu.requestAdapter())!.features.has("timestamp-query"),
+    )
+  ) {
+    expect(await numberOf("GPU time per frame")).toBeGreaterThan(0);
+    await expect(page.getByRole("img", { name: "GPU time" })).toBeVisible();
+  }
+});
+
+test("resizes and collapses the panel with statistics, and remembers it", async ({ page }) => {
+  await warmUpGpu(page);
+  await page.goto("/");
+  await expect(fact(page, "Image")).toHaveText("1000 × 700");
+  const edge = page.getByRole("separator", { name: "Width of Statistics" });
+  const dragEdgeTo = async (x: number) => {
+    const { x: left } = (await edge.boundingBox())!;
+    await page.mouse.move(Math.round(left) + 4, 300);
+    await page.mouse.down();
+    await page.mouse.move(x, 300, { steps: 5 });
+    await page.mouse.up();
+  };
+  await dragEdgeTo(888);
+  await expect(fact(page, "Image")).toHaveText("888 × 700");
+  await dragEdgeTo(100);
+  await expect(fact(page, "Image")).toHaveText("768 × 700");
+  await dragEdgeTo(1280);
+  await expect(fact(page, "Image")).toHaveText("1048 × 700");
+  await edge.press("ArrowLeft");
+  await expect(fact(page, "Image")).toHaveText("1032 × 700");
+
+  await page.reload();
+  await expect(fact(page, "Image")).toHaveText("1032 × 700");
+  await page.getByRole("button", { name: "Hide Statistics" }).click();
+  await expect(fact(page, "Image")).toBeHidden();
+  await page.reload();
+  await expect(page.getByLabel("3D viewport")).toHaveAttribute("aria-busy", "false");
+  await expect(edge).toBeHidden();
+  const canvas = (await page.getByLabel("3D viewport").boundingBox())!;
+  expect(canvas.width).toBeGreaterThan(1240);
+  await page.getByRole("button", { name: "Show Statistics" }).click();
+  await expect(fact(page, "Image")).toHaveText("1032 × 700");
+  await edge.dblclick();
+  await expect(fact(page, "Image")).toHaveText("1000 × 700");
+});
+
+test.describe("on a screen with a high resolution", () => {
+  test.use({ deviceScaleFactor: 2 });
+
+  test("draws more pixels in the same space", async ({ page }) => {
+    await warmUpGpu(page);
+    await page.goto("/");
+    await expect(fact(page, "Image")).toHaveText("2000 × 1400");
+    const canvas = await page.getByLabel("3D viewport").boundingBox();
+    expect(canvas).toEqual({ x: 0, y: 0, width: 1000, height: 700 });
+  });
 });
 
 const UNUSABLE_GPUS = [

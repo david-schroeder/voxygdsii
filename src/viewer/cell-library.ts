@@ -84,8 +84,6 @@ export interface CellLibrary {
    * averaging what it sees of the shapes.
    */
   columnCount: number;
-  /** Size in GPU memory. */
-  bytes: number;
 }
 
 const libraries = new Map<string, Promise<CellLibrary>>();
@@ -184,17 +182,12 @@ export function packCells(
     }
   }
 
-  const data = {
+  return {
+    ...{ tech, nmPerUnit, cells: infos, boxCount, overhang, columnCount },
     layerData: packLayers(tech, nmPerUnit),
     cellData: cellData.buffer.slice(0, infos.size * CELL_BYTES),
     runData: new Uint32Array(runData),
     rectData: new Uint32Array(rectData),
-  };
-  const shapeBytes = Object.values(data).reduce((sum, { byteLength }) => sum + byteLength, 0);
-  return {
-    ...{ tech, nmPerUnit, cells: infos, boxCount, overhang, columnCount },
-    ...data,
-    bytes: shapeBytes + columnCount * COLUMN_BYTES,
   };
 }
 

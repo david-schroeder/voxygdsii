@@ -7,6 +7,8 @@ import type { Layout } from "./layout";
 export interface LoadedDesign {
   pdk: Pdk;
   layout: Layout;
+  /** How long reading the file took, in ms. Null if the design doesn't come from a file. */
+  readTime: number | null;
 }
 
 const designs = new Map<string, Promise<LoadedDesign>>();
@@ -54,10 +56,12 @@ function readInWorker(
   pdks: Pdk[],
 ): Promise<LoadedDesign> {
   const worker = new Worker(new URL("./design.worker.ts", import.meta.url), { type: "module" });
+  const start = performance.now();
   return new Promise<LoadedDesign>((resolve, reject) => {
     worker.onmessage = ({ data }: MessageEvent<DesignReply>) => {
-      if ("layout" in data) resolve({ pdk: pdks[data.tech], layout: data.layout });
-      else reject(new Error(data.error));
+      if ("error" in data) return reject(new Error(data.error));
+      const { layout, tech } = data;
+      resolve({ pdk: pdks[tech], layout, readTime: performance.now() - start });
     };
     worker.onerror = ({ message }) =>
       reject(new Error(`Could not read ${name} (${message || "the worker failed"})`));

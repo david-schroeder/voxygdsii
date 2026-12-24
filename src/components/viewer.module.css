@@ -1,6 +1,7 @@
 .viewer {
   position: fixed;
   inset: 0;
+  display: flex;
 }
 
 /* While a file is dragged over the page. */
@@ -13,6 +14,12 @@
   border-radius: 8px;
 }
 
+.viewport {
+  position: relative;
+  flex: 1;
+  min-width: 0;
+}
+
 .canvas {
   position: absolute;
   inset: 0;
@@ -20,6 +27,9 @@
 
 .canvas canvas {
   display: block;
+  /* On screens with a high resolution, the image has more pixels than this. */
+  width: 100%;
+  height: 100%;
   outline: none;
 }
 
@@ -62,8 +72,4 @@
 
 .bar button:hover {
   background: #262e39;
-}
-
-.stats {
-  margin-left: auto;
 }

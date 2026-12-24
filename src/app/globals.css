@@ -3,6 +3,8 @@
   --background: #0e1116;
   --foreground: #e6e9ee;
   --muted: #98a2b0;
+  --line: #232a34;
+  --accent: #338ced;
 }
 
 body {

@@ -1,0 +1,57 @@
+.chart {
+  margin: 0.75rem 0 0.5rem;
+}
+
+.plot {
+  position: relative;
+  height: 4rem;
+  border-bottom: 1px solid var(--line);
+}
+
+.plot svg {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+.plot line,
+.plot polyline {
+  fill: none;
+  vector-effect: non-scaling-stroke;
+}
+
+.line {
+  stroke: var(--accent);
+  stroke-width: 1.5px;
+  stroke-linejoin: round;
+}
+
+.area {
+  fill: var(--accent);
+  opacity: 0.12;
+}
+
+.limit {
+  stroke: var(--muted);
+  stroke-width: 1px;
+  stroke-dasharray: 6 4;
+}
+
+.pointer {
+  stroke: var(--foreground);
+  stroke-width: 1px;
+}
+
+.label {
+  position: absolute;
+  left: 0;
+  padding-bottom: 0.1rem;
+  font-size: 0.6875rem;
+  color: var(--muted);
+  pointer-events: none;
+}
+
+.chart figcaption {
+  margin-top: 0.25rem;
+  color: var(--muted);
+}

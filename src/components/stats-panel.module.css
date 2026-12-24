@@ -1,0 +1,146 @@
+.sections {
+  /* The end can be scrolled clear of the badge that `next dev` shows in the corner. */
+  padding: 0 0.875rem 3rem;
+  font-size: 0.75rem;
+  line-height: 1.6;
+}
+
+.sections section {
+  padding: 0.75rem 0;
+}
+
+.sections section:first-child {
+  padding-top: 0;
+}
+
+.sections section + section {
+  border-top: 1px solid var(--line);
+}
+
+.sections h2 {
+  display: flex;
+  justify-content: space-between;
+  margin: 0 0 0.375rem;
+  font-size: 0.8125rem;
+  font-weight: 600;
+}
+
+.sections p,
+.sections dl {
+  margin: 0;
+}
+
+.sections dl > div {
+  display: flex;
+  gap: 0.75rem;
+  justify-content: space-between;
+}
+
+.sections dl > div > dt {
+  flex: none;
+}
+
+.sections dt,
+.sections p {
+  color: var(--muted);
+}
+
+.sections dd {
+  margin: 0;
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+}
+
+.sections .tiles {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+}
+
+.sections .tiles > div {
+  display: flex;
+  flex-direction: column-reverse;
+  gap: 0;
+  justify-content: flex-end;
+}
+
+.sections .tiles dd {
+  font-size: 1.25rem;
+  font-weight: 600;
+  font-variant-numeric: normal;
+  line-height: 1.3;
+  text-align: left;
+}
+
+.sections table {
+  width: 100%;
+  border-spacing: 0;
+}
+
+.sections th,
+.sections td {
+  padding: 0;
+  white-space: nowrap;
+}
+
+.sections th {
+  font-weight: 400;
+  color: var(--muted);
+  text-align: left;
+}
+
+.sections thead th:not(:first-child),
+.sections td {
+  text-align: right;
+}
+
+.sections td {
+  font-variant-numeric: tabular-nums;
+}
+
+.sections tbody td:last-child {
+  min-width: 4rem;
+}
+
+/* Bars take what is left, and start at the same place in all sections. */
+.sections .bar {
+  width: 100%;
+  padding-left: 0.75rem;
+}
+
+.sections tbody th {
+  min-width: 5.25rem;
+}
+
+.sections .layers tbody th {
+  min-width: 3rem;
+}
+
+.bar > div {
+  height: 0.375rem;
+  background: var(--accent);
+  border-radius: 0 3px 3px 0;
+}
+
+.swatch {
+  display: inline-block;
+  width: 0.7rem;
+  height: 0.7rem;
+  margin-right: 0.5rem;
+  vertical-align: -0.1rem;
+  border-radius: 2px;
+}
+
+.sections details {
+  margin-top: 0.25rem;
+}
+
+.sections summary {
+  cursor: pointer;
+}
+
+.sections ul {
+  padding-left: 1rem;
+  margin: 0.25rem 0 0;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}

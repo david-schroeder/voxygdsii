@@ -4,9 +4,11 @@ import { OrbitControls } from "three/addons/controls/OrbitControls.js";
 import { PDKS, type Pdk } from "@/pdk";
 
 import { loadCellLibrary, type CellLibrary } from "./cell-library";
+import { FrameHistory, type FrameTime } from "./frame-history";
 import { acquireGpu, type Gpu } from "./gpu";
 import { randomRows, singleCell, type Layout } from "./layout";
 import { loadDesign, loadFile, type LoadedDesign } from "./load-design";
+import { pageMemoryInUse, type GpuMemory } from "./memory";
 import { Raytracer } from "./raytracer";
 
 const MAX_PIXEL_RATIO = 2;
@@ -17,6 +19,8 @@ const RANDOM_CELLS_PER_ROW = 10;
 const SMOOTH_BUDGET = 12;
 /** While the camera rests, frames refine the image until it has this many rays per pixel. */
 const REFINED_SAMPLES = 32;
+/** Statistics change at most once in this many ms, because showing them takes time, too. */
+const STATS_INTERVAL = 250;
 /** Camera movement that is too small to see: about a seventh of a pixel, in radians. */
 const INVISIBLE_MOVE = 1e-4;
 /** The camera starts at most this many row heights away, to show cells and not a flat sheet. */
@@ -39,6 +43,32 @@ export interface View {
   layout: Layout;
   /** All cells of the PDK. */
   cellNames: string[];
+  memory: GpuMemory;
+  /** How long reading the file took, in ms. Null if the layout doesn't come from a file. */
+  readTime: number | null;
+  /** How long it took to sort the layout on the GPU and to draw its maps, in ms. */
+  sortTime: number;
+}
+
+/** How the renderer is doing. */
+export interface Stats {
+  /** Size of the image in pixels. */
+  width: number;
+  height: number;
+  /** Rays per pixel in the image so far. */
+  samples: number;
+  /** Frames per second, or null if there were none in a row. */
+  frameRate: number | null;
+  /** How long the latest frames took, from the oldest on. Empty if that can't be measured. */
+  frames: FrameTime[];
+  /** The average of the last few. */
+  frameTime: FrameTime | null;
+  /** How long a smoothed frame takes, in ms, and whether that is fast enough to use them. */
+  smoothing: { time: number; isUsed: boolean };
+  /** Size of the image in GPU memory, in bytes. */
+  imageBytes: number;
+  /** All memory that the page uses, in bytes. Null if the browser doesn't tell. */
+  pageBytes: number | null;
 }
 
 /**
@@ -64,6 +94,10 @@ export class Viewport {
   /** How long a smoothed frame takes, in ms. A new scene counts as fast until it proves slow. */
   private smoothFrameTime = 0;
   private stopped = false;
+  private readonly history = new FrameHistory();
+  private readonly listeners = new Set<() => void>();
+  private stats: Stats;
+  private statsTime = 0;
 
   /** Creates a viewport that fills `container`. It stays empty until `show` is called. */
   static async create(
@@ -110,6 +144,7 @@ export class Viewport {
     this.controls.listenToKeyEvents(this.canvas);
     this.controls.addEventListener("change", this.requestFrame);
 
+    this.stats = this.collectStats();
     this.resizeObserver = new ResizeObserver(this.resize);
     this.resizeObserver.observe(container);
   }
@@ -118,6 +153,15 @@ export class Viewport {
     return this.gpu.name;
   }
 
+  /** The same object until something changes. */
+  readonly getStats = (): Stats => this.stats;
+
+  /** Calls `listener` when there are new statistics. Returns a function that ends this. */
+  readonly onStats = (listener: () => void): (() => void) => {
+    this.listeners.add(listener);
+    return () => this.listeners.delete(listener);
+  };
+
   /**
    * Shows a design or cells. Returns null if the viewport was closed or asked for something
    * else in the meantime. If something goes wrong, it keeps showing what it did before.
@@ -125,18 +169,20 @@ export class Viewport {
   async show(chosenPdk: Pdk, content: Content): Promise<View | null> {
     const request = ++this.latestRequest;
     const isOutdated = () => this.stopped || this.latestRequest !== request;
-    const [{ pdk, layout }] = await Promise.all([
+    const [{ pdk, layout, readTime }] = await Promise.all([
       loadLayout(chosenPdk, content),
       loadCellLibrary(chosenPdk),
     ]);
     const library = await loadCellLibrary(pdk);
     if (isOutdated()) return null;
+    const start = performance.now();
     const scene = await this.raytracer.load(layout).catch((error: unknown) => {
       // Closing the viewport interrupts whatever the GPU is doing.
       if (this.stopped) return null;
       throw error;
     });
     if (!scene) return null;
+    const sortTime = performance.now() - start;
     if (isOutdated()) {
       this.raytracer.free(scene);
       return null;
@@ -149,8 +195,13 @@ export class Viewport {
     this.fileLibrary = content.kind === "file" ? layout.library : null;
     this.frameLayout(layout);
     this.smoothFrameTime = 0;
+    this.history.clear();
     this.requestRender();
-    return { pdk, content, layout, cellNames: [...library.cells.keys()] };
+    return {
+      ...{ pdk, content, layout, readTime, sortTime },
+      cellNames: [...library.cells.keys()],
+      memory: { ...scene.memory, libraries: this.raytracer.libraryBytes },
+    };
   }
 
   /** Schedules a redraw. Calls within the same frame are merged. */
@@ -232,7 +283,8 @@ export class Viewport {
     return moved;
   }
 
-  private readonly render = (): void => {
+  /** `now` is null if this frame doesn't follow the one before. */
+  private readonly render = (now: number | null): void => {
     this.frame = 0;
     if (!this.raytracer.isReady) return;
     // While damping is still settling, update() moves the camera a little further.
@@ -242,9 +294,11 @@ export class Viewport {
 
     if (!moved && this.raytracer.samples >= REFINED_SAMPLES) {
       this.canvas.ariaBusy = "false";
+      this.history.pause();
       // The image is finished. Find out if there is time for smoothing when the camera moves on.
       void this.raytracer.timeSmoothing(this.camera).then((time) => {
         this.smoothFrameTime = time;
+        this.updateStats();
       });
       return;
     }
@@ -253,14 +307,36 @@ export class Viewport {
     // While it rests, the image gets smooth by itself.
     const smooth = moved && this.smoothFrameTime <= SMOOTH_BUDGET;
     const start = performance.now();
-    this.raytracer.render(this.camera, smooth);
+    if (now === null) this.history.pause();
+    else this.history.start(now);
+    void this.raytracer.render(this.camera, smooth).then((time) => {
+      if (time) this.history.add(time);
+    });
     if (smooth) {
       void this.gpu.device.queue.onSubmittedWorkDone().then(() => {
         this.smoothFrameTime = performance.now() - start;
       });
     }
+    if (start - this.statsTime >= STATS_INTERVAL) this.updateStats();
     this.requestFrame();
   };
+
+  private updateStats(): void {
+    if (this.stopped) return;
+    this.statsTime = performance.now();
+    this.stats = this.collectStats();
+    this.listeners.forEach((listener) => listener());
+  }
+
+  private collectStats(): Stats {
+    const { canvas, history, raytracer, smoothFrameTime } = this;
+    return {
+      ...{ width: canvas.width, height: canvas.height, samples: raytracer.samples },
+      ...{ frameRate: history.rate, frames: history.frames, frameTime: history.average },
+      smoothing: { time: smoothFrameTime, isUsed: smoothFrameTime <= SMOOTH_BUDGET },
+      ...{ imageBytes: raytracer.imageBytes, pageBytes: pageMemoryInUse() },
+    };
+  }
 
   private readonly resize = (): void => {
     const { clientWidth, clientHeight } = this.container;
@@ -271,7 +347,7 @@ export class Viewport {
     this.camera.updateProjectionMatrix();
     // Resizing clears the canvas, so draw now rather than flash an empty frame.
     cancelAnimationFrame(this.frame);
-    this.render();
+    this.render(null);
   };
 
   private stop(): void {
@@ -295,5 +371,5 @@ async function loadLayout(pdk: Pdk, content: Content): Promise<LoadedDesign> {
     content.kind === "cell"
       ? singleCell(library, content.name)
       : randomRows(library, RANDOM_ROWS, RANDOM_CELLS_PER_ROW);
-  return { pdk, layout };
+  return { pdk, layout, readTime: null };
 }
