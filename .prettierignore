@@ -1,0 +1,7 @@
+.next
+package-lock.json
+next-env.d.ts
+playwright-report
+test-results
+# Managed by Next.js.
+AGENTS.md

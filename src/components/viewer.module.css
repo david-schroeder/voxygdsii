@@ -1,0 +1,63 @@
+.viewer {
+  position: fixed;
+  inset: 0;
+}
+
+.canvas {
+  position: absolute;
+  inset: 0;
+}
+
+.canvas canvas {
+  display: block;
+  outline: none;
+}
+
+.message {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  max-width: 32rem;
+  padding: 0 1rem;
+  text-align: center;
+  transform: translate(-50%, -50%);
+}
+
+.bar {
+  position: absolute;
+  right: 0;
+  bottom: 0;
+  left: 0;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.25rem 1rem;
+  align-items: center;
+  padding: 0.5rem 0.75rem;
+  font-size: 0.8125rem;
+  color: var(--muted);
+  pointer-events: none;
+}
+
+.bar button {
+  padding: 0.2rem 0.6rem;
+  font: inherit;
+  color: var(--foreground);
+  pointer-events: auto;
+  cursor: pointer;
+  background: #1c222b;
+  border: 1px solid #343c48;
+  border-radius: 4px;
+}
+
+.bar button:hover {
+  background: #262e39;
+}
+
+.gpu,
+.warning {
+  margin-left: auto;
+}
+
+.warning {
+  color: #f0b849;
+}
