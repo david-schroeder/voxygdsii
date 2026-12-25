@@ -152,6 +152,15 @@ export class NumberList {
     larger.set(this.values);
     this.data = larger;
   }
+  /**
+   * Makes room for this many more numbers and returns where they go. Afterwards, `length` has to be
+   * set to where they really end. For long lists, that is much faster than `push`.
+   */
+  open(count: number): Int32Array {
+    this.reserve(count);
+    return this.data;
+  }
+
   get values(): Int32Array {
     return this.data.subarray(0, this.length);
   }

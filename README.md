@@ -37,6 +37,11 @@ Choose _Open GDSII file…_ or drop a file on the page. It can be gzipped, and i
 computer. The viewer finds out by itself which PDK the file is made with. If the file has several cells
 that are in no other, it shows the largest. Large designs show up layer by layer while they load, and
 you can already move around.
+
+If your files are on a hard disk, zip them with `gzip -1`. Reading from the disk takes the most time
+then, and a gzipped file is several times smaller. A design with 416 MB showed up after 2.7 instead
+of 6 seconds.
+
 The whole design has to fit into the browser's memory, but not into the GPU's. The GPU only gets the
 shapes near the camera. Moving on can look blurred for a moment, until those there are loaded.
 Large cells that repeat, like SRAMs, are only stored once.

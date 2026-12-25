@@ -129,25 +129,32 @@ export class LayoutBuilder {
     const [left, bottom] = corner;
     const bits = bitsOf(cell, flipX, flipY);
     const before = cells.length;
+    let next = before;
     let [firstSite, firstRow, lastSite, lastRow] = [Infinity, Infinity, 0, 0];
     for (const chunk of places) {
+      const list = cells.open(chunk.length);
       for (let i = 0; i < chunk.length; i += 2) {
-        const [across, up] = [(chunk[i] + left) / width, (chunk[i + 1] + bottom) / height];
-        const [site, row] = [Math.round(across), Math.round(up)];
+        const across = (chunk[i] + left) / width;
+        const up = (chunk[i + 1] + bottom) / height;
+        // Adding a half and cutting off the rest is much faster than Math.round.
+        const site = (across + 0.5) | 0;
+        const row = (up + 0.5) | 0;
         const isInLine = Math.abs(across - site) < 1e-6 && Math.abs(up - row) < 1e-6;
         if (!isInLine || site < 0 || row < 0) {
           this.skipped.cells++;
           continue;
         }
-        cells.push((site << SITE_SHIFT) | bits);
-        cells.push(row);
+        list[next] = (site << SITE_SHIFT) | bits;
+        list[next + 1] = row;
+        next += 2;
         if (site < firstSite) firstSite = site;
         if (site > lastSite) lastSite = site;
         if (row < firstRow) firstRow = row;
         if (row > lastRow) lastRow = row;
       }
+      cells.length = next;
     }
-    const count = (cells.length - before) / 2;
+    const count = (next - before) / 2;
     if (count === 0) return;
     this.countCells(cell, count, [firstSite, firstRow, lastSite, lastRow], flipX, flipY);
   }

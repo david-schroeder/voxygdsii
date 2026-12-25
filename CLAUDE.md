@@ -283,6 +283,9 @@ To launch the app and look at it, use the `run-viewer` skill.
 
 - **Never hold a whole file in memory, or an object per shape.** Files can have several GB. `GdsParser`
   takes them in pieces, and shapes and places of cells go into `RecordList`s, 16 and 8 bytes each.
+- **One thread reads the file and cuts it, and that is fast enough.** Letting every worker read its own
+  slice of the file wasn't faster, neither from memory nor from a hard disk. More workers didn't help
+  either.
 - **Flat designs are the hard case.** Their top cell has nearly all shapes. Nested copies of a small
   cell hide problems with memory and speed, so measure with flat ones.
 - **Parts have their own numbers** for names, layers of names and cells that are placed. `joinParts`
