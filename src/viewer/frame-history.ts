@@ -2,7 +2,7 @@
 export interface FrameTime {
   /** Finding out what each ray hits. */
   trace: number;
-  /** Turning that into colors. In a smoothed frame, this traces the extra rays at edges. */
+  /** Turning that into colors. While the camera moves, this traces the extra rays at edges. */
   shade: number;
   /** Copying the image to the canvas. */
   show: number;

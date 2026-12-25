@@ -14,9 +14,8 @@ export const LEVEL_MIX = 0.5;
 
 /** The raytracer's shaders. `CellLibrary` and `Layout` describe the data they read. */
 export const RAYTRACER_WGSL = /* wgsl */ `
-// Extra rays for pixels on an edge, to smooth it. Every pixel gets one ray, and these
-// come on top.
-override EDGE_RAYS = 0u;
+// Whether pixels on an edge get extra rays, to smooth it.
+override IS_SMOOTHED = false;
 
 // Lengths are in grid units. x and y start at the corner of a site near the camera, so
 // that 32-bit numbers are precise enough wherever the camera is in a large layout.
@@ -37,6 +36,8 @@ struct Camera {
   pixelWidth: f32,
   // Number of rays per pixel that are in the image already.
   samples: u32,
+  // How many extra rays pixels on an edge get. Every pixel gets one ray, and these come on top.
+  edgeRays: u32,
 }
 
 // The rows as a whole. Shapes reach out of their row or cell by up to the overhang.
@@ -1039,16 +1040,17 @@ fn shadeMain(@builtin(position) position: vec4f) -> @location(0) vec4f {
   let surface = surfaceAt(pixel);
   var color = shade(surface);
 
-  if (EDGE_RAYS > 0 && (isEdge(surface, surfaceAt(pixel + vec2i(1, 0)))
+  if (IS_SMOOTHED && (isEdge(surface, surfaceAt(pixel + vec2i(1, 0)))
       || isEdge(surface, surfaceAt(pixel - vec2i(1, 0)))
       || isEdge(surface, surfaceAt(pixel + vec2i(0, 1)))
       || isEdge(surface, surfaceAt(pixel - vec2i(0, 1))))) {
-    var offsets = array(vec2f(-0.125, -0.375), vec2f(0.375, -0.125),
-                        vec2f(0.125, 0.375), vec2f(-0.375, 0.125));
-    for (var i = 0u; i < EDGE_RAYS; i++) {
+    // Two in a row are opposite each other, for when there are only two.
+    var offsets = array(vec2f(-0.125, -0.375), vec2f(0.125, 0.375),
+                        vec2f(0.375, -0.125), vec2f(-0.375, 0.125));
+    for (var i = 0u; i < camera.edgeRays; i++) {
       color += shade(trace(position.xy + offsets[i], camera.samples + 1 + i).surface);
     }
-    color /= f32(EDGE_RAYS + 1);
+    color /= f32(camera.edgeRays + 1);
   }
   return vec4f(color, 1);
 }

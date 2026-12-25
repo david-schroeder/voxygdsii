@@ -39,6 +39,7 @@ To launch the app and look at it, use the `run-viewer` skill.
   - `coverage.ts` draws maps of how much of each layer is covered, for distant views.
     `coverage.wgsl.ts` has the shaders.
   - `raytracer.ts` uploads layouts and runs the passes. `raytracer.wgsl.ts` has the shaders.
+  - `smoothing.ts` decides how many extra rays edges get while the camera moves.
   - `gpu-timer.ts` measures how long each pass takes, `frame-history.ts` remembers it for the latest
     frames, and `memory.ts` describes what takes memory.
 - `src/gds/`: reading GDSII files.
@@ -128,7 +129,11 @@ To launch the app and look at it, use the `run-viewer` skill.
   and without columns. From above, the colors should match within about 4 of 255 at any angle. The
   same goes for maps.
 - **Images refine while the camera rests.** Each frame adds a ray per pixel to the average, up to
-  `REFINED_SAMPLES`. While the camera moves, edges are smoothed instead if there is time.
+  `REFINED_SAMPLES`.
+- **Edges are smoothed while the camera moves,** with up to `MOST_EDGE_RAYS` extra rays, as many as
+  fit into 60 frames per second. `Smoothing` predicts that from how long the latest frames took on the
+  GPU. In crowded views almost every pixel is on an edge, so one more ray costs as much as the frame
+  itself.
 - **Every shape is a box.** Only rectangles are stored, in grid units. Heights belong to the layer.
 - **Draw on demand.** Call `requestRender()` after a visible change. It starts a new image. Don't add
   a permanent loop. The canvas has `aria-busy="false"` once the image is finished.

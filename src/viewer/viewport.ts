@@ -10,13 +10,12 @@ import { randomRows, singleCell, type Layout } from "./layout";
 import { DesignLoader, type LoadedDesign } from "./load-design";
 import { pageMemoryInUse, pageMemoryOf, type GpuMemory, type PageMemory } from "./memory";
 import { Raytracer } from "./raytracer";
+import { Smoothing } from "./smoothing";
 
 const MAX_PIXEL_RATIO = 2;
 /** Size of the block of random cells. */
 const RANDOM_ROWS = 10;
 const RANDOM_CELLS_PER_ROW = 10;
-/** While the camera moves, frames are only smoothed if that takes at most this many ms. */
-const SMOOTH_BUDGET = 12;
 /** While the camera rests, frames refine the image until it has this many rays per pixel. */
 const REFINED_SAMPLES = 32;
 /** Statistics change at most once in this many ms, because showing them takes time, too. */
@@ -71,8 +70,8 @@ export interface Stats {
   frames: FrameTime[];
   /** The average of the last few. */
   frameTime: FrameTime | null;
-  /** How long a smoothed frame takes, in ms, and whether that is fast enough to use them. */
-  smoothing: { time: number; isUsed: boolean };
+  /** While the camera moves, there is time for this many extra rays per pixel on an edge. */
+  edgeRays: number;
   /** What takes GPU memory, apart from the image. */
   gpuMemory: GpuMemory;
   /** Size of the image in GPU memory, in bytes. */
@@ -102,8 +101,7 @@ export class Viewport {
   /** The camera's position and rotation in the current image. */
   private readonly shownPosition = new Vector3();
   private readonly shownRotation = new Quaternion();
-  /** How long a smoothed frame takes, in ms. A new scene counts as fast until it proves slow. */
-  private smoothFrameTime = 0;
+  private readonly smoothing = new Smoothing();
   private stopped = false;
   private pdk: Pdk | null = null;
   /** Every PDK keeps its hidden layers when another layout is shown. */
@@ -205,7 +203,7 @@ export class Viewport {
     }
     this.fileLibrary = content.kind === "file" ? layout.library : null;
     this.frameLayout(layout);
-    this.smoothFrameTime = 0;
+    this.smoothing.clear();
     this.history.clear();
     this.updateStats();
     this.requestRender();
@@ -340,11 +338,7 @@ export class Viewport {
     if (!moved && this.raytracer.samples >= REFINED_SAMPLES) {
       this.canvas.ariaBusy = "false";
       this.history.pause();
-      // The image is finished. Find out if there is time for smoothing when the camera moves on.
-      void this.raytracer.timeSmoothing(this.camera).then((time) => {
-        this.smoothFrameTime = time;
-        this.updateStats();
-      });
+      this.updateStats();
       return;
     }
 
@@ -356,18 +350,20 @@ export class Viewport {
       return;
     }
 
-    // While the camera moves, every frame is a new image, so smooth it if there is time.
+    // While the camera moves, every frame is a new image, so smooth it as far as there is time.
     // While it rests, the image gets smooth by itself.
-    const smooth = moved && this.smoothFrameTime <= SMOOTH_BUDGET;
+    const edgeRays = moved ? this.smoothing.next() : 0;
     const start = performance.now();
     if (now === null) this.history.pause();
     else this.history.start(now);
-    void this.raytracer.render(this.camera, smooth).then((time) => {
-      if (time) this.history.add(time);
+    void this.raytracer.render(this.camera, edgeRays).then((time) => {
+      if (!time) return;
+      this.history.add(time);
+      this.smoothing.add(time, edgeRays);
     });
-    if (smooth) {
+    if (!this.raytracer.isTimed) {
       void this.gpu.device.queue.onSubmittedWorkDone().then(() => {
-        this.smoothFrameTime = performance.now() - start;
+        this.smoothing.addTotal(performance.now() - start, edgeRays);
       });
     }
     // It is blurred where tiles are missing, so don't mix it with the next ones.
@@ -384,11 +380,11 @@ export class Viewport {
   }
 
   private collectStats(): Stats {
-    const { canvas, history, raytracer, smoothFrameTime } = this;
+    const { canvas, history, raytracer, smoothing } = this;
     return {
       ...{ width: canvas.width, height: canvas.height, samples: raytracer.samples },
       ...{ frameRate: history.rate, frames: history.frames, frameTime: history.average },
-      smoothing: { time: smoothFrameTime, isUsed: smoothFrameTime <= SMOOTH_BUDGET },
+      edgeRays: smoothing.edgeRays,
       ...{ gpuMemory: raytracer.memory, imageBytes: raytracer.imageBytes },
       pageBytes: pageMemoryInUse(),
     };

@@ -390,6 +390,7 @@ test("tells how fast it draws and what takes memory", async ({ page }) => {
   await settle(page);
   await expect(fact(page, "Rays per pixel")).toHaveText("32");
   await expect(fact(page, "Image")).toHaveText("1000 × 700");
+  await expect(fact(page, "Rays at edges")).toHaveText(/^[1-5] of 5$/);
   const image = statistics(page).getByRole("row", { name: /^Image/ });
   await expect(image).toContainText("11.2 MB");
 

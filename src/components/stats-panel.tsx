@@ -3,6 +3,7 @@ import { useSyncExternalStore, type ReactNode } from "react";
 import type { Layout } from "@/viewer/layout";
 import type { LooseMemory } from "@/viewer/memory";
 import type { Stats, View, Viewport } from "@/viewer/viewport";
+import { MOST_EDGE_RAYS } from "@/viewer/smoothing";
 
 import { formatBytes, formatCount, formatLength, formatTime } from "./format";
 import { FrameChart } from "./frame-chart";
@@ -42,7 +43,7 @@ function Sections({ viewport, view }: { viewport: Viewport; view: View }) {
 }
 
 function Performance({ view, stats, gpuName }: { view: View; stats: Stats; gpuName: string }) {
-  const { frameRate, frameTime, frames, smoothing, samples, width, height } = stats;
+  const { frameRate, frameTime, frames, edgeRays, samples, width, height } = stats;
   const { readTime, sortTime } = view;
   const total = frameTime && frameTime.trace + frameTime.shade + frameTime.show;
   return (
@@ -59,7 +60,11 @@ function Performance({ view, stats, gpuName }: { view: View; stats: Stats; gpuNa
             format={formatTime}
             parts={[
               ["Tracing", frameTime.trace, "Finds out what each ray hits"],
-              ["Coloring", frameTime.shade, "Smoothed frames trace more rays at edges here"],
+              [
+                "Coloring",
+                frameTime.shade,
+                "While the camera moves, this traces more rays at edges",
+              ],
               ["Showing", frameTime.show, "Copies the image to the canvas"],
             ]}
           />
@@ -79,12 +84,12 @@ function Performance({ view, stats, gpuName }: { view: View; stats: Stats; gpuNa
         <Fact name="Rays per pixel" hint="Each frame adds one while the camera rests">
           {samples}
         </Fact>
-        {smoothing.time > 0 && (
-          <Fact name="Smoothed frame" hint="Used while the camera moves, if there is time">
-            {formatTime(smoothing.time)}
-            {smoothing.isUsed ? "" : ", too slow"}
-          </Fact>
-        )}
+        <Fact
+          name="Rays at edges"
+          hint="While the camera moves, as many as there is time for at 60 frames per second"
+        >
+          {1 + edgeRays} of {1 + MOST_EDGE_RAYS}
+        </Fact>
         {readTime !== null && (
           <Fact name="Opening the file" hint="Reads it, and sorts what is in it at the same time">
             {formatTime(readTime)}

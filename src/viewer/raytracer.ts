@@ -16,7 +16,7 @@ import { DesignSorter, storeCells, visibleMaps, type StoredLayout } from "./stor
 import { TileCache } from "./tile-cache";
 import { tilesInView, type Eye } from "./tiles-in-view";
 
-const CAMERA_BYTES = 80;
+const CAMERA_BYTES = 96;
 // Size of the WGSL struct `LooseLayer`, and where its list starts in `LooseLayers`.
 const LOOSE_LAYER_BYTES = 128;
 const LOOSE_LIST_OFFSET = 32;
@@ -31,10 +31,6 @@ const SMALLEST_BUFFER = 64;
 const MAP_SAMPLES = 8;
 /** The height of hidden layers, which no ray through a cell can reach. In grid units. */
 const OUT_OF_REACH = 1e9;
-/** Extra rays for pixels on an edge in smoothed frames. */
-const EDGE_RAYS = 4;
-/** How many samples a smoothed frame counts as. */
-const SMOOTHED_SAMPLES = 1 + EDGE_RAYS;
 // What takes turns on the GPU to draw a frame.
 const [TRACE, SHADE, SHOW] = [0, 1, 2];
 /** Per pixel, in the textures for hits and for the average. */
@@ -199,7 +195,7 @@ export class Raytracer {
     });
     // Mixes the new frame into the average, in proportion to the blend constant.
     const mix = { srcFactor: "constant", dstFactor: "one-minus-constant" } as const;
-    const createShadePipeline = (edgeRays: number) =>
+    const createShadePipeline = (isSmoothed: boolean) =>
       device.createRenderPipeline({
         layout: shadeLayout,
         vertex,
@@ -207,11 +203,11 @@ export class Raytracer {
           module: shader,
           entryPoint: "shadeMain",
           targets: [{ format: "rgba16float", blend: { color: mix, alpha: mix } }],
-          constants: { EDGE_RAYS: edgeRays },
+          constants: { IS_SMOOTHED: isSmoothed ? 1 : 0 },
         },
       });
-    this.smoothPipeline = createShadePipeline(EDGE_RAYS);
-    this.plainPipeline = createShadePipeline(0);
+    this.smoothPipeline = createShadePipeline(true);
+    this.plainPipeline = createShadePipeline(false);
     this.showPipeline = device.createRenderPipeline({
       layout: "auto",
       vertex,
@@ -223,6 +219,11 @@ export class Raytracer {
       usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
     });
     this.cameraGroup = this.createGroup(cameraLayout, [this.cameraBuffer]);
+  }
+
+  /** Whether `render` can tell how long a frame takes. */
+  get isTimed(): boolean {
+    return this.timer !== null;
   }
 
   /** Whether there is a layout to draw and an image to draw them into. */
@@ -375,32 +376,24 @@ export class Raytracer {
    * Draws a frame. Until the next `restart`, every frame refines the image by adding one ray
    * per pixel, each through a slightly different point.
    *
-   * A smoothed frame adds more rays to pixels on an edge. That can take several times as
-   * long, but looks better while the camera moves and there is no time to refine.
+   * Pixels on an edge can get up to `MOST_EDGE_RAYS` more. That can take several times as long,
+   * but looks better while the camera moves and there is no time to refine.
    *
    * Returns how long the frame takes, or null if that isn't measured.
    */
-  async render(camera: PerspectiveCamera, smooth: boolean): Promise<FrameTime | null> {
-    const samples = smooth ? SMOOTHED_SAMPLES : 1;
+  async render(camera: PerspectiveCamera, edgeRays: number): Promise<FrameTime | null> {
+    const samples = 1 + edgeRays;
     const timer = this.timer?.start() ?? null;
-    this.draw(camera, smooth, this.sampleCount, samples / (this.sampleCount + samples), timer);
+    this.draw(camera, edgeRays, this.sampleCount, samples / (this.sampleCount + samples), timer);
     this.sampleCount += samples;
     const times = await timer?.read();
     return times ? { trace: times[TRACE], shade: times[SHADE], show: times[SHOW] } : null;
   }
 
-  /** Measures how long the first smoothed frame of a new image takes, in ms. Shows nothing. */
-  async timeSmoothing(camera: PerspectiveCamera): Promise<number> {
-    const start = performance.now();
-    this.draw(camera, true, 0, 0, null);
-    await this.device.queue.onSubmittedWorkDone();
-    return performance.now() - start;
-  }
-
   /** Adds a frame to the image that has the given samples already. It gets `share` of it. */
   private draw(
     camera: PerspectiveCamera,
-    smooth: boolean,
+    edgeRays: number,
     samples: number,
     share: number,
     timer: ReturnType<GpuTimer["start"]>,
@@ -408,7 +401,7 @@ export class Raytracer {
     const { scene, visible, image } = this;
     if (!scene || !visible || !image) return;
     const { shapes } = this.upload(scene.stored.layout.library);
-    this.writeCamera(camera, scene, samples);
+    this.writeCamera(camera, scene, samples, edgeRays);
     const encoder = this.device.createCommandEncoder();
     const setGroups = (pass: GPUComputePassEncoder | GPURenderPassEncoder, hits: GPUBindGroup) =>
       [this.cameraGroup, shapes, visible.group, hits].forEach((group, index) =>
@@ -428,7 +421,7 @@ export class Raytracer {
       colorAttachments: [{ view: image.average, loadOp: "load", storeOp: "store" }],
       timestampWrites: timer?.pass(SHADE),
     });
-    shade.setPipeline(smooth ? this.smoothPipeline : this.plainPipeline);
+    shade.setPipeline(edgeRays > 0 ? this.smoothPipeline : this.plainPipeline);
     setGroups(shade, image.readHits);
     shade.setBlendConstant([share, share, share, share]);
     shade.draw(3);
@@ -578,7 +571,12 @@ export class Raytracer {
   }
 
   /** Writes the shader's `Camera` struct. */
-  private writeCamera(camera: PerspectiveCamera, scene: Scene, samples: number) {
+  private writeCamera(
+    camera: PerspectiveCamera,
+    scene: Scene,
+    samples: number,
+    edgeRays: number,
+  ): void {
     const { nmPerUnit, tech } = scene.stored.layout.library;
     const { position, right, up, forward } = this.eyeOf(camera, scene);
     const site = Math.floor(position.x / tech.site.width);
@@ -593,7 +591,7 @@ export class Raytracer {
     // The first ray goes through the center of the pixel, and the next ones spread out evenly.
     const offset = [0.7548777, 0.5698403].map((step) => (0.5 + samples * step) % 1);
     data.set([...offset, (2 * up.length()) / this.canvas.height], 16);
-    new Uint32Array(data.buffer)[19] = samples;
+    new Uint32Array(data.buffer).set([samples, edgeRays], 19);
     this.device.queue.writeBuffer(this.cameraBuffer, 0, data);
   }
 }
