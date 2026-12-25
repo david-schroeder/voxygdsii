@@ -40,7 +40,9 @@ To launch the app and look at it, use the `run-viewer` skill.
   - `cell-cover.ts` finds shapes that cells hide, like the lowest power rails.
   - `sorter.ts` sorts cells and batches on the GPU, merges wires and marks where there is anything.
     `sorter.wgsl.ts` has the shaders.
-  - `stored-layout.ts` keeps what has been sorted in the page's memory.
+  - `stored-layout.ts` keeps what has been sorted in the page's memory. While a design is loading, its
+    `snapshot` has the layers that are done.
+  - `previews.ts` decides how often to show such a snapshot.
   - `tile-cache.ts` copies tiles to the GPU and drops them again. `tiles-in-view.ts` finds out which
     ones the camera needs.
   - `coverage.ts` draws maps of how much of each layer is covered, for distant views.
@@ -256,6 +258,13 @@ To launch the app and look at it, use the `run-viewer` skill.
 - **Every shape is a box.** Only rectangles are stored, in grid units. Heights belong to the layer.
 - **Compile shaders in the background.** Compiling one after the other held up the first image by a second.
   What is needed later, like for a selected net, is compiled after the first image.
+- **Designs show up layer by layer** if loading takes longer than 0.4 s: first the standard cells, and
+  then each layer once all of it is packed and has its map. So previews are as sharp as the finished
+  image, and only layers are missing. The last image stays until the next one has all of its tiles.
+  Previews only have a few rays per pixel and little GPU memory, because the GPU is still sorting.
+  `aria-busy` stays "true" until nothing is missing.
+- **Finish each layer as soon as its last batch is there.** Copying the maps of all layers at the end took
+  half a second.
 - **Draw on demand.** Call `requestRender()` after a visible change. It starts a new image. Don't add
   a permanent loop. The canvas has `aria-busy="false"` once the image is finished.
 - **The world is Z-up.** Layouts lie in the XY plane and layers stack along +Z.

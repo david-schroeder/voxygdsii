@@ -8,9 +8,15 @@ import { Clicks } from "./clicks";
 import { FrameHistory, type FrameTime } from "./frame-history";
 import { acquireGpu, type Gpu } from "./gpu";
 import { randomRows, singleCell, type Layout } from "./layout";
-import { DesignLoader, type LoadedDesign } from "./load-design";
+import {
+  DesignLoader,
+  type LoadedDesign,
+  type OnProgress,
+  type PartialDesign,
+} from "./load-design";
 import { loadCellLibrary } from "./load-library";
 import { pageMemoryInUse, pageMemoryOf, type GpuMemory, type PageMemory } from "./memory";
+import { Previews } from "./previews";
 import { Raytracer } from "./raytracer";
 import { OLD_FRAMES } from "./raytracer.wgsl";
 import { nameBuffers } from "./shape-names";
@@ -24,6 +30,8 @@ const RANDOM_ROWS = 10;
 const RANDOM_CELLS_PER_ROW = 10;
 /** While the camera rests, frames refine the image until it has this many rays per pixel. */
 const REFINED_SAMPLES = 32;
+/** The same while a layout is loading. The GPU has to sort the rest. */
+const PREVIEW_SAMPLES = 4;
 /** The search for large nets takes so long at once, in ms: while frames are drawn, and between them. */
 const SEARCH_TIME = { drawing: 4, resting: 12 };
 /** Statistics change at most once in this many ms, because showing them takes time, too. */
@@ -42,12 +50,23 @@ const HOME_DIRECTION = new Vector3(2.4, -3.2, 2.2).normalize();
 export type Content =
   { kind: "design" | "cell"; name: string } | { kind: "random" } | { kind: "file"; file: File };
 
+/** A layout, and where it comes from. */
+interface Shown extends Omit<LoadedDesign, "readTime"> {
+  content: Content;
+  /** Null if it doesn't come from a file, or isn't complete. */
+  readTime: number | null;
+}
+
+const NONE: ReadonlySet<number> = new Set();
+
 /** What the viewport is showing. */
 export interface View {
   /** The one that the layout is made with. For a file, that can be another one than asked for. */
   pdk: Pdk;
   content: Content;
   layout: Layout;
+  /** Whether nothing is missing. While a design is loading, there can be only some of it. */
+  isComplete: boolean;
   /** Layers that aren't drawn, as indices into `Tech.layers`. */
   hidden: ReadonlySet<number>;
   /** What the layout takes in the page's memory. */
@@ -101,6 +120,17 @@ export class Viewport {
   private readonly controls: OrbitControls;
   private readonly resizeObserver: ResizeObserver;
   private latestRequest = 0;
+  /** The request that is shown. */
+  private shownRequest = 0;
+  /** Whether all of it is there. */
+  private isComplete = true;
+  /** What was shown last with nothing missing. */
+  private complete: Shown | null = null;
+  /** Whether there is more to show of the same layout, but no image with it yet. */
+  private isUpdate = false;
+  /** Where the camera has been put, and the center of the layout, both in nm. */
+  private readonly home = new Vector3();
+  private readonly center = new Vector3();
   /** The cells of the user's own file while it is shown. */
   private fileLibrary: CellLibrary | null = null;
   private frame = 0;
@@ -210,44 +240,88 @@ export class Viewport {
   }
 
   /**
-   * Shows a design or cells. Returns null if the viewport was closed or asked for something
-   * else in the meantime. If something goes wrong, it keeps showing what it did before.
+   * Shows a design or cells. Returns null if the viewport was closed or asked for something else in the
+   * meantime. If that takes a while, it shows what there is so far, and calls `onView` with it. If
+   * something goes wrong, it goes back to what it did before, and calls `onView` with that.
    */
-  async show(chosenPdk: Pdk, content: Content): Promise<View | null> {
+  async show(
+    chosenPdk: Pdk,
+    content: Content,
+    onView: (view: View | null) => void = () => {},
+  ): Promise<View | null> {
     const request = ++this.latestRequest;
     const isOutdated = () => this.stopped || this.latestRequest !== request;
-    const loaded = await this.load(chosenPdk, content).catch((error: unknown) => {
+    const previews = new Previews<PartialDesign>(async ({ pdk, snapshot }) => {
+      const stored = await snapshot();
+      if (!stored || isOutdated()) return;
+      const partial = { pdk, content, stored, readTime: null, named: Promise.resolve() };
+      const view = await this.display(request, partial, false);
+      if (view) onView(view);
+    });
+    const before = this.complete;
+    try {
+      const design = await this.load(chosenPdk, content, (partial) => previews.add(partial));
+      await previews.end();
+      if (isOutdated()) return null;
+      const complete = { ...design, content };
+      const view = await this.display(request, complete, true);
+      if (view) this.complete = complete;
+      return view;
+    } catch (error: unknown) {
       // Closing the viewport interrupts whatever the GPU is doing.
       if (this.stopped) return null;
+      await previews.end();
+      if (this.shownRequest === request && !isOutdated()) {
+        onView(before && (await this.display(++this.latestRequest, before, true)));
+      }
       throw error;
-    });
-    if (!loaded) return null;
-    if (isOutdated()) return null;
-    const { pdk, stored, readTime, named } = loaded;
+    }
+  }
+
+  /** Shows a layout, or some of it if it isn't complete. Returns null if there is a new request. */
+  private async display(request: number, shown: Shown, isComplete: boolean): Promise<View | null> {
+    const { pdk, content, stored, readTime, named } = shown;
     const { layout, sortTime } = stored;
-    const hidden = this.hiddenLayers.get(pdk) ?? new Set();
-    this.select(null);
-    this.finder = null;
-    await this.raytracer.show(stored, hidden);
-    if (isOutdated()) return null;
+    const isNew = this.shownRequest !== request;
+    if (isNew) {
+      this.select(null);
+      this.finder = null;
+    }
+    const hiddenBefore = this.hiddenOf(pdk);
+    await this.raytracer.show(stored, hiddenBefore, !isComplete);
+    if (this.stopped || this.latestRequest !== request) return null;
+    // The user can hide layers in the meantime.
+    const hidden = this.hiddenOf(pdk);
+    if (hidden !== hiddenBefore) this.raytracer.hide(hidden);
     this.pdk = pdk;
-    this.finder = new ShapeFinder(stored);
-    this.nameBytes = 0;
-    void this.findNets(this.finder, named);
+    this.shownRequest = request;
+    this.isComplete = isComplete;
+    this.isUpdate = !isNew;
+    if (isComplete) {
+      this.finder = new ShapeFinder(stored);
+      this.nameBytes = 0;
+      void this.findNets(this.finder, named);
+    }
     // Every file brings its own cells, so don't let them pile up.
     if (this.fileLibrary && this.fileLibrary !== layout.library) {
       this.raytracer.forget(this.fileLibrary);
     }
     this.fileLibrary = content.kind === "file" ? layout.library : null;
-    this.frameLayout(layout);
-    this.history.clear();
+    if (isNew) {
+      this.frameLayout(layout);
+      this.history.clear();
+    } else this.keepView(layout);
     this.updateStats();
     this.requestRender();
     return {
-      ...{ pdk, content, layout, hidden, readTime, sortTime },
+      ...{ pdk, content, layout, hidden, readTime, sortTime, isComplete },
       memory: pageMemoryOf(stored),
       tileCount: tileCountOf(stored),
     };
+  }
+
+  private hiddenOf(pdk: Pdk): ReadonlySet<number> {
+    return this.hiddenLayers.get(pdk) ?? NONE;
   }
 
   /** The names of all cells of a PDK. Designs bring their own cells, so they don't wait for this. */
@@ -258,14 +332,16 @@ export class Viewport {
   private async load(
     pdk: Pdk,
     content: Content,
-  ): Promise<Omit<LoadedDesign, "readTime"> & { readTime: number | null }> {
+    onProgress: OnProgress,
+  ): Promise<Omit<Shown, "content">> {
     if (content.kind === "file") {
-      return this.loader.loadFile(content.file, [pdk, ...PDKS.filter((other) => other !== pdk)]);
+      const others = PDKS.filter((other) => other !== pdk);
+      return this.loader.loadFile(content.file, [pdk, ...others], onProgress);
     }
     if (content.kind === "design") {
       const design = pdk.designs.find(({ name }) => name === content.name);
       if (!design) throw new Error(`${pdk.tech.name} has no design called ${content.name}`);
-      return this.loader.loadDesign(pdk, design);
+      return this.loader.loadDesign(pdk, design, onProgress);
     }
     const library = await loadCellLibrary(pdk);
     const layout =
@@ -332,8 +408,25 @@ export class Viewport {
     this.controls.target.set(0, 0, 0);
     this.controls.update();
     this.controls.saveState();
+    this.home.copy(this.camera.position);
+    this.center.copy(centerOf({ min, max }));
   }
 
+  /** Takes more of a layout that is loading, which can be larger or smaller than expected. */
+  private keepView(layout: Layout): void {
+    const { camera, controls } = this;
+    const target = controls.target.clone();
+    const position = camera.position.clone();
+    const isHome = position.equals(this.home) && target.length() === 0;
+    // The camera counts from the center.
+    const shift = this.center.clone().sub(centerOf(layout));
+    // This also sets how far the camera can go, and what to go back to.
+    this.frameLayout(layout);
+    if (isHome) return;
+    controls.target.copy(target.add(shift));
+    camera.position.copy(position.add(shift));
+    controls.update();
+  }
   /** How far the camera has to be from the center of a box to see all of it. */
   private distanceToSee(min: number[], max: number[]): number {
     const right = this.camera.up.clone().cross(HOME_DIRECTION).normalize();
@@ -416,7 +509,7 @@ export class Viewport {
       .toArray()
       .map((nm, axis) => (nm + (min[axis] + max[axis]) / 2) / library.nmPerUnit);
     const line: SightLine = { origin: origin as Point, direction: direction.toArray() };
-    this.select(finder.findOn(line, this.hiddenLayers.get(pdk) ?? new Set()));
+    this.select(finder.findOn(line, this.hiddenOf(pdk)));
   };
 
   /** Highlights what is selected, with its net, except for hidden layers. */
@@ -470,21 +563,22 @@ export class Viewport {
     this.controls.update();
     const isMoving = this.hasMoved();
 
-    if (!isMoving && this.raytracer.samples >= REFINED_SAMPLES) {
-      this.canvas.ariaBusy = "false";
+    const mostSamples = this.isComplete ? REFINED_SAMPLES : PREVIEW_SAMPLES;
+    if (!isMoving && this.raytracer.samples >= mostSamples) {
+      if (this.isComplete) this.canvas.ariaBusy = "false";
       this.history.pause();
       this.updateStats();
       return;
     }
 
     const hasTiles = this.raytracer.loadTiles(this.camera, isMoving);
-    if (!hasTiles && !isMoving && this.raytracer.hasImage) {
+    if (!hasTiles && !isMoving && (this.raytracer.hasImage || this.isUpdate)) {
       // The next frame refines the image with shapes that are still missing. Until they are all
-      // there, keep the image as it is.
+      // there, keep the image as it is. This also goes for the one with less of the same layout.
       this.requestFrame();
       return;
     }
-
+    this.isUpdate = false;
     const start = performance.now();
     if (now === null) this.history.pause();
     else this.history.start(now);
@@ -536,6 +630,10 @@ export class Viewport {
     cancelAnimationFrame(this.frame);
     this.resizeObserver.disconnect();
   }
+}
+
+function centerOf({ min, max }: Pick<Layout, "min" | "max">): Vector3 {
+  return new Vector3(...min).add(new Vector3(...max)).multiplyScalar(0.5);
 }
 
 function tileCountOf({ loose, macros }: StoredLayout): number {

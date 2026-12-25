@@ -69,6 +69,8 @@ const IMAGE_PIXEL_BYTES = 4 * (1 + OLD_FRAMES) + 16;
  * more than a view needs even in large designs, because distant shapes are only on maps.
  */
 const TILE_MEMORY = 1e9;
+/** The same while a layout is loading. */
+const PREVIEW_MEMORY = 250e6;
 /** How many bytes of tiles to load per frame. More would make frames late. */
 const TILES_PER_FRAME = 16e6;
 /** Rays that are up to so many times wider or narrower can use both of two maps, or shapes. */
@@ -422,12 +424,21 @@ export class Raytracer {
    * Chooses the layout to draw, and frees the one before. In the camera's space, lengths are
    * in nm and the layout is centered on the origin. There is nothing to draw until it is done.
    */
-  async show(stored: StoredLayout, hidden: ReadonlySet<number> = new Set()): Promise<void> {
+  async show(
+    stored: StoredLayout,
+    hidden: ReadonlySet<number> = new Set(),
+    isPreview = false,
+  ): Promise<void> {
     const request = ++this.latestShow;
     // Both may not fit into the memory at once.
     this.freeScene();
     const [tiles, tracePipeline, pipelines] = await Promise.all([
-      TileCache.create(this.device, stored, this.tileMemory),
+      TileCache.create(
+        this.device,
+        stored,
+        // The rest is still being sorted, and needs memory for that.
+        isPreview ? Math.min(PREVIEW_MEMORY, this.tileMemory) : this.tileMemory,
+      ),
       this.tracePipelineFor(stored.macros.length > 0, false),
       this.compiled,
     ]);

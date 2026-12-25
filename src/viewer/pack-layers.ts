@@ -28,7 +28,8 @@ const CLIP_COST = 2;
 
 /** Takes a batch of the job with the given index. More only follow once it is done with some. */
 export type TakeBatch = (job: number, batch: LayerBatch) => Promise<void>;
-
+/** Learns that a job is done. It has taken all of its batches before, but may not be done with them. */
+export type TakeLayer = (job: number, packed: PackedLayer) => void;
 /** A layer to pack, or a part of it. */
 interface Task {
   index: number;
@@ -43,19 +44,26 @@ interface Task {
  * Packs all layers, several at a time if there are many shapes. Takes the shapes away from the
  * jobs, so that they don't take memory any longer than needed.
  */
-export async function packLayers(jobs: LayerJob[], take: TakeBatch): Promise<PackedLayer[]> {
+export async function packLayers(
+  jobs: LayerJob[],
+  take: TakeBatch,
+  finishLayer: TakeLayer = () => {},
+): Promise<PackedLayer[]> {
   const total = jobs.reduce((sum, job) => sum + countShapes(job), 0);
-  const packed: PackedPart[][] = jobs.map(() => []);
+  const layers: PackedLayer[] = [];
   if (total < MIN_SHAPES) {
     for (const [index, job] of jobs.entries()) {
       const packer = packLayer(job);
       let next = packer.next();
       for (; !next.done; next = packer.next()) await take(index, next.value);
-      packed[index].push(next.value);
+      layers[index] = next.value;
+      finishLayer(index, next.value);
     }
-    return packed.map((parts) => joinParts(parts));
+    return layers;
   }
 
+  const packed: PackedPart[][] = jobs.map(() => []);
+  const partCounts = jobs.map(() => 1);
   const slantedCounts = jobs.map(() => 0);
   // Leaves something for the page and for reading the file.
   const count = Math.min(Math.max(navigator.hardwareConcurrency - 2, 2), MOST_WORKERS);
@@ -71,7 +79,13 @@ export async function packLayers(jobs: LayerJob[], take: TakeBatch): Promise<Pac
   let isSplitting = true;
   await new Promise<void>((resolve, reject) => {
     const work = async (worker: LayerWorker, task: Task) => {
-      packed[task.index].push(await worker.pack(task));
+      const { index } = task;
+      const parts = packed[index];
+      parts.push(await worker.pack(task));
+      if (parts.length === partCounts[index]) {
+        layers[index] = joinParts(parts, slantedCounts[index]);
+        finishLayer(index, layers[index]);
+      }
       idle.push(worker);
       startNext();
     };
@@ -88,6 +102,7 @@ export async function packLayers(jobs: LayerJob[], take: TakeBatch): Promise<Pac
         const split = splitLayer(job);
         if (split) {
           slantedCounts[index] = split.slantedCount;
+          partCounts[index] = split.parts.length;
           // The parts have all that is needed.
           letGo(job);
           add(...tasksOf(index, split));
@@ -110,7 +125,7 @@ export async function packLayers(jobs: LayerJob[], take: TakeBatch): Promise<Pac
     splitAll(indices.filter(isLarge)).catch(reject);
   });
   await Promise.all(workers.map((worker) => worker.finish()));
-  return packed.map((parts, index) => joinParts(parts, slantedCounts[index]));
+  return layers;
 }
 
 function costOf(job: LayerJob): number {

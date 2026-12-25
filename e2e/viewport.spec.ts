@@ -10,6 +10,8 @@ declare global {
   interface Window {
     gpuWork: { libraryBuffers: number; submits: number };
     savedFrame: ImageData;
+    isSlow: boolean;
+    isBroken?: boolean;
   }
 }
 
@@ -523,6 +525,84 @@ test("opens designs with millions of shapes, which several workers read", async 
   await page.getByLabel("GDSII file").setInputFiles({ name: "vias.gds", mimeType: "", buffer });
   await expect(fact(page, "Shapes outside cells")).toHaveText("5,600,000");
   expect((await settledCell(page)).area).toBeGreaterThan(10_000);
+});
+
+test("shows what is there while a design loads, and goes back if that fails", async ({ page }) => {
+  await warmUpGpu(page);
+  await captureFrames(page);
+  // Makes reading designs slow, layer by layer. Broken ones fail at the end.
+  await page.addInitScript(() => {
+    window.isSlow = false;
+    const onMessage = Object.getOwnPropertyDescriptor(Worker.prototype, "onmessage")!;
+    Object.defineProperty(Worker.prototype, "onmessage", {
+      set(this: Worker, handler: (event: MessageEvent) => void) {
+        let before = Promise.resolve();
+        onMessage.set!.call(this, (event: MessageEvent) => {
+          const { kind } = event.data as { kind: string };
+          const delay = window.isSlow && ["layer", "layout"].includes(kind) ? 700 : 0;
+          const isBroken = window.isBroken && kind === "layout";
+          const data = isBroken ? { kind: "error", error: "It broke" } : event.data;
+          before = before
+            .then(() => new Promise((resolve) => setTimeout(resolve, delay)))
+            .then(() => handler(new MessageEvent("message", { data })));
+        });
+      },
+    });
+  });
+  await page.goto("/");
+  await settle(page);
+  const plates = [30, 40, 50].map((layer, i) => rect(layer, 0, i * 9000, 40_000, i * 9000 + 8000));
+  // The small one is only there because it makes the extent larger than what is on the other layers.
+  const design = gdsFile({ plates: [...plates, rect(60, -20_000, 0, -19_000, 1000)] });
+  const open = async (name: string, isSlow: boolean) => {
+    await page.evaluate((isSlow) => void (window.isSlow = isSlow), isSlow);
+    const file = { name, mimeType: "", buffer: Buffer.from(design) };
+    await page.getByLabel("GDSII file").setInputFiles(file);
+  };
+  const shapes = fact(page, "Shapes outside cells");
+  const status = page.getByRole("status");
+  const chosen = page.getByLabel("Layout").locator("option:checked");
+  const save = () =>
+    page.evaluate(async () => {
+      window.savedFrame = await window.readFrame();
+    });
+
+  await open("fast.gds", false);
+  await expect(chosen).toHaveText("fast.gds");
+  await settle(page);
+  await save();
+
+  await open("slow.gds", true);
+  await expect(shapes).toHaveText("1");
+  await expect(chosen).toHaveText("slow.gds");
+  await expect(status).toHaveText("Loading slow.gds…");
+  await expect(page.getByLabel("3D viewport")).toHaveAttribute("aria-busy", "true");
+  // Meanwhile, the camera can move and layers can be hidden.
+  await drag(page, "left", 120, 40);
+  const m5 = page.getByRole("checkbox", { name: "M5", exact: true });
+  await m5.uncheck();
+  await expect(shapes).toHaveText("2");
+  await expect(shapes).toHaveText("4");
+  await expect(status).toHaveCount(0);
+  await settle(page);
+  await expect(m5).not.toBeChecked();
+  expect(await differenceFromSaved(page)).toBeGreaterThan(1);
+  await m5.check();
+  await settle(page);
+  // Only the camera is different.
+  expect(await differenceFromSaved(page)).toBeGreaterThan(1);
+  await page.getByRole("button", { name: "Reset view" }).click();
+  await settle(page);
+  expect(await differenceFromSaved(page)).toBeLessThan(0.01);
+
+  await page.evaluate(() => void (window.isBroken = true));
+  await open("broken.gds", true);
+  await expect(chosen).toHaveText("broken.gds");
+  await expect(page.getByRole("alert").filter({ hasText: "It broke" })).toBeVisible();
+  await expect(chosen).toHaveText("slow.gds");
+  await expect(shapes).toHaveText("4");
+  await settle(page);
+  expect(await differenceFromSaved(page)).toBeLessThan(0.01);
 });
 
 test("reads large files in several parts, with the names in them", async ({ page }) => {

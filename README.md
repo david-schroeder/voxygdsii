@@ -35,8 +35,8 @@ in that browser. The snap version of Chromium needs them on Wayland too, or it f
 
 Choose _Open GDSII file…_ or drop a file on the page. It can be gzipped, and it stays on your
 computer. The viewer finds out by itself which PDK the file is made with. If the file has several cells
-that are in no other, it shows the largest.
-
+that are in no other, it shows the largest. Large designs show up layer by layer while they load, and
+you can already move around.
 The whole design has to fit into the browser's memory, but not into the GPU's. The GPU only gets the
 shapes near the camera. Moving on can look blurred for a moment, until those there are loaded.
 Large cells that repeat, like SRAMs, are only stored once.

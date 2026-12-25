@@ -132,6 +132,15 @@ export class LayoutBuilder {
   /** Takes the layers of what is outside the cells, in any order. */
   finish(looseLayers: LooseLayer[] = [], macros: Macro[] = []): Layout {
     if (this.cells.length + looseLayers.length === 0) throw new Error("There is nothing to show");
+    return this.build(looseLayers, macros);
+  }
+
+  /** The cells so far, without anything else. */
+  start(): Layout {
+    return this.build([], []);
+  }
+
+  private build(looseLayers: LooseLayer[], macros: Macro[]): Layout {
     const { library, low, high } = this;
     const { layers } = library.tech;
     const loose = looseLayers.toSorted((a, b) => layers[a.layer].bottom - layers[b.layer].bottom);

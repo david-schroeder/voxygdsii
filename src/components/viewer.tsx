@@ -74,12 +74,16 @@ export function Viewer({ designs }: Props) {
   }, []);
 
   useEffect(() => {
-    viewport?.show(selection.pdk, selection.content).then(
+    // While a design is loading, there can be several views with more and more of it.
+    const take = (shown: View | null) => {
+      setView(shown);
+      if (shown?.content.kind === "file") {
+        setOpened({ pdk: shown.pdk, file: shown.content.file });
+      }
+    };
+    viewport?.show(selection.pdk, selection.content, take).then(
       (shown) => {
-        if (!shown) return;
-        setView(shown);
-        const { pdk, content } = shown;
-        if (content.kind === "file") setOpened({ pdk, file: content.file });
+        if (shown) take(shown);
       },
       (reason: unknown) => setFailure({ selection, message: messageOf(reason) }),
     );
@@ -103,7 +107,7 @@ export function Viewer({ designs }: Props) {
   }, [viewport, shownPdk]);
 
   const problem = failure?.selection === selection ? failure.message : null;
-  const isLoading = !problem && view?.content !== selection.content;
+  const isLoading = !problem && !(view?.content === selection.content && view.isComplete);
   const openFile = (file: File) =>
     setSelection({ pdk: view?.pdk ?? selection.pdk, content: { kind: "file", file } });
 

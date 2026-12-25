@@ -12,9 +12,9 @@ import {
   joinStats,
   unionOf,
   type Extent,
-  type LayerGrid,
   type ShapeBatch,
   type ShapeStats,
+  type LooseLayer,
 } from "./loose-layers";
 import {
   boxOfCopy,
@@ -54,6 +54,12 @@ export interface SortedDesign {
   jobs: LayerJob[];
   /** Large cells with several copies. What they have isn't in the jobs of the design. */
   macros: SortedMacro[];
+  /** The standard cells, before anything else. There may be none. */
+  start: Layout;
+  /** Describes the macros once they are packed. */
+  describeMacros: (inMacros: PackedLayer[][]) => Macro[];
+  /** Describes a layer of the design, with what all macros have on it. They have to be packed before. */
+  describe: (own: PackedLayer, inMacros: PackedLayer[][]) => LooseLayer | null;
   /** Makes a layout of the packed layers, which have to be in the same order as the jobs. */
   finish: (layers: PackedLayer[], inMacros: PackedLayer[][]) => Layout;
   /** What the file calls nets and instances. Null if it doesn't. */
@@ -189,38 +195,44 @@ export function sortDesign(gds: GdsFile, tech: Tech): SortedDesign {
   countSkipped(design, 1);
   for (const macro of used) countSkipped(macro, countPlaces(macro.placed));
 
-  const finish: SortedDesign["finish"] = (layers, inMacros) => {
-    const found = new Map<number, { grid: LayerGrid; stats: ShapeStats[] }>();
-    const add = ({ grid, stats, slantedCount }: PackedLayer, copies: number) => {
-      const { layer } = grid;
-      if (slantedCount > 0) builder.skipShapes(layer, slantedCount * copies);
-      if (!found.has(layer)) found.set(layer, { grid, stats: [] });
-      found.get(layer)!.stats.push(stats);
-    };
-    layers.forEach((packed) => add(packed, 1));
+  /** Puts together what the design and the copies of all macros have on a layer. */
+  const joinLayer = (layer: number, own: PackedLayer | undefined, inMacros: PackedLayer[][]) => {
+    const parts = own ? [own] : [];
+    let slantedCount = own?.slantedCount ?? 0;
+    let grid = own?.grid;
     for (const [i, { copies }] of used.entries()) {
-      for (const packed of inMacros[i]) {
-        const { layer, binBits } = packed.grid;
-        // The tracks of the design are in other places than those of the macro.
-        const empty = { library, layer, origin, binBits, cells: null, drawings: [] };
-        const { grid } = found.get(layer) ?? { grid: gridOf(empty) };
-        const stats = statsOfCopies(packed.stats, copies);
-        add({ ...packed, grid, stats }, copies.length / COPY_NUMBERS);
-      }
+      const packed = inMacros[i].find(({ grid }) => grid.layer === layer);
+      if (!packed) continue;
+      const { binBits } = packed.grid;
+      // The tracks of the design are in other places than those of the macro.
+      grid ??= gridOf({ library, layer, origin, binBits, cells: null, drawings: [] });
+      parts.push({ ...packed, stats: statsOfCopies(packed.stats, copies) });
+      slantedCount += packed.slantedCount * (copies.length / COPY_NUMBERS);
     }
-    const described = [...found.values()].flatMap(({ grid, stats }) => {
-      const joined = joinStats(stats);
-      builder.hiddenCount += joined.hiddenCount;
-      return describeLayer(grid, joined) ?? [];
-    });
-    const finished = used.map(({ name, corner, extent, copies }, i) => {
+    return { grid: grid!, slantedCount, stats: joinStats(parts.map(({ stats }) => stats)) };
+  };
+  const describe: SortedDesign["describe"] = (own, inMacros) => {
+    const { grid, stats } = joinLayer(own.grid.layer, own, inMacros);
+    return describeLayer(grid, stats);
+  };
+  const describeMacros: SortedDesign["describeMacros"] = (inMacros) =>
+    used.map(({ name, corner, extent, copies }, i) => {
       const own = inMacros[i].filter(({ stats }) => stats.count > 0);
       return { name, corner, extent, copies, layers: own.map(({ grid }) => grid) };
     });
-    return builder.finish(described, finished);
+  const finish: SortedDesign["finish"] = (layers, inMacros) => {
+    const packed = new Map(layers.map((own) => [own.grid.layer, own]));
+    const all = new Set([...layers, ...inMacros.flat()].map(({ grid }) => grid.layer));
+    const described = [...all].flatMap((layer) => {
+      const { grid, stats, slantedCount } = joinLayer(layer, packed.get(layer), inMacros);
+      if (slantedCount > 0) builder.skipShapes(layer, slantedCount);
+      builder.hiddenCount += stats.hiddenCount;
+      return describeLayer(grid, stats) ?? [];
+    });
+    return builder.finish(described, describeMacros(inMacros));
   };
   return {
-    ...{ jobs, finish, names: collected },
+    ...{ jobs, start: builder.start(), describe, describeMacros, finish, names: collected },
     macros: used.map(({ name, corner, extent, copies, jobs }) => ({
       ...{ name, corner, extent, copies, jobs },
     })),

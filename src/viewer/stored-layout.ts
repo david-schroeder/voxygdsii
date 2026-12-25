@@ -3,8 +3,15 @@ import type { Tech } from "@/pdk/tech";
 import { mappedLayers, type CoverageMapper, type CoveragePlan, type StoredMap } from "./coverage";
 import type { DesignPlan } from "./design.worker";
 import type { Layout } from "./layout";
-import { tilesIn, type LayerGrid, type ShapeBatch, type TileArea } from "./loose-layers";
+import {
+  tilesIn,
+  type LayerGrid,
+  type LooseLayer,
+  type ShapeBatch,
+  type TileArea,
+} from "./loose-layers";
 import type { MacroStamps } from "./macro-stamps";
+import type { Macro } from "./macros";
 import type { LayerBatch } from "./pack-layer";
 import { binsPerTile, type SortedBatch, type SortedShapes, type Sorter } from "./sorter";
 
@@ -62,14 +69,25 @@ export async function storeCells(sorter: Sorter, layout: Layout): Promise<Stored
   };
 }
 
+/** A layer while it is being sorted. */
+interface OpenLayer {
+  tiles: StoredTiles;
+  map: ReturnType<CoverageMapper["start"]>;
+  /** Once all of its batches are there. */
+  stored: Promise<StoredLayer> | null;
+}
+
 /** Sorts a design on the GPU while it is being read, one batch of tiles after the other. */
 export class DesignSorter {
   private readonly tiles: TileArea;
   private readonly plan: CoveragePlan | null;
-  private readonly layers = new Map<
-    number,
-    { tiles: StoredTiles; map: ReturnType<CoverageMapper["start"]> }
-  >();
+  private readonly layers = new Map<number, OpenLayer>();
+  /** The layout without any layers. */
+  private cells: Promise<StoredLayout> | null = null;
+  /** As in `Layout.macros`, once they are sorted. */
+  private describedMacros: Macro[] = [];
+  /** The layers that are done, for `snapshot`. */
+  private readonly done: { described: LooseLayer; stored: StoredLayer }[] = [];
   private readonly macros: { tiles: TileArea; layers: Map<number, StoredTiles> }[];
   /** Draws macros on the maps of the design. */
   private readonly stamps: MacroStamps | null;
@@ -80,15 +98,64 @@ export class DesignSorter {
   constructor(
     private readonly sorter: Sorter,
     private readonly mapper: CoverageMapper,
-    { layers, extent, nmPerUnit, macros }: DesignPlan,
-    tech: Tech,
+    private readonly design: DesignPlan,
+    private readonly tech: Tech,
   ) {
+    const { layers, extent, nmPerUnit, macros } = design;
     this.queue = Promise.all([sorter.ready, mapper.ready]);
     this.tiles = tilesIn(extent ?? [0, 0, 1, 1]);
     this.plan = extent && mapper.plan(layers, extent, { tech, nmPerUnit });
     this.macros = macros.map(({ extent }) => ({ tiles: tilesIn(extent), layers: new Map() }));
     this.stamps =
       this.plan && macros.length > 0 ? mapper.stampMacros(this.plan, this.tiles, macros) : null;
+  }
+
+  /** Takes the cells of the layout. Everything else comes later. */
+  async addCells(layout: Layout): Promise<void> {
+    this.cells = this.queue.then(() => storeCells(this.sorter, layout));
+    this.queue = this.cells;
+    await this.cells;
+  }
+
+  /** Takes the description of all macros. All of their batches have to be added before. */
+  addMacros(macros: Macro[]): void {
+    this.describedMacros = macros;
+  }
+
+  /**
+   * Finishes a layer of the design. All of its batches have to be added before, and those of macros.
+   * `described` is null if there is nothing on it.
+   */
+  async finishLayer(layer: number, described: LooseLayer | null): Promise<void> {
+    const stored = await this.storeLayer(layer);
+    if (described) this.done.push({ described, stored });
+  }
+
+  /** All layers that are done, with the cells. Null if there is nothing to show yet. */
+  async snapshot(): Promise<StoredLayout | null> {
+    const cells = await this.cells;
+    if (!cells || cells.layout.cellCount + this.done.length === 0) return null;
+    const { layout } = cells;
+    const { layers } = this.tech;
+    const done = this.done.toSorted(
+      (a, b) => layers[a.described.layer].bottom - layers[b.described.layer].bottom,
+    );
+    const loose = done.map(({ described }) => described);
+    const { min, max } = this.extentWith(layout);
+    // The first layers only come after all macros. Without layers, there is nothing to draw in them.
+    const hasMacros = loose.length > 0 && this.describedMacros.length > 0;
+    return {
+      ...cells,
+      layout: {
+        ...{ ...layout, min, max, loose },
+        layers: new Set([...layout.layers, ...this.design.layers.map(({ layer }) => layer)]),
+        looseCount: loose.reduce((sum, { count }) => sum + count, 0),
+        macros: hasMacros ? this.describedMacros : [],
+      },
+      ...{ tiles: this.tiles, loose: done.map(({ stored }) => stored) },
+      macros: hasMacros ? this.macrosFor(loose) : [],
+      maps: loose.length > 0 ? this.plan : null,
+    };
   }
 
   /**
@@ -125,46 +192,77 @@ export class DesignSorter {
   free(): void {
     const free = () => {
       this.stamps?.free();
-      for (const { map } of this.layers.values()) {
-        [map.coarser, map.data].forEach((buffer) => buffer.destroy());
+      for (const { map, stored } of this.layers.values()) {
+        if (!stored) [map.coarser, map.data].forEach((buffer) => buffer.destroy());
       }
     };
     // Batches that have been added are still being sorted.
     this.queue.then(free, free);
   }
 
-  private layerOf(layer: number) {
+  private layerOf(layer: number): OpenLayer {
     let own = this.layers.get(layer);
     if (!own) {
-      own = { tiles: new Map(), map: this.mapper.start(this.plan!) };
+      own = { tiles: new Map(), map: this.mapper.start(this.plan!), stored: null };
       this.layers.set(layer, own);
     }
     return own;
+  }
+
+  /** Copies the map of a layer from the GPU, once all of its batches are sorted. */
+  private storeLayer(layer: number): Promise<StoredLayer> {
+    const own = this.layerOf(layer);
+    // The next batches don't have to wait for the copy.
+    own.stored ??= this.queue.then(async () => {
+      const { tiles, map } = own;
+      this.stamps?.drawRest(map, layer);
+      return { tiles, map: await this.mapper.finish(map, this.plan!) };
+    });
+    return own.stored;
+  }
+
+  private macrosFor(loose: LooseLayer[]): StoredMacro[] {
+    return this.macros.map(({ tiles, layers }) => ({
+      ...{ tiles, layers: loose.map(({ layer }) => layers.get(layer) ?? new Map()) },
+    }));
+  }
+
+  /** The extent of a layout with all that is still missing. It can be too large. */
+  private extentWith({ min, max }: Layout): Pick<Layout, "min" | "max"> {
+    const { extent, layers, nmPerUnit } = this.design;
+    if (!extent) return { min, max };
+    const planned = layers.map(({ layer }) => this.tech.layers[layer]);
+    const low = [
+      ...[extent[0] * nmPerUnit, extent[1] * nmPerUnit],
+      Math.min(...planned.map(({ bottom }) => bottom)),
+    ];
+    const high = [
+      ...[extent[2] * nmPerUnit, extent[3] * nmPerUnit],
+      Math.max(...planned.map(({ bottom, thickness }) => bottom + thickness)),
+    ];
+    return {
+      min: min.map((v, axis) => Math.min(v, low[axis])) as Layout["min"],
+      max: max.map((v, axis) => Math.max(v, high[axis])) as Layout["max"],
+    };
   }
 
   /** Takes the finished layout, once all batches have been added. */
   async finish(layout: Layout): Promise<StoredLayout> {
     await this.queue;
     const start = performance.now();
-    const loose: StoredLayer[] = [];
-    for (const { layer } of layout.loose) {
-      const { tiles, map } = this.layerOf(layer);
-      this.stamps?.drawRest(map, layer);
-      loose.push({ tiles, map: await this.mapper.finish(map, this.plan!) });
-    }
+    const loose = await Promise.all(layout.loose.map(({ layer }) => this.storeLayer(layer)));
     this.stamps?.free();
-    const macros = this.macros.map(({ tiles, layers }) => ({
-      ...{ tiles, layers: layout.loose.map(({ layer }) => layers.get(layer) ?? new Map()) },
-    }));
-    const cells = await storeCells(this.sorter, layout);
+    const cells = await this.cells!;
+    const { library } = cells.layout;
     return {
-      ...{ ...cells, tiles: this.tiles, loose, macros },
+      ...{ ...cells, tiles: this.tiles, loose, macros: this.macrosFor(layout.loose) },
+      // The GPU may already have this library.
+      layout: { ...layout, library, cells: new Uint32Array() },
       maps: loose.length > 0 ? this.plan : null,
       sortTime: this.sortTime + performance.now() - start,
     };
   }
 }
-
 /** Adds the tiles of a batch to the others of its layer. */
 function keepTiles(
   kept: StoredTiles,

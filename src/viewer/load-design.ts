@@ -14,6 +14,16 @@ export interface LoadedDesign {
   named: Promise<void>;
 }
 
+/** A design that is still loading. */
+export interface PartialDesign {
+  pdk: Pdk;
+  /** What is there so far. Null if there is nothing to show yet. */
+  snapshot: () => Promise<StoredLayout | null>;
+}
+
+/** Is called whenever there is more to show. */
+export type OnProgress = (design: PartialDesign) => void;
+
 /** Reads designs in the background, and lets the GPU sort them at the same time. */
 export class DesignLoader {
   private readonly designs = new Map<string, Promise<LoadedDesign>>();
@@ -22,21 +32,26 @@ export class DesignLoader {
   constructor(private readonly startSorting: (plan: DesignPlan, tech: Tech) => DesignSorter) {}
 
   /** Loads a bundled design. Each design is only loaded once. */
-  loadDesign(pdk: Pdk, { name, url }: Design): Promise<LoadedDesign> {
+  loadDesign(pdk: Pdk, { name, url }: Design, onProgress: OnProgress): Promise<LoadedDesign> {
     // The worker may have another base address than the page.
     const source = new URL(url, location.href).href;
-    return loadOnce(this.designs, url, () => this.read(name, source, [pdk]));
+    return loadOnce(this.designs, url, () => this.read(name, source, [pdk], onProgress));
   }
 
   /**
    * Reads the user's own file, and finds out which PDK it is made with. If that isn't clear, it is
    * the first one. The file stays on this computer.
    */
-  loadFile(file: File, pdks: Pdk[]): Promise<LoadedDesign> {
-    return loadOnce(this.files, file, () => this.read(file.name, file, pdks));
+  loadFile(file: File, pdks: Pdk[], onProgress: OnProgress): Promise<LoadedDesign> {
+    return loadOnce(this.files, file, () => this.read(file.name, file, pdks, onProgress));
   }
 
-  private read(name: string, source: string | File, pdks: Pdk[]): Promise<LoadedDesign> {
+  private read(
+    name: string,
+    source: string | File,
+    pdks: Pdk[],
+    onProgress: OnProgress,
+  ): Promise<LoadedDesign> {
     const worker = new Worker(new URL("./design.worker.ts", import.meta.url), { type: "module" });
     const start = performance.now();
     const post = (request: DesignRequest) => worker.postMessage(request);
@@ -49,11 +64,20 @@ export class DesignLoader {
         fail(error);
         naming.reject(error);
       };
+      const report = () => onProgress({ pdk, snapshot: () => sorter!.snapshot() });
       const handle = async (reply: DesignReply) => {
         if (reply.kind === "error") throw new Error(reply.error);
         if (reply.kind === "plan") {
           pdk = pdks[reply.plan.tech];
           sorter = this.startSorting(reply.plan, pdk.tech);
+        } else if (reply.kind === "cells") {
+          await sorter!.addCells(reply.layout);
+          report();
+        } else if (reply.kind === "macros") {
+          sorter!.addMacros(reply.macros);
+        } else if (reply.kind === "layer") {
+          await sorter!.finishLayer(reply.layer, reply.described);
+          report();
         } else if (reply.kind === "batch") {
           await sorter!.add(reply.batch, reply.macro);
           post({ kind: "taken", batch: reply.number });
