@@ -290,6 +290,28 @@ test("boxes are cut along the bins", () => {
   expect(pieces).toHaveLength(7 + 2 + 9);
 });
 
+test("boxes that overlap are merged, except for metal fill with others", () => {
+  const boxes = [
+    [0, 0, 100, 100, 0],
+    [0, 0, 100, 100, 0],
+    [50, 50, 150, 150, 0],
+    // Together with the first ones, this is a single box.
+    [100, 0, 200, 100, 0],
+    [0, 0, 100, 100, 1],
+  ];
+  const packed = pack(null, (sink) =>
+    boxes.forEach(([x0, y0, x1, y1, fill]) => sink.addBox(x0, y0, x1, y1, fill === 1)),
+  );
+  // They still count as different shapes.
+  expect(packed.layer).toMatchObject({ count: 5, extent: [0, 0, 200, 150] });
+  const sorted = shapesOf(packed).sort((a, b) => a[4] - b[4] || a[1] - b[1]);
+  expect(sorted).toEqual([
+    [0, 0, 200, 100, 0],
+    [50, 100, 150, 150, 0],
+    [0, 0, 100, 100, 1],
+  ]);
+});
+
 test("finds the extent of some tiles", () => {
   const area = { x: -1, y: 2, columns: 3, rows: 4 };
   const [x0, y0, x1, y1] = extentOfTiles(area, [4, 8, 10]);

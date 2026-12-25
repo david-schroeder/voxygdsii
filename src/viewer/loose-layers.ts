@@ -1,3 +1,5 @@
+import { clipRects } from "@/gds/clip";
+import { RecordList } from "@/gds/record-list";
 import type { Tracks } from "@/pdk/tech";
 
 /**
@@ -519,6 +521,8 @@ export class LayerPacker extends TileCutter {
   /** By tile: whether it is one of those to pack. */
   private readonly isWanted: Uint8Array;
   private readonly held: TileBuckets;
+  /** All boxes, and those that are metal fill. */
+  private boxes = [new RecordList(), new RecordList()];
   private readonly wireCounts: Uint32Array;
   private readonly pieceCounts: Uint32Array;
   private count = 0;
@@ -578,7 +582,7 @@ export class LayerPacker extends TileCutter {
       sums[1] += x1 - x0;
       sums[2] += y1 - y0;
     }
-    super.addBox(x0, y0, x1, y1, isFill);
+    this.boxes[isFill ? 1 : 0].append([x0, y0, x1, y1]);
   }
 
   override addHidden(x0: number, y0: number): void {
@@ -631,8 +635,9 @@ export class LayerPacker extends TileCutter {
     sums[2] += (isHorizontal ? width : length) * count;
   }
 
-  /** Hands out the shapes, in batches for the GPU. */
+  /** Hands out the shapes, in batches for the GPU. Boxes that overlap are merged. */
   *batches(mostShapes: number = BATCH_SHAPES): Generator<ShapeBatch> {
+    this.placeBoxes();
     const { area, isWanted, wireCounts, pieceCounts, grid } = this;
     const sizeOf = (tile: number) => wireCounts[tile] + pieceCounts[tile];
     const used = nearbyTiles(area).filter((tile) => isWanted[tile] === 1 && sizeOf(tile) > 0);
@@ -640,6 +645,27 @@ export class LayerPacker extends TileCutter {
     for (const tiles of groupTiles(used, sizeOf, mostShapes, mostTiles)) {
       const sum = (counts: Uint32Array) => tiles.reduce((sum, tile) => sum + counts[tile], 0);
       yield this.held.take(tiles, sum(wireCounts), sum(pieceCounts));
+    }
+  }
+
+  /**
+   * Splits what the boxes cover into some that don't overlap. Cells next to each other often draw the
+   * same boxes. That saves memory and work for rays, and areas of boxes can simply be added up.
+   */
+  private placeBoxes(): void {
+    for (const [fill, boxes] of this.boxes.entries()) {
+      const all = new Int32Array(boxes.length);
+      let next = 0;
+      for (const chunk of boxes.chunks()) {
+        all.set(chunk, next);
+        next += chunk.length;
+      }
+      this.boxes[fill] = new RecordList();
+      for (const chunk of clipRects(all, null, null).chunks()) {
+        for (let i = 0; i < chunk.length; i += 4) {
+          super.addBox(chunk[i], chunk[i + 1], chunk[i + 2], chunk[i + 3], fill === 1);
+        }
+      }
     }
   }
 

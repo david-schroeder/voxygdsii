@@ -467,19 +467,19 @@ describe.skipIf(!existsSync(`public${designs[0].url}`))("gcd", () => {
           "wires": 4541,
         },
         "M3": {
-          "pieces": 846,
+          "pieces": 294,
           "wires": 2699,
         },
         "M4": {
-          "pieces": 408,
+          "pieces": 204,
           "wires": 341,
         },
         "M5": {
-          "pieces": 492,
+          "pieces": 222,
           "wires": 73,
         },
         "M6": {
-          "pieces": 320,
+          "pieces": 280,
         },
         "V1": {
           "runs": 1590,
