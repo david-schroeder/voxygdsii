@@ -95,7 +95,7 @@ test("renders a cell that can be orbited, panned, zoomed and reset", async ({ pa
   const problems: string[] = [];
   page.on("pageerror", (error) => problems.push(error.message));
   page.on("console", (message) => {
-    if (message.type() === "error") problems.push(message.text());
+    if (message.type() === "error") problems.push(`${message.text()} ${message.location().url}`);
   });
 
   await captureFrames(page);
@@ -338,6 +338,49 @@ test("opens designs with millions of shapes, which several workers read", async 
   await page.getByLabel("GDSII file").setInputFiles({ name: "vias.gds", mimeType: "", buffer });
   await expect(fact(page, "Shapes outside cells")).toHaveText("4,200,000");
   expect((await settledCell(page)).area).toBeGreaterThan(10_000);
+});
+
+test("loads the shapes of a large design only where the camera is close", async ({ page }) => {
+  await warmUpGpu(page);
+  await captureFrames(page);
+  await page.goto("/");
+  await expect(fact(page, "Standard cells")).toBeVisible();
+  // Patches of small plates, 80 µm from each other. Tiles are 65.5 µm wide.
+  const patch = reference("plate", 0, 0, { grid: [200, 200, 512, 512] });
+  const patches = reference("patch", 0, 0, { grid: [5, 5, 320_000, 320_000] });
+  const plate = [rect(40, 0, 0, 256, 256)];
+  const buffer = Buffer.from(gdsFile({ plate, patch: [patch], top: [patches] }, 0.25));
+  await page.getByLabel("GDSII file").setInputFiles({ name: "patches.gds", mimeType: "", buffer });
+  await expect(fact(page, "Shapes outside cells")).toHaveText("1,000,000");
+  await settle(page);
+  const tiles = async () =>
+    (await fact(page, "Tiles loaded").innerText()).split(" of ").map(Number);
+  // Only those next to the camera, in the corner of the design.
+  const [near, all] = await tiles();
+  expect(near).toBeLessThan(all / 4);
+
+  // Until the gaps between the plates are clearly visible.
+  await page.mouse.move(CENTER.x, CENTER.y);
+  const background = () =>
+    page.evaluate(async () => {
+      const { data } = await window.readFrame();
+      let count = 0;
+      for (let i = 0; i < data.length; i += 4) {
+        if (data[i] === 14 && data[i + 1] === 17 && data[i + 2] === 22) count++;
+      }
+      return (count * 4) / data.length;
+    });
+  for (let i = 0; i < 2; i++) {
+    await page.mouse.wheel(0, -1000);
+    await settle(page);
+  }
+  // The maps would blur the plates with the gaps between them.
+  const share = await background();
+  expect(share).toBeGreaterThan(0.1);
+  expect(share).toBeLessThan(0.8);
+  const [loaded] = await tiles();
+  expect(loaded).toBeGreaterThan(0);
+  expect(loaded).toBeLessThan(all / 2);
 });
 
 test("tells how fast it draws and what takes memory", async ({ page }) => {

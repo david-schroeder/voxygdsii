@@ -1,7 +1,7 @@
 import { useSyncExternalStore, type ReactNode } from "react";
 
 import type { Layout } from "@/viewer/layout";
-import { pageMemoryOf } from "@/viewer/memory";
+import type { LooseMemory } from "@/viewer/memory";
 import type { Stats, View, Viewport } from "@/viewer/viewport";
 
 import { formatBytes, formatCount, formatLength, formatTime } from "./format";
@@ -34,7 +34,7 @@ function Sections({ viewport, view }: { viewport: Viewport; view: View }) {
     <div className={styles.sections}>
       <Performance view={view} stats={stats} gpuName={viewport.gpuName} />
       <GpuMemory view={view} stats={stats} />
-      <PageMemory layout={view.layout} bytes={stats.pageBytes} />
+      <PageMemory view={view} bytes={stats.pageBytes} />
       <Contents view={view} />
       <Layers view={view} />
     </div>
@@ -85,7 +85,11 @@ function Performance({ view, stats, gpuName }: { view: View; stats: Stats; gpuNa
             {smoothing.isUsed ? "" : ", too slow"}
           </Fact>
         )}
-        {readTime !== null && <Fact name="Reading the file">{formatTime(readTime)}</Fact>}
+        {readTime !== null && (
+          <Fact name="Opening the file" hint="Reads it, and sorts what is in it at the same time">
+            {formatTime(readTime)}
+          </Fact>
+        )}
         <Fact name="Sorting on the GPU" hint="Also draws the maps for distant views">
           {formatTime(sortTime)}
         </Fact>
@@ -97,27 +101,38 @@ function Performance({ view, stats, gpuName }: { view: View; stats: Stats; gpuNa
   );
 }
 
-function GpuMemory({ view: { memory }, stats }: { view: View; stats: Stats }) {
-  const { loose, cells, libraries } = memory;
+function GpuMemory({ view: { tileCount }, stats }: { view: View; stats: Stats }) {
+  const { tiles, loadedTiles, maps, cells, libraries } = stats.gpuMemory;
   const parts: Part[] = [
-    ["Wires and vias", sumOf(loose, ({ wires }) => wires), "Shapes that lie on tracks"],
-    ["Boxes", sumOf(loose, ({ boxes }) => boxes), "All other shapes, cut along a grid"],
-    ["Search lists", sumOf(loose, ({ search }) => search), "Tell rays where to look for shapes"],
-    ["Distant views", sumOf(loose, ({ map }) => map), "Maps of how much each layer covers"],
+    ["Shapes", tiles, "Room for the shapes outside cells that rays need"],
+    ["Distant views", maps, "Maps of how much each visible layer covers"],
     ["Placed cells", cells, "Which standard cell is where"],
     ["Cell library", libraries, "Shapes of the standard cells, also of PDKs shown before"],
     ["Image", stats.imageBytes, "The browser’s own copies of it come on top"],
   ];
-  return <Memory title="GPU memory" total={totalOf(parts)} parts={parts} />;
+  return (
+    <Memory title="GPU memory" total={totalOf(parts)} parts={parts}>
+      {tileCount > 0 && (
+        <dl>
+          <Fact name="Tiles loaded" hint="Shapes are loaded in square tiles where rays need them">
+            {formatCount(loadedTiles)} of {formatCount(tileCount)}
+          </Fact>
+        </dl>
+      )}
+    </Memory>
+  );
 }
 
 /** `bytes` is what the browser says that the page uses, if it does. */
-function PageMemory({ layout, bytes }: { layout: Layout; bytes: number | null }) {
-  const { cells, wires, boxes, library } = pageMemoryOf(layout);
+function PageMemory({ view, bytes }: { view: View; bytes: number | null }) {
+  const { loose, cells, library } = view.memory;
+  const sum = (amountOf: (layer: LooseMemory) => number) => sumOf(loose, amountOf);
   const parts: Part[] = [
-    ["Wires and vias", wires, "Kept to show the layout again"],
-    ["Boxes", boxes, "Kept to show the layout again"],
-    ["Placed cells", cells, "Kept to show the layout again"],
+    ["Wires and vias", sum(({ wires }) => wires), "Shapes that lie on tracks"],
+    ["Boxes", sum(({ boxes }) => boxes), "All other shapes, cut along a grid"],
+    ["Search lists", sum(({ search }) => search), "Tell rays where to look for shapes"],
+    ["Distant views", sum(({ map }) => map), "Maps of how much each layer covers"],
+    ["Placed cells", cells, "Which standard cell is where"],
     ["Cell library", library, "Shapes of the standard cells"],
   ];
   const known = totalOf(parts);
@@ -127,13 +142,21 @@ function PageMemory({ layout, bytes }: { layout: Layout; bytes: number | null })
   return <Memory title="Page memory" total={totalOf(parts)} parts={parts} />;
 }
 
-function Memory({ title, total, parts }: { title: string; total: number; parts: Part[] }) {
+interface MemoryProps {
+  title: string;
+  total: number;
+  parts: Part[];
+  children?: ReactNode;
+}
+
+function Memory({ title, total, parts, children }: MemoryProps) {
   return (
     <section>
       <h2>
         {title} <span>{formatBytes(total)}</span>
       </h2>
       <Parts parts={parts} format={formatBytes} />
+      {children}
     </section>
   );
 }
@@ -201,7 +224,7 @@ function Layers({ view: { layout, memory } }: { view: View }) {
             <th scope="col">Layer</th>
             <th scope="col">Shapes</th>
             <th scope="col" colSpan={2}>
-              GPU memory
+              Memory
             </th>
           </tr>
         </thead>

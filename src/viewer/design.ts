@@ -4,7 +4,16 @@ import type { Tech } from "@/pdk/tech";
 
 import { isStandardCell, packCells, type CellInfo, type CellLibrary } from "./cell-library";
 import { LayoutBuilder, type Layout } from "./layout";
-import { packLayer, turnBox, type LayerJob, type PackedLayer } from "./pack-layer";
+import type { ShapeBatch } from "./loose-layers";
+import {
+  cutJob,
+  joinParts,
+  packLayer,
+  splitLayer,
+  turnBox,
+  type LayerJob,
+  type PackedLayer,
+} from "./pack-layer";
 
 /** All places of a standard cell where it has the same orientation. */
 interface PlacedStandardCell {
@@ -27,11 +36,30 @@ interface SortedDesign {
 /**
  * Turns a placed and routed design into a layout. Standard cells are recognized by their
  * outline, which has to fit a row. Everything else becomes wires where it lies on the tracks
- * of its layer, and boxes where it doesn't. What can't be drawn is counted in `skipped`.
+ * of its layer, and boxes where it doesn't. What can't be drawn is counted in `skipped`. The
+ * batches are listed by layer.
  */
-export function readDesign(gds: GdsFile, tech: Tech): Layout {
+export function readDesign(
+  gds: GdsFile,
+  tech: Tech,
+): { layout: Layout; batches: Map<number, ShapeBatch[]> } {
   const { jobs, finish } = sortDesign(gds, tech);
-  return finish(jobs.map(packLayer));
+  const batches = new Map<number, ShapeBatch[]>();
+  const layers = jobs.map((job) => {
+    const own: ShapeBatch[] = [];
+    batches.set(job.layer, own);
+    const split = splitLayer(job);
+    const packed = (split?.parts ?? [undefined]).map((part) => {
+      const packer = packLayer(split && part ? cutJob(split, part) : job, part);
+      for (;;) {
+        const { done, value } = packer.next();
+        if (done) return value;
+        own.push(value.batch);
+      }
+    });
+    return joinParts(packed, split?.slantedCount);
+  });
+  return { layout: finish(layers), batches };
 }
 
 /** The first part of `readDesign`. Packing the layers takes the most time. */
@@ -54,7 +82,7 @@ export function sortDesign(gds: GdsFile, tech: Tech): SortedDesign {
       if (slantedCount > 0) builder.skipShapes(jobs[i].layer, slantedCount);
       builder.hiddenCount += hiddenCount;
     }
-    return builder.finish(layers.flatMap(({ packed }) => packed ?? []));
+    return builder.finish(layers.flatMap(({ layer }) => layer ?? []));
   };
   return { jobs, finish };
 }

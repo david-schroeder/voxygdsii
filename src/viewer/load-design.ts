@@ -1,32 +1,68 @@
 import type { Design, Pdk } from "@/pdk";
+import type { Tech } from "@/pdk/tech";
 
-import type { DesignReply, DesignRequest } from "./design.worker";
-import type { Layout } from "./layout";
+import type { DesignPlan, DesignReply, DesignRequest } from "./design.worker";
+import type { DesignSorter, StoredLayout } from "./stored-layout";
 
 /** A design, and the PDK that it is made with. */
 export interface LoadedDesign {
   pdk: Pdk;
-  layout: Layout;
-  /** How long reading the file took, in ms. Null if the design doesn't come from a file. */
-  readTime: number | null;
+  stored: StoredLayout;
+  /** How long it took to read the file and sort what is in it, in ms. */
+  readTime: number;
 }
 
-const designs = new Map<string, Promise<LoadedDesign>>();
-const files = new WeakMap<File, Promise<LoadedDesign>>();
+/** Reads designs in the background, and lets the GPU sort them at the same time. */
+export class DesignLoader {
+  private readonly designs = new Map<string, Promise<LoadedDesign>>();
+  private readonly files = new WeakMap<File, Promise<LoadedDesign>>();
 
-/** Loads a bundled design in the background. Each design is only loaded once. */
-export function loadDesign(pdk: Pdk, { name, url }: Design): Promise<LoadedDesign> {
-  // The worker may have another base address than the page.
-  const source = new URL(url, location.href).href;
-  return loadOnce(designs, url, () => readInWorker({ name, source }, [pdk]));
-}
+  constructor(private readonly startSorting: (plan: DesignPlan, tech: Tech) => DesignSorter) {}
 
-/**
- * Reads the user's own file in the background, and finds out which PDK it is made with. If that
- * isn't clear, it is the first one. The file stays on this computer.
- */
-export function loadFile(file: File, pdks: Pdk[]): Promise<LoadedDesign> {
-  return loadOnce(files, file, () => readInWorker({ name: file.name, source: file }, pdks));
+  /** Loads a bundled design. Each design is only loaded once. */
+  loadDesign(pdk: Pdk, { name, url }: Design): Promise<LoadedDesign> {
+    // The worker may have another base address than the page.
+    const source = new URL(url, location.href).href;
+    return loadOnce(this.designs, url, () => this.read(name, source, [pdk]));
+  }
+
+  /**
+   * Reads the user's own file, and finds out which PDK it is made with. If that isn't clear, it is
+   * the first one. The file stays on this computer.
+   */
+  loadFile(file: File, pdks: Pdk[]): Promise<LoadedDesign> {
+    return loadOnce(this.files, file, () => this.read(file.name, file, pdks));
+  }
+
+  private read(name: string, source: string | File, pdks: Pdk[]): Promise<LoadedDesign> {
+    const worker = new Worker(new URL("./design.worker.ts", import.meta.url), { type: "module" });
+    const start = performance.now();
+    const post = (request: DesignRequest) => worker.postMessage(request);
+    const loaded = new Promise<LoadedDesign>((resolve, reject) => {
+      let pdk = pdks[0];
+      let sorter: DesignSorter | null = null;
+      const handle = async (reply: DesignReply) => {
+        if (reply.kind === "error") throw new Error(reply.error);
+        if (reply.kind === "plan") {
+          pdk = pdks[reply.plan.tech];
+          sorter = this.startSorting(reply.plan, pdk.tech);
+        } else if (reply.kind === "batch") {
+          await sorter!.add(reply.batch);
+          post({ kind: "taken", batch: reply.number });
+        } else {
+          const stored = await sorter!.finish(reply.layout);
+          resolve({ pdk, stored, readTime: performance.now() - start });
+        }
+      };
+      worker.onmessage = ({ data }: MessageEvent<DesignReply>) => {
+        handle(data).catch(reject);
+      };
+      worker.onerror = ({ message }) =>
+        reject(new Error(`Could not read ${name} (${message || "the worker failed"})`));
+      post({ kind: "read", name, source, techs: pdks.map(({ tech }) => tech) });
+    });
+    return loaded.finally(() => worker.terminate());
+  }
 }
 
 /** What `Map` and `WeakMap` have in common. */
@@ -49,23 +85,4 @@ function loadOnce<K>(
     design.catch(() => loaded.delete(key));
   }
   return design;
-}
-
-function readInWorker(
-  { name, source }: Pick<DesignRequest, "name" | "source">,
-  pdks: Pdk[],
-): Promise<LoadedDesign> {
-  const worker = new Worker(new URL("./design.worker.ts", import.meta.url), { type: "module" });
-  const start = performance.now();
-  return new Promise<LoadedDesign>((resolve, reject) => {
-    worker.onmessage = ({ data }: MessageEvent<DesignReply>) => {
-      if ("error" in data) return reject(new Error(data.error));
-      const { layout, tech } = data;
-      resolve({ pdk: pdks[tech], layout, readTime: performance.now() - start });
-    };
-    worker.onerror = ({ message }) =>
-      reject(new Error(`Could not read ${name} (${message || "the worker failed"})`));
-    const request: DesignRequest = { name, source, techs: pdks.map(({ tech }) => tech) };
-    worker.postMessage(request);
-  }).finally(() => worker.terminate());
 }

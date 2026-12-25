@@ -1,16 +1,34 @@
-import { packLayer, type LayerJob, type PackedLayer } from "./pack-layer";
+import {
+  buffersOf,
+  packLayer,
+  type LayerBatch,
+  type LayerJob,
+  type LayerPart,
+  type PackedPart,
+} from "./pack-layer";
 
-export type LayerReply = PackedLayer | { error: string };
+/** Packs a layer, or a part of it. Each batch is only packed when it is asked for. */
+export type LayerRequest = { kind: "pack"; job: LayerJob; part?: LayerPart } | { kind: "next" };
 
-self.onmessage = ({ data }: MessageEvent<LayerJob>) => {
-  let reply: LayerReply;
-  let transfer: Transferable[] = [];
+export type LayerReply =
+  | { kind: "batch"; batch: LayerBatch }
+  | { kind: "done"; packed: PackedPart }
+  | { kind: "error"; error: string };
+
+let packer: Generator<LayerBatch, PackedPart> | null = null;
+
+self.onmessage = ({ data }: MessageEvent<LayerRequest>) => {
+  const reply = (message: LayerReply, transfer: Transferable[] = []) =>
+    self.postMessage(message, { transfer });
   try {
-    reply = packLayer(data);
-    const { wires, boxes } = reply.packed ?? {};
-    transfer = [wires?.shapes, boxes?.pieces, boxes?.keys].flatMap((list) => list?.buffer ?? []);
+    if (data.kind === "pack") packer = packLayer(data.job, data.part);
+    const { done, value } = packer!.next();
+    if (done) {
+      // Frees the shapes.
+      packer = null;
+      reply({ kind: "done", packed: value });
+    } else reply({ kind: "batch", batch: value }, buffersOf(value));
   } catch (error) {
-    reply = { error: error instanceof Error ? error.message : String(error) };
+    reply({ kind: "error", error: error instanceof Error ? error.message : String(error) });
   }
-  self.postMessage(reply, { transfer });
 };

@@ -8,25 +8,28 @@ import { PDKS } from "@/pdk";
 
 import { readDesign, techOf } from "./design";
 import { unpackCell, type Layout } from "./layout";
-import { unpackWire, type PackedWires } from "./loose-layers";
+import { unpackWire, type ShapeBatch } from "./loose-layers";
 
 const [{ tech, cells, designs }] = PDKS;
 const load = (url: string) => parseGds(gunzipSync(readFileSync(`public${url}`)));
 
-const unpackAll = ({ shapes, lengthBits, startBits }: PackedWires) =>
-  Array.from({ length: shapes.length / 2 }, (_, i) =>
-    unpackWire(shapes[i * 2], shapes[i * 2 + 1], lengthBits, startBits),
+type Design = ReturnType<typeof readDesign>;
+
+const unpackAll = (batches: ShapeBatch[]) =>
+  batches.flatMap(({ wires }) =>
+    Array.from({ length: (wires?.length ?? 0) / 2 }, (_, i) =>
+      unpackWire(wires![i * 2], wires![i * 2 + 1]),
+    ),
   );
 /** Per layer: wires, runs and pieces of boxes, before the GPU merges them. */
-function countsOf({ loose, library }: Layout) {
+function countsOf({ layout: { loose, library }, batches }: Design) {
   return Object.fromEntries(
-    loose.map(({ layer, wires, boxes }) => {
-      const runs = wires ? unpackAll(wires).filter(({ isRun }) => isRun).length : 0;
-      const counts = {
-        wires: wires ? wires.shapes.length / 2 - runs : 0,
-        runs,
-        pieces: boxes ? boxes.pieces.length / 2 : 0,
-      };
+    loose.map(({ layer }) => {
+      const own = batches.get(layer)!;
+      const wires = unpackAll(own);
+      const runs = wires.filter(({ isRun }) => isRun).length;
+      const pieces = own.reduce((sum, { boxes }) => sum + (boxes?.pieces.length ?? 0) / 2, 0);
+      const counts = { wires: wires.length - runs, runs, pieces };
       return [
         library.tech.layers[layer].name,
         Object.fromEntries(Object.entries(counts).filter(([, count]) => count > 0)),
@@ -61,7 +64,7 @@ describe("readDesign", () => {
   };
 
   test("finds the row, site and flips of cells in all orientations", () => {
-    const { cells, rowCount, library } = readDesign(
+    const { layout } = readDesign(
       design([
         cell(540, 270),
         cell(702, 540, { mirrored: true }),
@@ -70,6 +73,7 @@ describe("readDesign", () => {
       ]),
       tech,
     );
+    const { cells, rowCount, library } = layout;
     const { index } = library.cells.get(INVERTER)!;
     const placed = Array.from({ length: cells.length / 2 }, (_, i) => {
       return { row: cells[i * 2 + 1], ...unpackCell(cells[i * 2]) };
@@ -86,7 +90,7 @@ describe("readDesign", () => {
   test("takes shapes on tracks as wires, and others as boxes", () => {
     const slanted = polygon(20, 0, [0, 0, 100, 0, 100, 100]);
     const corner = [0, 100, 60, 100, 60, 118, 18, 118, 18, 200, 0, 200].map(nm);
-    const layout = readDesign(
+    const read = readDesign(
       design(
         [cell(0, 0), cell(30, 81, {}, "VIA"), cell(30, 80, {}, "VIA")],
         [
@@ -102,12 +106,12 @@ describe("readDesign", () => {
       ),
       tech,
     );
-    expect(countsOf(layout)).toEqual({
+    expect(countsOf(read)).toEqual({
       V1: { wires: 1, pieces: 1 },
       M2: { wires: 3, pieces: 3 + 2 },
     });
-    expect(layout.looseCount).toBe(2 + 3 + 5);
-    expect(skippedIn(layout)).toEqual({ M2: 1, Gate: 1 });
+    expect(read.layout.looseCount).toBe(2 + 3 + 5);
+    expect(skippedIn(read.layout)).toEqual({ M2: 1, Gate: 1 });
   });
 
   test("keeps rows of vias together in any orientation", () => {
@@ -120,10 +124,11 @@ describe("readDesign", () => {
       cell(300, 0, { angle: 90 }, "ROW"),
     ];
     const gds = design(placed, undefined, { ROW: vias });
-    const { loose, looseCount } = readDesign(gds, tech);
-    const { wires } = loose.find(({ layer }) => tech.layers[layer].name === "V1")!;
-    expect(wires!.repeat).toEqual({ length: nm(18), step: nm(36) });
-    const rows = unpackAll(wires!).filter(({ length }) => length === nm(342));
+    const { layout, batches } = readDesign(gds, tech);
+    const { loose, looseCount } = layout;
+    const { layer, tracks } = loose.find(({ layer }) => tech.layers[layer].name === "V1")!;
+    expect(tracks!.repeat).toEqual({ length: nm(18), step: nm(36) });
+    const rows = unpackAll(batches.get(layer)!).filter(({ length }) => length === nm(342));
     expect(rows).toHaveLength(2);
     // The one that is turned around ends where the cell is placed.
     expect(rows[1].start - rows[0].start).toBe(nm(500 - 342));
@@ -138,10 +143,10 @@ describe("readDesign", () => {
       // Past the end, and a little wider than the rails.
       ...[rect(19, 400, -9, 700, 9), rect(19, 0, -9, 486, 10), rect(19, 0, -10, 20, 9)],
     ];
-    const full = readDesign(design(row, rails), tech);
+    const full = readDesign(design(row, rails), tech).layout;
     expect([full.hiddenCount, full.looseCount]).toEqual([3, 3]);
     // Without the cell in the middle, only the last rail is hidden.
-    const gap = readDesign(design([row[0], row[2]], rails), tech);
+    const gap = readDesign(design([row[0], row[2]], rails), tech).layout;
     expect([gap.hiddenCount, gap.looseCount]).toEqual([1, 5]);
   });
 
@@ -149,7 +154,7 @@ describe("readDesign", () => {
     const { cellCount, skipped } = readDesign(
       design([cell(0, 0), cell(162, 0), cell(900, 0, { angle: 90 }), cell(541, 0)]),
       tech,
-    );
+    ).layout;
     expect({ cellCount, cells: skipped.cells }).toEqual({ cellCount: 2, cells: 2 });
     expect(() => readDesign(parseGds(gdsFile({})), tech)).toThrow("no cells");
   });
@@ -160,7 +165,7 @@ describe("readDesign", () => {
       ...design([]),
       cells: new Map(names.map((name) => [name, cells.get(name)!])),
     });
-    const block = readDesign(only("top", "VIA"), tech);
+    const block = readDesign(only("top", "VIA"), tech).layout;
     expect(block).toMatchObject({ cellCount: 0, rowCount: 0, looseCount: 2 });
     expect(block.skipped.tops).toBe(1);
     // M2 at its published height.
@@ -169,7 +174,7 @@ describe("readDesign", () => {
     expect(block.max[1]).toBe(90);
     expect(block.cellHeights).toEqual([0, 0]);
 
-    const single = readDesign(only(INVERTER), tech);
+    const single = readDesign(only(INVERTER), tech).layout;
     expect(single).toMatchObject({ cellCount: 1, rowCount: 1, looseCount: 0 });
   });
 
@@ -179,16 +184,16 @@ describe("readDesign", () => {
     const slanted = polygon(19, 0, [0, 0, 18, 0, 18, 18].map(nm));
     const placed = [cell(540, 270), cell(540, 0, {}, "odd")];
     const gds = design(placed, undefined, { odd: [outline, slanted, rect(20, 0, 36, 54, 54)] });
-    const layout = readDesign(gds, tech);
-    expect(layout.cellCount).toBe(1);
+    const read = readDesign(gds, tech);
+    expect(read.layout.cellCount).toBe(1);
     // The silicon of ASAP7 is drawn from the outlines.
-    expect(countsOf(layout)).toEqual({ STI: { pieces: 1 }, M2: { wires: 2 } });
-    expect(skippedIn(layout)).toEqual({ M1: 1 });
+    expect(countsOf(read)).toEqual({ STI: { pieces: 1 }, M2: { wires: 2 } });
+    expect(skippedIn(read.layout)).toEqual({ M1: 1 });
   });
 
   test("names cells that the file doesn't have", () => {
     const macro = cell(900, 0, {}, "sram");
-    const { skipped } = readDesign(design([cell(0, 0), macro, macro]), tech);
+    const { skipped } = readDesign(design([cell(0, 0), macro, macro]), tech).layout;
     expect(skipped).toMatchObject({ other: 0, missing: new Map([["sram", 2]]) });
   });
 
@@ -207,9 +212,10 @@ describe("readDesign", () => {
 
 // Runs only where the file is present. See the README for how to get it.
 describe.skipIf(!existsSync(`public${designs[0].url}`))("gcd", () => {
-  const gcd = existsSync(`public${designs[0].url}`)
+  const read = existsSync(`public${designs[0].url}`)
     ? readDesign(load(designs[0].url), tech)
     : (null as never);
+  const gcd = read?.layout;
 
   test("has all its cells in rows", () => {
     expect(gcd.cellCount).toBe(1432);
@@ -235,47 +241,47 @@ describe.skipIf(!existsSync(`public${designs[0].url}`))("gcd", () => {
     // KLayout finds as many of both. Of the hidden ones, 830 are on M1 and 16 on M2.
     expect(gcd.hiddenCount).toBe(846);
     expect(gcd.looseCount + gcd.hiddenCount).toBe(34_707);
-    expect(countsOf(gcd)).toMatchInlineSnapshot(`
+    expect(countsOf(read)).toMatchInlineSnapshot(`
       {
         "M1": {
-          "pieces": 8,
+          "pieces": 9,
           "wires": 480,
         },
         "M2": {
-          "wires": 4532,
+          "wires": 4541,
         },
         "M3": {
-          "pieces": 711,
-          "wires": 2696,
+          "pieces": 846,
+          "wires": 2699,
         },
         "M4": {
-          "pieces": 402,
-          "wires": 326,
+          "pieces": 408,
+          "wires": 341,
         },
         "M5": {
-          "pieces": 431,
-          "wires": 65,
+          "pieces": 492,
+          "wires": 73,
         },
         "M6": {
-          "pieces": 289,
+          "pieces": 320,
         },
         "V1": {
-          "runs": 1583,
+          "runs": 1590,
         },
         "V2": {
-          "pieces": 547,
+          "pieces": 597,
           "wires": 1585,
         },
         "V3": {
-          "pieces": 294,
+          "pieces": 354,
           "wires": 173,
         },
         "V4": {
-          "pieces": 330,
+          "pieces": 390,
           "wires": 35,
         },
         "V5": {
-          "pieces": 54,
+          "pieces": 70,
         },
       }
     `);

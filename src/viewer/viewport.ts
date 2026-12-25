@@ -7,8 +7,8 @@ import { loadCellLibrary, type CellLibrary } from "./cell-library";
 import { FrameHistory, type FrameTime } from "./frame-history";
 import { acquireGpu, type Gpu } from "./gpu";
 import { randomRows, singleCell, type Layout } from "./layout";
-import { loadDesign, loadFile, type LoadedDesign } from "./load-design";
-import { pageMemoryInUse, type GpuMemory } from "./memory";
+import { DesignLoader, type LoadedDesign } from "./load-design";
+import { pageMemoryInUse, pageMemoryOf, type GpuMemory, type PageMemory } from "./memory";
 import { Raytracer } from "./raytracer";
 
 const MAX_PIXEL_RATIO = 2;
@@ -45,8 +45,14 @@ export interface View {
   cellNames: string[];
   /** Layers that aren't drawn, as indices into `Tech.layers`. */
   hidden: ReadonlySet<number>;
-  memory: GpuMemory;
-  /** How long reading the file took, in ms. Null if the layout doesn't come from a file. */
+  /** What the layout takes in the page's memory. */
+  memory: PageMemory;
+  /** How many tiles have shapes outside the cells. */
+  tileCount: number;
+  /**
+   * How long it took to read the file and sort what is in it, in ms. Null if the layout doesn't
+   * come from a file.
+   */
   readTime: number | null;
   /** How long it took to sort the layout on the GPU and to draw its maps, in ms. */
   sortTime: number;
@@ -67,6 +73,8 @@ export interface Stats {
   frameTime: FrameTime | null;
   /** How long a smoothed frame takes, in ms, and whether that is fast enough to use them. */
   smoothing: { time: number; isUsed: boolean };
+  /** What takes GPU memory, apart from the image. */
+  gpuMemory: GpuMemory;
   /** Size of the image in GPU memory, in bytes. */
   imageBytes: number;
   /** All memory that the page uses, in bytes. Null if the browser doesn't tell. */
@@ -83,6 +91,7 @@ export interface Stats {
 export class Viewport {
   private readonly canvas = document.createElement("canvas");
   private readonly raytracer: Raytracer;
+  private readonly loader: DesignLoader;
   private readonly camera = new PerspectiveCamera(45);
   private readonly controls: OrbitControls;
   private readonly resizeObserver: ResizeObserver;
@@ -137,6 +146,7 @@ export class Viewport {
     this.canvas.tabIndex = 0;
     this.canvas.setAttribute("aria-label", "3D viewport");
     this.raytracer = new Raytracer(device, this.canvas);
+    this.loader = new DesignLoader((plan, tech) => this.raytracer.sortDesign(plan, tech));
     container.append(this.canvas);
 
     // OrbitControls reads `up` when constructed, so it has to be set first.
@@ -174,26 +184,20 @@ export class Viewport {
   async show(chosenPdk: Pdk, content: Content): Promise<View | null> {
     const request = ++this.latestRequest;
     const isOutdated = () => this.stopped || this.latestRequest !== request;
-    const [{ pdk, layout, readTime }] = await Promise.all([
-      loadLayout(chosenPdk, content),
-      loadCellLibrary(chosenPdk),
-    ]);
-    const library = await loadCellLibrary(pdk);
-    if (isOutdated()) return null;
-    const start = performance.now();
-    const scene = await this.raytracer.load(layout).catch((error: unknown) => {
+    const loading = Promise.all([this.load(chosenPdk, content), loadCellLibrary(chosenPdk)]);
+    const loaded = await loading.catch((error: unknown) => {
       // Closing the viewport interrupts whatever the GPU is doing.
       if (this.stopped) return null;
       throw error;
     });
-    if (!scene) return null;
-    if (isOutdated()) {
-      this.raytracer.free(scene);
-      return null;
-    }
+    if (!loaded) return null;
+    const [{ pdk, stored, readTime }] = loaded;
+    const { layout, sortTime } = stored;
+    const library = await loadCellLibrary(pdk);
+    if (isOutdated()) return null;
     const hidden = this.hiddenLayers.get(pdk) ?? new Set();
-    this.raytracer.show(scene, hidden);
-    const sortTime = performance.now() - start;
+    await this.raytracer.show(stored, hidden);
+    if (isOutdated()) return null;
     this.pdk = pdk;
     // Every file brings its own cells, so don't let them pile up.
     if (this.fileLibrary && this.fileLibrary !== layout.library) {
@@ -203,23 +207,46 @@ export class Viewport {
     this.frameLayout(layout);
     this.smoothFrameTime = 0;
     this.history.clear();
+    this.updateStats();
     this.requestRender();
     return {
       ...{ pdk, content, layout, hidden, readTime, sortTime },
       cellNames: [...library.cells.keys()],
-      memory: this.raytracer.memory,
+      memory: pageMemoryOf(stored),
+      tileCount: new Set(stored.loose.flatMap(({ tiles }) => [...tiles.keys()])).size,
     };
+  }
+
+  private async load(
+    pdk: Pdk,
+    content: Content,
+  ): Promise<Omit<LoadedDesign, "readTime"> & { readTime: number | null }> {
+    if (content.kind === "file") {
+      return this.loader.loadFile(content.file, [pdk, ...PDKS.filter((other) => other !== pdk)]);
+    }
+    if (content.kind === "design") {
+      const design = pdk.designs.find(({ name }) => name === content.name);
+      if (!design) throw new Error(`${pdk.tech.name} has no design called ${content.name}`);
+      return this.loader.loadDesign(pdk, design);
+    }
+    const library = await loadCellLibrary(pdk);
+    const layout =
+      content.kind === "cell"
+        ? singleCell(library, content.name)
+        : randomRows(library, RANDOM_ROWS, RANDOM_CELLS_PER_ROW);
+    return { pdk, stored: await this.raytracer.storeCells(layout), readTime: null };
   }
 
   /**
    * Hides layers, as indices into `Tech.layers`, and shows all others. This also applies to other
    * layouts that are made with the same PDK. Returns what it changes in the view.
    */
-  hideLayers(hidden: ReadonlySet<number>): Pick<View, "hidden" | "memory"> {
+  hideLayers(hidden: ReadonlySet<number>): Pick<View, "hidden"> {
     if (this.pdk) this.hiddenLayers.set(this.pdk, hidden);
     this.raytracer.hide(hidden);
+    this.updateStats();
     this.requestRender();
-    return { hidden, memory: this.raytracer.memory };
+    return { hidden };
   }
 
   /** Schedules a redraw. Calls within the same frame are merged. */
@@ -321,6 +348,14 @@ export class Viewport {
       return;
     }
 
+    const hasTiles = this.raytracer.loadTiles(this.camera);
+    if (!hasTiles && !moved && this.raytracer.samples > 0) {
+      // The next frame refines the image with shapes that are still missing. Until they are all
+      // there, keep the image as it is.
+      this.requestFrame();
+      return;
+    }
+
     // While the camera moves, every frame is a new image, so smooth it if there is time.
     // While it rests, the image gets smooth by itself.
     const smooth = moved && this.smoothFrameTime <= SMOOTH_BUDGET;
@@ -335,6 +370,8 @@ export class Viewport {
         this.smoothFrameTime = performance.now() - start;
       });
     }
+    // It is blurred where tiles are missing, so don't mix it with the next ones.
+    if (!hasTiles) this.raytracer.restart();
     if (start - this.statsTime >= STATS_INTERVAL) this.updateStats();
     this.requestFrame();
   };
@@ -352,7 +389,8 @@ export class Viewport {
       ...{ width: canvas.width, height: canvas.height, samples: raytracer.samples },
       ...{ frameRate: history.rate, frames: history.frames, frameTime: history.average },
       smoothing: { time: smoothFrameTime, isUsed: smoothFrameTime <= SMOOTH_BUDGET },
-      ...{ imageBytes: raytracer.imageBytes, pageBytes: pageMemoryInUse() },
+      ...{ gpuMemory: raytracer.memory, imageBytes: raytracer.imageBytes },
+      pageBytes: pageMemoryInUse(),
     };
   }
 
@@ -373,21 +411,4 @@ export class Viewport {
     cancelAnimationFrame(this.frame);
     this.resizeObserver.disconnect();
   }
-}
-
-async function loadLayout(pdk: Pdk, content: Content): Promise<LoadedDesign> {
-  if (content.kind === "file") {
-    return loadFile(content.file, [pdk, ...PDKS.filter((other) => other !== pdk)]);
-  }
-  if (content.kind === "design") {
-    const design = pdk.designs.find(({ name }) => name === content.name);
-    if (!design) throw new Error(`${pdk.tech.name} has no design called ${content.name}`);
-    return loadDesign(pdk, design);
-  }
-  const library = await loadCellLibrary(pdk);
-  const layout =
-    content.kind === "cell"
-      ? singleCell(library, content.name)
-      : randomRows(library, RANDOM_ROWS, RANDOM_CELLS_PER_ROW);
-  return { pdk, layout, readTime: null };
 }

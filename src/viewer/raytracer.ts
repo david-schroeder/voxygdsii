@@ -1,19 +1,25 @@
 import { Vector3, type PerspectiveCamera } from "three";
 
+import type { Tech } from "@/pdk/tech";
+
 import { COLUMN_BYTES, LAYER_BYTES, type CellLibrary } from "./cell-library";
-import { coveredEnds, CoverageMapper, type CoveragePlan, type LooseLists } from "./coverage";
+import { coveredEnds, CoverageMapper, NO_MAPS, type CoveragePlan } from "./coverage";
+import type { DesignPlan } from "./design.worker";
 import type { FrameTime } from "./frame-history";
 import { GpuTimer } from "./gpu-timer";
 import type { Layout } from "./layout";
-import type { LooseLayer, Repeat } from "./loose-layers";
-import type { GpuMemory, LooseMemory } from "./memory";
-import { MAX_LOOSE_LAYERS, RAYTRACER_WGSL } from "./raytracer.wgsl";
-import { checkSize, mapSize, Sorter } from "./sorter";
+import type { LooseLayer } from "./loose-layers";
+import type { GpuMemory } from "./memory";
+import { LEVEL_MIX, MAX_LOOSE_LAYERS, RAYTRACER_WGSL, SQUARE_PIXELS } from "./raytracer.wgsl";
+import { Sorter } from "./sorter";
+import { DesignSorter, storeCells, visibleMaps, type StoredLayout } from "./stored-layout";
+import { TileCache } from "./tile-cache";
+import { tilesInView, type Eye } from "./tiles-in-view";
 
 const CAMERA_BYTES = 80;
 // Size of the WGSL struct `LooseLayer`, and where its list starts in `LooseLayers`.
-const LOOSE_LAYER_BYTES = 160;
-const LOOSE_LIST_OFFSET = 16;
+const LOOSE_LAYER_BYTES = 128;
+const LOOSE_LIST_OFFSET = 32;
 // The same for `CoveredLayer` and `Coverage`.
 const COVERED_LAYER_BYTES = 32;
 const COVERED_LIST_OFFSET = 32;
@@ -33,28 +39,22 @@ const SMOOTHED_SAMPLES = 1 + EDGE_RAYS;
 const [TRACE, SHADE, SHOW] = [0, 1, 2];
 /** Per pixel, in the textures for hits and for the average. */
 const IMAGE_PIXEL_BYTES = 16;
+/**
+ * The most GPU memory for tiles, in bytes. Browsers don't tell how much there is, and this is
+ * more than a view needs even in large designs, because distant shapes are only on maps.
+ */
+const TILE_MEMORY = 1e9;
+/** How many bytes of tiles to load per frame. More would make frames late. */
+const TILES_PER_FRAME = 16e6;
 
 /** A layout in GPU memory. None of this depends on which layers are visible. */
-export interface Scene {
-  layout: Layout;
+interface Scene {
+  stored: StoredLayout;
   center: Vector3;
   /** The first cell of each row, and the sorted cells. */
-  starts: GPUBuffer;
-  placed: GPUBuffer;
-  /** The lists of all loose layers. */
-  shapes: GPUBuffer;
-  /** Where they are, by layer, as in `Layout.loose`. */
-  loose: SortedLoose[];
-}
-
-/** Where the lists of a loose layer are in the buffer that all layers share. */
-interface SortedLoose {
-  lists: LooseLists;
-  /** Where they start, counted in numbers. A list that the layer doesn't have is at 0. */
-  places: { mark: number; track: number; wire: number; row: number; piece: number };
-  repeat: Repeat | null;
-  /** Bytes. */
-  memory: Omit<LooseMemory, "map">;
+  rows: GPUBuffer;
+  cells: GPUBuffer;
+  tiles: TileCache;
 }
 
 /** What rays need to know about the visible layers of the scene. */
@@ -62,9 +62,15 @@ interface VisibleLayers {
   buffers: GPUBuffer[];
   /** How much of each layer is covered from place to place, for distant views. */
   coverage: GPUTexture;
+  coverageBytes: number;
   group: GPUBindGroup;
-  /** Size of the map of each layer, as in `Layout.loose`. */
-  mapBytes: number[];
+  /** Whether rays search any tiles. */
+  hasTiles: boolean;
+  /**
+   * How far rays search them, for pixels that are as wide as they are away. Rays with a larger
+   * distance read the maps.
+   */
+  reach: number;
 }
 
 /** A cell library in GPU memory. */
@@ -116,6 +122,7 @@ export class Raytracer {
   private readonly uploaded = new Map<CellLibrary, UploadedLibrary>();
   private image: Image | null = null;
   private scene: Scene | null = null;
+  private latestShow = 0;
   /** Belongs to the scene. */
   private visible: VisibleLayers | null = null;
   private sampleCount = 0;
@@ -123,6 +130,7 @@ export class Raytracer {
   constructor(
     private readonly device: GPUDevice,
     private readonly canvas: HTMLCanvasElement,
+    private readonly tileMemory: number = TILE_MEMORY,
   ) {
     const context = canvas.getContext("webgpu");
     if (!context) throw new Error("The browser could not set up the canvas for WebGPU.");
@@ -232,8 +240,10 @@ export class Raytracer {
     const { scene, visible } = this;
     const libraries = [...this.uploaded.values()].flatMap(({ buffers }) => buffers);
     return {
-      loose: scene?.loose.map(({ memory }, i) => ({ ...memory, map: visible!.mapBytes[i] })) ?? [],
-      cells: scene ? scene.starts.size + scene.placed.size : 0,
+      tiles: scene?.tiles.buffer.size ?? 0,
+      loadedTiles: scene?.tiles.loadedCount ?? 0,
+      maps: visible?.coverageBytes ?? 0,
+      cells: scene ? scene.rows.size + scene.cells.size : 0,
       libraries: libraries.reduce((sum, { size }) => sum + size, 0),
     };
   }
@@ -248,24 +258,34 @@ export class Raytracer {
     this.sampleCount = 0;
   }
 
-  /** Sorts a layout and copies it to GPU memory. Pass the result to `show` or `free`. */
-  async load(layout: Layout): Promise<Scene> {
-    const { min, max } = layout;
-    const { starts, placed } = this.sorter.sortCells(layout);
-    return {
-      ...{ layout, starts, placed },
-      ...(await this.loadLoose(layout)),
-      center: new Vector3(...min).add(new Vector3(...max)).multiplyScalar(0.5),
-    };
+  /** Sorts a layout that has nothing but cells. */
+  storeCells(layout: Layout): Promise<StoredLayout> {
+    return storeCells(this.sorter, layout);
+  }
+
+  /** Gets ready to sort a design that is still being read. */
+  sortDesign(plan: DesignPlan, tech: Tech): DesignSorter {
+    return new DesignSorter(this.sorter, this.mapper, plan, tech);
   }
 
   /**
    * Chooses the layout to draw, and frees the one before. In the camera's space, lengths are
-   * in nm and the layout is centered on the origin.
+   * in nm and the layout is centered on the origin. There is nothing to draw until it is done.
    */
-  show(scene: Scene, hidden: ReadonlySet<number> = new Set()): void {
-    if (this.scene) this.free(this.scene);
-    this.scene = scene;
+  async show(stored: StoredLayout, hidden: ReadonlySet<number> = new Set()): Promise<void> {
+    const request = ++this.latestShow;
+    // Both may not fit into the memory at once.
+    this.freeScene();
+    const tiles = await TileCache.create(this.device, stored, this.tileMemory);
+    if (this.latestShow !== request) return tiles.destroy();
+    const { min, max } = stored.layout;
+    this.scene = {
+      stored,
+      center: new Vector3(...min).add(new Vector3(...max)).multiplyScalar(0.5),
+      rows: this.createBuffer("rows", stored.rows as Uint32Array<ArrayBuffer>),
+      cells: this.createBuffer("placed cells", stored.cells as Uint32Array<ArrayBuffer>),
+      tiles,
+    };
     this.hide(hidden);
   }
 
@@ -278,8 +298,37 @@ export class Raytracer {
     this.restart();
   }
 
-  free({ starts, placed, shapes }: Scene): void {
-    [starts, placed, shapes].forEach((buffer) => buffer.destroy());
+  /**
+   * Loads tiles that rays need for the next frame. Returns whether all of them are there now, as
+   * far as there is room. It only loads some at once, so it can take several frames. Without them,
+   * the image is blurred where they are missing.
+   */
+  loadTiles(camera: PerspectiveCamera): boolean {
+    const { scene, visible } = this;
+    if (!scene || !visible?.hasTiles) return true;
+    const { stored, tiles } = scene;
+    const { layout } = stored;
+    const { library, loose } = layout;
+    const { nmPerUnit, tech } = library;
+    const { position, right, up, forward } = this.eyeOf(camera, scene);
+    position.divideScalar(nmPerUnit);
+    const pixelWidth = (2 * up.length()) / this.canvas.height;
+    const depth = (visible.reach * Math.sqrt(1 + this.sampleCount)) / pixelWidth;
+    const layers = loose.map(({ layer }) => tech.layers[layer]);
+    const heights: [number, number] = [
+      Math.min(...layers.map(({ bottom }) => bottom)) / nmPerUnit,
+      Math.max(...layers.map(({ bottom, thickness }) => bottom + thickness)) / nmPerUnit,
+    ];
+    const wanted = tilesInView({ position, right, up, forward }, depth, stored.tiles, heights);
+    return tiles.load(wanted, TILES_PER_FRAME);
+  }
+
+  private freeScene(): void {
+    this.freeVisible();
+    if (!this.scene) return;
+    const { rows, cells, tiles } = this.scene;
+    [rows, cells, tiles].forEach((part) => part.destroy());
+    this.scene = null;
   }
 
   private freeVisible(): void {
@@ -358,7 +407,7 @@ export class Raytracer {
   ): void {
     const { scene, visible, image } = this;
     if (!scene || !visible || !image) return;
-    const { shapes } = this.upload(scene.layout.library);
+    const { shapes } = this.upload(scene.stored.layout.library);
     this.writeCamera(camera, scene, samples);
     const encoder = this.device.createCommandEncoder();
     const setGroups = (pass: GPUComputePassEncoder | GPURenderPassEncoder, hits: GPUBindGroup) =>
@@ -400,103 +449,48 @@ export class Raytracer {
     this.device.queue.submit([encoder.finish()]);
   }
 
-  /** Sorts what is outside the cells, and joins it in one buffer. The shader can't have more. */
-  private async loadLoose({ loose }: Layout): Promise<Pick<Scene, "shapes" | "loose">> {
-    if (loose.length > MAX_LOOSE_LAYERS) throw new Error("The layout has too many layers");
-    const { device } = this;
-    const parts: { from: GPUBuffer; at: number; numbers: number }[] = [];
-    // Lists can only be bound on their own if they start at a multiple of this.
-    const alignment = device.limits.minStorageBufferOffsetAlignment / 4;
-    let size = 0;
-    const add = (from: GPUBuffer, numbers: number) => {
-      const part = { from, at: size, numbers };
-      parts.push(part);
-      size += Math.ceil(numbers / alignment) * alignment;
-      return part;
-    };
-    const sorted = [];
-    // One after the other, because sorting takes several times the memory of the result.
-    for (const layer of loose) {
-      const { map, wires, boxes } = await this.sorter.sortLayer(layer);
-      const start = size;
-      const lists = {
-        mark: add(map, mapSize(layer).numbers),
-        track: wires && add(wires.starts, layer.wires!.trackCount + 1),
-        wire: wires && add(wires.wires, wires.wireCount * 2),
-        row: boxes && add(boxes.starts, layer.bins.rows + 1),
-        piece: boxes && add(boxes.pieces, boxes.pieceCount * 2),
-      };
-      const [wireBytes, boxBytes] = [lists.wire, lists.piece].map(
-        (list) => (list?.numbers ?? 0) * 4,
-      );
-      const search = (size - start) * 4 - wireBytes - boxBytes;
-      sorted.push({
-        ...{ lists, repeat: wires?.repeat ?? null },
-        memory: { wires: wireBytes, boxes: boxBytes, search },
-      });
-    }
-
-    const bytes = Math.max(size, 1) * 4;
-    checkSize(device, bytes);
-    const usage = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST;
-    const shapes = device.createBuffer({ label: "loose shapes", size: bytes, usage });
-    const encoder = device.createCommandEncoder();
-    for (const { from, at, numbers } of parts) {
-      encoder.copyBufferToBuffer(from, 0, shapes, at * 4, numbers * 4);
-    }
-    device.queue.submit([encoder.finish()]);
-    for (const { from } of parts) from.destroy();
-    const bindingOf = ({ at, numbers }: { at: number; numbers: number }) => {
-      // Bindings can't be empty.
-      return { buffer: shapes, offset: at * 4, size: Math.max(numbers, 2) * 4 };
-    };
-    return {
-      shapes,
-      loose: sorted.map(({ lists: { mark, track, wire, row, piece }, ...rest }) => ({
-        ...rest,
-        lists: {
-          wires: track && wire && { starts: bindingOf(track), wires: bindingOf(wire) },
-          boxes: row && piece && { starts: bindingOf(row), pieces: bindingOf(piece) },
-        },
-        places: {
-          ...{ mark: mark.at, track: track?.at ?? 0, wire: wire?.at ?? 0 },
-          ...{ row: row?.at ?? 0, piece: piece?.at ?? 0 },
-        },
-      })),
-    };
-  }
-
   /**
-   * Tells the shader about all layers that aren't hidden, and draws their maps for distant views.
+   * Tells the shader about all layers that aren't hidden, and copies their maps for distant views.
    * Cells whose visible layers have changed are baked again.
    */
   private prepareVisible(scene: Scene, hidden: ReadonlySet<number>): VisibleLayers {
-    const { layout, starts, placed, shapes } = scene;
+    const { stored, rows, cells, tiles } = scene;
+    const { layout, loose, maps } = stored;
+    if (loose.length > MAX_LOOSE_LAYERS) throw new Error("The layout has too many layers");
     const library = this.upload(layout.library);
     this.bake(library, layout.library, hidden);
 
-    const plan = this.mapper.plan(layout, hidden);
-    const coverage = this.mapper.createTexture(plan);
-    for (const [place, index] of plan.layers.entries()) {
-      this.mapper.draw(coverage, place, plan, layout.loose[index], scene.loose[index].lists);
-    }
+    const mapped = visibleMaps(stored, hidden);
+    const plan = maps && mapped.length > 0 ? maps : NO_MAPS;
+    const coverage = this.mapper.createTexture(
+      plan,
+      mapped.map((index) => loose[index].map),
+    );
 
     const { UNIFORM } = GPUBufferUsage;
     const hasCells = !library.used.isSubsetOf(hidden);
     const block = this.createBuffer("block", blockData(layout, hasCells), UNIFORM);
-    const looseLayers = this.createBuffer("loose layers", looseLayerData(scene, hidden), UNIFORM);
-    const covered = this.createBuffer("coverage", coverageData(plan, layout, hidden), UNIFORM);
+    const looseLayers = this.createBuffer("loose layers", looseLayerData(stored, hidden), UNIFORM);
+    const covered = this.createBuffer(
+      "coverage",
+      coverageData(plan, mapped, layout, hidden),
+      UNIFORM,
+    );
     return {
       buffers: [block, looseLayers, covered],
       coverage,
+      coverageBytes: mapped.length * this.mapper.sizeOf(plan),
       group: this.createGroup(
         this.sceneLayout,
-        [block, starts, placed, library.columns, looseLayers, shapes, covered],
+        [block, rows, cells, library.columns, looseLayers, tiles.buffer, covered],
         [coverage.createView({ dimension: "2d-array" }), this.sampler],
       ),
-      mapBytes: layout.loose.map((_, index) =>
-        plan.layers.includes(index) ? this.mapper.sizeOf(plan) : 0,
-      ),
+      hasTiles: layout.loose.some(({ layer }) => !hidden.has(layer)),
+      // The noise that mixes shapes and maps adds a little.
+      reach:
+        mapped.length > 0
+          ? (2 ** plan.squareBits / SQUARE_PIXELS) * 2 ** (LEVEL_MIX / 2)
+          : Infinity,
     };
   }
 
@@ -571,28 +565,34 @@ export class Raytracer {
     return buffer;
   }
 
-  /** Writes the shader's `Camera` struct. */
-  private writeCamera(camera: PerspectiveCamera, { layout, center }: Scene, samples: number) {
-    const { nmPerUnit, tech } = layout.library;
+  /** What the camera sees. The position is in nm, from the corner of the first site. */
+  private eyeOf(camera: PerspectiveCamera, { center }: Scene): Eye {
     camera.updateMatrixWorld();
     const position = camera.position.clone().add(center);
-    const site = Math.floor(position.x / tech.site.width);
-    const row = Math.floor(position.y / tech.site.height);
-    position.x -= site * tech.site.width;
-    position.y -= row * tech.site.height;
-    position.divideScalar(nmPerUnit);
     const [right, up, backward] = [new Vector3(), new Vector3(), new Vector3()];
     camera.matrixWorld.extractBasis(right, up, backward);
     const halfHeight = Math.tan((camera.fov * Math.PI) / 360);
     right.multiplyScalar(halfHeight * camera.aspect);
     up.multiplyScalar(halfHeight);
+    return { position, right, up, forward: backward.negate() };
+  }
+
+  /** Writes the shader's `Camera` struct. */
+  private writeCamera(camera: PerspectiveCamera, scene: Scene, samples: number) {
+    const { nmPerUnit, tech } = scene.stored.layout.library;
+    const { position, right, up, forward } = this.eyeOf(camera, scene);
+    const site = Math.floor(position.x / tech.site.width);
+    const row = Math.floor(position.y / tech.site.height);
+    position.x -= site * tech.site.width;
+    position.y -= row * tech.site.height;
+    position.divideScalar(nmPerUnit);
 
     const data = new Float32Array(CAMERA_BYTES / 4);
     data.set([...position, this.canvas.width, ...right, this.canvas.height], 0);
-    data.set([...up, site, ...backward.negate(), row], 8);
+    data.set([...up, site, ...forward, row], 8);
     // The first ray goes through the center of the pixel, and the next ones spread out evenly.
     const offset = [0.7548777, 0.5698403].map((step) => (0.5 + samples * step) % 1);
-    data.set([...offset, (2 * halfHeight) / this.canvas.height], 16);
+    data.set([...offset, (2 * up.length()) / this.canvas.height], 16);
     new Uint32Array(data.buffer)[19] = samples;
     this.device.queue.writeBuffer(this.cameraBuffer, 0, data);
   }
@@ -614,9 +614,10 @@ function blockData(
   ]);
 }
 
-/** The WGSL struct `Coverage`. */
+/** The WGSL struct `Coverage`. `layers` are those with a map, as indices into `Layout.loose`. */
 function coverageData(
-  { layers, squareBits, width, height }: CoveragePlan,
+  { corner, squareBits, width, height }: CoveragePlan,
+  layers: number[],
   { loose, library: { tech, nmPerUnit } }: Layout,
   hidden: ReadonlySet<number>,
 ): ArrayBuffer {
@@ -633,11 +634,11 @@ function coverageData(
     ...[Math.min(...heights.map(([bottom]) => bottom)), Math.max(...heights.map(([, top]) => top))],
   ].forEach((v, i) => data.setFloat32(4 + i * 4, v, true));
   layers.forEach((index, place) => {
-    const { layer, bins, walls } = loose[index];
+    const { layer, walls } = loose[index];
     const offset = COVERED_LIST_OFFSET + place * COVERED_LAYER_BYTES;
     [...heights[place], ...walls].forEach((v, i) => data.setFloat32(offset + i * 4, v, true));
-    data.setInt32(offset + 16, bins.x, true);
-    data.setInt32(offset + 20, bins.y, true);
+    data.setInt32(offset + 16, corner[0], true);
+    data.setInt32(offset + 20, corner[1], true);
     data.setUint32(offset + 24, layer, true);
     data.setUint32(offset + 28, coveredEnds(tech, layer, hidden), true);
   });
@@ -646,50 +647,47 @@ function coverageData(
 
 /** The WGSL struct `LooseLayers`, with all layers that aren't hidden. */
 function looseLayerData(
-  { layout: { loose, library }, loose: sorted }: Scene,
+  { layout: { loose, library }, tiles }: StoredLayout,
   hidden: ReadonlySet<number>,
 ): ArrayBuffer {
-  const data = new ArrayBuffer(LOOSE_LIST_OFFSET + MAX_LOOSE_LAYERS * LOOSE_LAYER_BYTES);
+  const buffer = new ArrayBuffer(LOOSE_LIST_OFFSET + MAX_LOOSE_LAYERS * LOOSE_LAYER_BYTES);
+  const data = new DataView(buffer);
   let count = 0;
-  for (const [index, layer] of loose.entries()) {
+  for (const [place, layer] of loose.entries()) {
     if (hidden.has(layer.layer)) continue;
     const offset = LOOSE_LIST_OFFSET + count++ * LOOSE_LAYER_BYTES;
-    writeLooseLayer(new DataView(data, offset), layer, library, sorted[index]);
+    writeLooseLayer(new DataView(buffer, offset), layer, library, place);
   }
-  new DataView(data).setUint32(0, count, true);
-  return data;
+  data.setUint32(0, count, true);
+  [tiles.x, tiles.y, tiles.columns, tiles.rows].forEach((v, i) =>
+    data.setInt32(8 + i * 4, v, true),
+  );
+  return buffer;
 }
 
 /** Writes the WGSL struct `LooseLayer`. */
 function writeLooseLayer(
   data: DataView,
-  { layer, bins, wires }: LooseLayer,
+  { layer, binBits, tracks: inTiles }: LooseLayer,
   { tech, nmPerUnit }: CellLibrary,
-  { places, repeat }: SortedLoose,
+  place: number,
 ): void {
   const { bottom, thickness } = tech.layers[layer];
   data.setFloat32(0, bottom / nmPerUnit, true);
   data.setFloat32(4, (bottom + thickness) / nmPerUnit, true);
   data.setUint32(8, layer, true);
-  if (wires) {
-    const { tracks, trackCount, origin } = wires;
-    const { direction, width, period, offsets } = tracks;
-    data.setUint32(12, direction === "horizontal" ? 0 : 1, true);
-    data.setInt32(16, origin.across, true);
-    data.setInt32(20, origin.along, true);
-    data.setInt32(24, period, true);
-    data.setFloat32(28, width / 2, true);
-    data.setInt32(32, offsets.length, true);
-    data.setInt32(36, trackCount, true);
-    data.setInt32(40, repeat?.length ?? 0, true);
-    data.setInt32(44, repeat?.step ?? 0, true);
-    offsets.forEach((offset, i) => data.setInt32(96 + i * 4, offset, true));
-  }
-  [places.track, places.wire, places.row, places.piece].forEach((v, i) =>
-    data.setUint32(48 + i * 4, v, true),
-  );
-  [bins.x, bins.y, bins.columns, bins.rows, bins.bits].forEach((v, i) =>
-    data.setInt32(64 + i * 4, v, true),
-  );
-  data.setUint32(84, places.mark, true);
+  data.setUint32(44, binBits, true);
+  data.setUint32(48, place, true);
+  if (!inTiles) return;
+  const { tracks, origin, perTile, repeat } = inTiles;
+  const { direction, width, period, offsets } = tracks;
+  data.setUint32(12, direction === "horizontal" ? 0 : 1, true);
+  data.setInt32(16, origin, true);
+  data.setInt32(20, period, true);
+  data.setFloat32(24, width / 2, true);
+  data.setInt32(28, offsets.length, true);
+  data.setInt32(32, perTile, true);
+  data.setInt32(36, repeat?.length ?? 0, true);
+  data.setInt32(40, repeat?.step ?? 0, true);
+  offsets.forEach((offset, i) => data.setInt32(64 + i * 4, offset, true));
 }

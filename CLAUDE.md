@@ -26,12 +26,16 @@ To launch the app and look at it, use the `run-viewer` skill.
   - `design.ts` finds the standard cells in a GDSII file, and sorts all other shapes by layer. It runs
     in `design.worker.ts`, which `load-design.ts` starts.
   - `pack-layer.ts` turns the shapes of a layer into wires and boxes. `pack-layers.ts` does that for
-    all layers, in several `layer.worker.ts` if the design is large.
+    all layers, in several `layer.worker.ts` if the design is large. Layers with many shapes are
+    split into parts.
   - `layout.ts` packs placed cells, in any order. It also makes rows of random cells.
-  - `loose-layers.ts` packs wires and boxes into bits for the GPU.
+  - `loose-layers.ts` cuts wires and boxes into square tiles, and packs them into batches for the GPU.
   - `cell-cover.ts` finds shapes that cells hide, like the lowest power rails.
-  - `sorter.ts` sorts a layout on the GPU, merges its wires and maps where there is anything.
+  - `sorter.ts` sorts cells and batches on the GPU, merges wires and marks where there is anything.
     `sorter.wgsl.ts` has the shaders.
+  - `stored-layout.ts` keeps what has been sorted in the page's memory.
+  - `tile-cache.ts` copies tiles to the GPU and drops them again. `tiles-in-view.ts` finds out which
+    ones the camera needs.
   - `coverage.ts` draws maps of how much of each layer is covered, for distant views.
     `coverage.wgsl.ts` has the shaders.
   - `raytracer.ts` uploads layouts and runs the passes. `raytracer.wgsl.ts` has the shaders.
@@ -69,8 +73,15 @@ To launch the app and look at it, use the `run-viewer` skill.
 - **Everything outside the cells is "loose".** Each layer has two lists: wires, which fill a track
   from side to side, and boxes for all else. Keep it at two. Every list that a ray has to search
   costs time, even an empty one.
-- **Wires are (start, end) pairs**, sorted along their track, and they never overlap. `intersectTrack`
-  finds them by binary search. Vias are short wires on the tracks of the metal above.
+- **Only tiles near the camera are on the GPU.** Everything outside the cells is cut into tiles of
+  65.5 µm. The page's memory has all of them, and `TileCache` one buffer for those that rays need.
+  Where one is missing, rays read the maps, so images are blurred there but have no holes. Don't add
+  buffers for all shapes of a design.
+- **The GPU sorts one batch at a time**, because that takes several times the memory of its shapes.
+  Every tile is in one batch per layer. Its map is drawn right after sorting it.
+- **Wires are (start, end) pairs** within a tile, sorted along their track, and they never overlap.
+  `intersectTrack` finds them by binary search. Vias are short wires on the tracks of the metal above.
+  A track on the edge between two tiles is in both.
 - **Repeating wires are stored as runs**, such as the vias of power rails and metal fill. A run is one
   pair for many equal shapes. Each layer has one length and step for all its runs. Where a run
   overlaps anything else, `splitRuns` takes the runs on that track apart.
@@ -90,8 +101,8 @@ To launch the app and look at it, use the `run-viewer` skill.
   inside the metal of the cells in one row is hidden.
 - **Never drop shapes silently.** Count what can't be drawn in `Layout.skipped`. The panel
   with statistics shows it.
-- **All loose shapes share one buffer.** The trace pass uses all 8 storage buffers that WebGPU
-  guarantees per stage.
+- **All loose shapes share one buffer**, the one with the tiles. The trace pass uses all 8 storage
+  buffers that WebGPU guarantees per stage.
 - **Check WGSL on a GPU.** Type checks and unit tests don't compile the shaders. `move` and `from`
   are reserved words, and `a < b, c > d` is read as a template.
 - **Shader coordinates are relative to a site and row near the camera.** 32-bit floats are too coarse
@@ -109,7 +120,8 @@ To launch the app and look at it, use the `run-viewer` skill.
   colors closer to the real ones. Only the walls count where metal covers an end. A layer is a via if
   its tracks are those `of` another one.
 - **Maps are a texture,** because all storage buffers are taken. It is compressed (BC4) if the GPU can.
-  All maps together stay below `MAX_BYTES`, so large layouts get wider squares.
+  All maps together stay below `MAX_BYTES`, so large layouts get wider squares. The page's memory has
+  the maps of all layers, and the GPU those of the visible ones.
 - **Coverage is exact.** `measure` counts overlapping shapes once. SRAM cells overlap a lot, and
   counting them twice changes their colors.
 - **Compare columns with the real shapes after changing either.** Average many rays per pixel with
@@ -135,6 +147,8 @@ To launch the app and look at it, use the `run-viewer` skill.
   cell hide problems with memory and speed, so measure with flat ones.
 - **Reserve before writing.** `RecordList.reserve` can replace `current`, so get `current` afterwards.
 - **Standard cells come first,** and then one job per layer, because cells hide some of the shapes.
+- **Workers only get what they need.** `cutJob` copies the shapes and places near a part of a layer,
+  and jobs let go of theirs. Lists of places can take more memory than the shapes.
 
 ## PDK data
 

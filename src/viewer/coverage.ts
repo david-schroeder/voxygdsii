@@ -2,9 +2,8 @@ import type { Tech, TechLayer } from "@/pdk/tech";
 
 import type { CellLibrary } from "./cell-library";
 import { BLOCK, COVERAGE_WGSL, WORKGROUP_BLOCKS } from "./coverage.wgsl";
-import type { Layout } from "./layout";
-import type { LooseLayer } from "./loose-layers";
-import { checkSize } from "./sorter";
+import { TILE_BITS, type Extent, type LayerGrid } from "./loose-layers";
+import { checkSize, edgesOf, trackNumbers, type SortedBatch } from "./sorter";
 
 /** Most memory that the maps of a layout may take. Larger layouts get coarser ones. */
 const MAX_BYTES = 256e6;
@@ -14,69 +13,86 @@ const LEVELS = 6;
 const SIZE_STEP = BLOCK * 2 ** (LEVELS - 1);
 /** Rows of texture data have to start at multiples of this many bytes. */
 const ROW_BYTES = 256;
+/** Size of the shader's struct `Sizes`. */
+const SIZES_BYTES = 144;
 
 // Ends of a via that metal covers.
 const COVERED_TOP = 1;
 const COVERED_BOTTOM = 2;
 
-/** The lists of a layer that rays search, in GPU memory. Null if it has no such shapes. */
-export interface LooseLists {
-  /** As in `SortedWires`. */
-  wires: { starts: GPUBufferBinding; wires: GPUBufferBinding } | null;
-  /** As in `SortedBoxes`. */
-  boxes: { starts: GPUBufferBinding; pieces: GPUBufferBinding } | null;
-}
-
 /**
  * How to map which share of each square of a layer is covered by its shapes. Rays from far away
- * read these maps instead of searching the shapes.
+ * read these maps instead of searching the shapes. All layers have a map of the same size.
  */
 export interface CoveragePlan {
-  /** Which of the layout's loose layers have a map. */
-  layers: number[];
   /** The finest squares are 2 ** squareBits grid units wide. */
   squareBits: number;
+  /** Where the maps start, in grid units from the corner of the first site. */
+  corner: [x: number, y: number];
   /** Number of squares side by side and on top of each other in the finest version. */
   width: number;
   height: number;
 }
 
+/** Stands in for the maps of layouts that have none. */
+export const NO_MAPS: CoveragePlan = {
+  ...{ squareBits: 0, corner: [0, 0], width: SIZE_STEP, height: SIZE_STEP },
+};
+
+/** A layer that gets a map, and how wide its bins are. */
+type PlannedLayer = Pick<LayerGrid, "layer" | "binBits">;
+
 /**
- * Plans the maps of all layers that aren't hidden. Vias with metal on both ends only get one if
- * they are taller than a square is wide. The metal hides most of the others, and colors are as
- * close to those of the real shapes without them. `hidden` has indices into `Tech.layers`.
+ * Plans the maps for an extent, with as fine squares as there is memory for. It counts those
+ * maps that are needed while no layer is hidden.
  */
 export function planCoverage(
-  loose: LooseLayer[],
-  { tech, nmPerUnit }: Pick<CellLibrary, "tech" | "nmPerUnit">,
+  loose: PlannedLayer[],
+  extent: Extent,
+  library: Pick<CellLibrary, "tech" | "nmPerUnit">,
   bytesPerSquare: number,
   largestSize: number,
-  hidden: ReadonlySet<number> = new Set(),
 ): CoveragePlan {
-  const visible = [...loose.keys()].filter((index) => !hidden.has(loose[index].layer));
-  const always = visible.filter(
-    (index) => coveredEnds(tech, loose[index].layer, hidden) !== (COVERED_TOP | COVERED_BOTTOM),
-  );
-  if (always.length === 0) {
-    return { layers: [], squareBits: 0, width: SIZE_STEP, height: SIZE_STEP };
-  }
+  const nothing: ReadonlySet<number> = new Set();
   // The narrowest wires are about 8 times narrower than these squares.
-  let squareBits = Math.min(...always.map((index) => loose[index].bins.bits)) - 1;
+  const flat = mappedLayers(loose, library, Infinity, nothing).map((index) => loose[index]);
+  let squareBits = Math.min(...(flat.length > 0 ? flat : loose).map(({ binBits }) => binBits)) - 1;
   for (; ; squareBits++) {
+    // Tiles have to consist of whole blocks.
+    if (squareBits > TILE_BITS - Math.log2(BLOCK)) throw new Error("The layout is too large");
     const square = 2 ** squareBits;
-    const layers = visible.filter(
-      (index) =>
-        always.includes(index) || tech.layers[loose[index].layer].thickness > square * nmPerUnit,
-    );
-    const [width, height] = (["width", "height"] as const).map((side) => {
-      const squares = Math.max(...layers.map((index) => loose[index].bins[side])) / square;
+    const step = square * BLOCK;
+    const corner = [extent[0], extent[1]].map((v) => Math.floor(v / step) * step);
+    const [width, height] = corner.map((v, axis) => {
+      const squares = (extent[axis + 2] - v) / square;
       return Math.max(Math.ceil(squares / SIZE_STEP), 1) * SIZE_STEP;
     });
-    const bytes = layers.length * mapBytes(width, height, bytesPerSquare);
+    const maps = mappedLayers(loose, library, squareBits, nothing).length;
+    const bytes = maps * mapBytes(width, height, bytesPerSquare);
     if (bytes <= MAX_BYTES && Math.max(width, height) <= largestSize) {
-      return { layers, squareBits, width, height };
+      return { squareBits, corner: [corner[0], corner[1]], width, height };
     }
   }
+}
+
+/**
+ * Finds the layers that rays need a map of, as indices into `loose`. Vias with metal on both ends
+ * only do if they are taller than a square is wide. The metal hides most of the others, and
+ * colors are as close to those of the real shapes without them. `hidden` has indices into
+ * `Tech.layers`.
+ */
+export function mappedLayers(
+  loose: Pick<LayerGrid, "layer">[],
+  { tech, nmPerUnit }: Pick<CellLibrary, "tech" | "nmPerUnit">,
+  squareBits: number,
+  hidden: ReadonlySet<number>,
+): number[] {
+  return [...loose.keys()].filter((index) => {
+    const { layer } = loose[index];
+    if (hidden.has(layer)) return false;
+    const isCovered = coveredEnds(tech, layer, hidden) === (COVERED_TOP | COVERED_BOTTOM);
+    return !isCovered || tech.layers[layer].thickness > 2 ** squareBits * nmPerUnit;
+  });
 }
 
 /** Size of a map with all its versions. All coarser ones together add a third. */
@@ -99,7 +115,26 @@ export function coveredEnds({ layers }: Tech, layer: number, hidden: ReadonlySet
   return (above ? COVERED_TOP : 0) | (below ? COVERED_BOTTOM : 0);
 }
 
-/** Draws the maps on the GPU, from the sorted shapes. */
+/** One version of a map in the page's memory, in the texture's format. */
+interface MapLevel {
+  data: Uint8Array<ArrayBuffer>;
+  bytesPerRow: number;
+  /** Size in squares. */
+  width: number;
+  height: number;
+}
+
+/** A map in the page's memory, from the finest version to the coarsest. */
+export type StoredMap = MapLevel[];
+
+/** A map that is being drawn. */
+interface Drawing {
+  /** The shares of squares in the next coarser version, and the finest version's texture. */
+  coarser: GPUBuffer;
+  data: GPUBuffer;
+}
+
+/** Draws the maps on the GPU, from sorted shapes. */
 export class CoverageMapper {
   /** Bytes per square. Compressed textures take half as much, but not every GPU has them. */
   private readonly bytesPerSquare: number;
@@ -120,113 +155,179 @@ export class CoverageMapper {
     );
   }
 
-  plan({ loose, library }: Layout, hidden: ReadonlySet<number>): CoveragePlan {
+  plan(
+    loose: PlannedLayer[],
+    extent: Extent,
+    library: Pick<CellLibrary, "tech" | "nmPerUnit">,
+  ): CoveragePlan {
     const { maxTextureDimension2D } = this.device.limits;
-    return planCoverage(loose, library, this.bytesPerSquare, maxTextureDimension2D, hidden);
+    return planCoverage(loose, extent, library, this.bytesPerSquare, maxTextureDimension2D);
   }
 
-  /** Size of a single layer's map, in bytes. */
-  sizeOf({ width, height }: CoveragePlan): number {
-    return mapBytes(width, height, this.bytesPerSquare);
+  /** Starts an empty map. */
+  start(plan: CoveragePlan): Drawing {
+    const { columns, rows, bytesPerRow, lines } = this.levelOf(plan, 0);
+    const { STORAGE, COPY_SRC } = GPUBufferUsage;
+    return {
+      coarser: this.createBuffer(columns * rows * 8, STORAGE),
+      data: this.createBuffer(bytesPerRow * lines, STORAGE | COPY_SRC),
+    };
   }
 
-  /** Creates an empty texture for the maps, with one layer for each. */
-  createTexture({ layers, width, height }: CoveragePlan): GPUTexture {
-    return this.device.createTexture({
+  /** Draws some tiles on the finest version of a map. */
+  draw({ coarser, data }: Drawing, plan: CoveragePlan, grid: LayerGrid, shapes: SortedBatch): void {
+    const { device } = this;
+    const { wires, boxes } = shapes.onGpu;
+    const encoder = device.createCommandEncoder();
+    const sizes = this.createSizes(plan, 0, [
+      ...plan.corner.map((v) => v / (BLOCK * 2 ** plan.squareBits)),
+      ...[grid.binBits, wires ? 1 : 0, boxes ? 1 : 0],
+      ...shapeNumbers(grid),
+    ]);
+    // Stands in for the lists that the tiles don't have.
+    const nothing = this.createBuffer(16, GPUBufferUsage.STORAGE);
+    const lists = [wires?.starts, wires?.wires, boxes?.starts, boxes?.pieces];
+    const pass = encoder.beginComputePass();
+    pass.setPipeline(this.measure);
+    pass.setBindGroup(
+      0,
+      this.createGroup(this.measure, [
+        [0, sizes],
+        ...lists.map((list, i) => [i + 1, list ?? nothing] as [number, GPUBuffer]),
+        ...([
+          [6, coarser],
+          [7, data],
+          [8, shapes.tiles],
+        ] as [number, GPUBuffer][]),
+      ]),
+    );
+    const blocks = 2 ** (TILE_BITS - plan.squareBits) / BLOCK;
+    const groups = Math.ceil(blocks / WORKGROUP_BLOCKS);
+    pass.dispatchWorkgroups(groups, groups, shapes.tiles.size / 8);
+    pass.end();
+    device.queue.submit([encoder.finish()]);
+    // Work that was submitted still finishes.
+    [sizes, nothing].forEach((buffer) => buffer.destroy());
+  }
+
+  /** Makes the coarser versions of a map, and moves all of it to the page's memory. */
+  async finish(drawing: Drawing, plan: CoveragePlan): Promise<StoredMap> {
+    const { device } = this;
+    const { STORAGE, COPY_SRC, COPY_DST, MAP_READ } = GPUBufferUsage;
+    const encoder = device.createCommandEncoder();
+    const levels = Array.from({ length: LEVELS }, (_, level) => this.levelOf(plan, level));
+    const total = levels.reduce((sum, { bytesPerRow, lines }) => sum + bytesPerRow * lines, 0);
+    const copy = this.createBuffer(total, MAP_READ | COPY_DST);
+    const temporary = [drawing.coarser, drawing.data, copy];
+    let finer = drawing.coarser;
+    let at = 0;
+    for (const [level, { columns, rows, bytesPerRow, lines }] of levels.entries()) {
+      let { data } = drawing;
+      if (level > 0) {
+        const sizes = this.createSizes(plan, level, []);
+        const coarser = this.createBuffer(columns * rows * 8, STORAGE);
+        data = this.createBuffer(bytesPerRow * lines, STORAGE | COPY_SRC);
+        temporary.push(sizes, coarser, data);
+        const pass = encoder.beginComputePass();
+        pass.setPipeline(this.halve);
+        pass.setBindGroup(
+          0,
+          this.createGroup(this.halve, [
+            [0, sizes],
+            [5, finer],
+            [6, coarser],
+            [7, data],
+          ]),
+        );
+        const groups = [columns, rows].map((blocks) => Math.ceil(blocks / WORKGROUP_BLOCKS));
+        pass.dispatchWorkgroups(groups[0], groups[1]);
+        pass.end();
+        finer = coarser;
+      }
+      encoder.copyBufferToBuffer(data, 0, copy, at, bytesPerRow * lines);
+      at += bytesPerRow * lines;
+    }
+    device.queue.submit([encoder.finish()]);
+    await copy.mapAsync(GPUMapMode.READ);
+    const all = new Uint8Array(copy.getMappedRange()).slice();
+    temporary.forEach((buffer) => buffer.destroy());
+
+    at = 0;
+    return levels.map(({ columns, rows, bytesPerRow, lines }) => {
+      const data = all.subarray(at, (at += bytesPerRow * lines));
+      return { data, bytesPerRow, width: columns * BLOCK, height: rows * BLOCK };
+    });
+  }
+
+  /** Creates a texture with one layer for each map. */
+  createTexture({ width, height }: CoveragePlan, maps: StoredMap[]): GPUTexture {
+    const texture = this.device.createTexture({
       label: "coverage",
-      size: [width, height, Math.max(layers.length, 1)],
+      size: [width, height, Math.max(maps.length, 1)],
       format: this.format,
       mipLevelCount: LEVELS,
       usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
     });
+    for (const [index, levels] of maps.entries()) {
+      for (const [mipLevel, { data, bytesPerRow, width, height }] of levels.entries()) {
+        this.device.queue.writeTexture(
+          { texture, mipLevel, origin: [0, 0, index] },
+          data,
+          { bytesPerRow },
+          [width, height],
+        );
+      }
+    }
+    return texture;
   }
 
-  /** Draws all versions of a layer's map. `index` is its place in the plan. */
-  draw(
-    texture: GPUTexture,
-    index: number,
-    { squareBits, width, height }: CoveragePlan,
-    layer: LooseLayer,
-    { wires, boxes }: LooseLists,
-  ): void {
-    const { device } = this;
-    const encoder = device.createCommandEncoder();
-    const temporary: GPUBuffer[] = [];
-    const createBuffer = (size: number, usage: number) => {
-      checkSize(device, size);
-      const buffer = device.createBuffer({ size, usage });
-      temporary.push(buffer);
-      return buffer;
-    };
-    const { STORAGE, UNIFORM, COPY_SRC, COPY_DST } = GPUBufferUsage;
-    // Stands in for the lists that the layer doesn't have.
-    const nothing = { buffer: createBuffer(16, STORAGE) };
-    let finer: GPUBufferBinding = nothing;
-    for (let level = 0; level < LEVELS; level++) {
-      const columns = width / BLOCK / 2 ** level;
-      const rows = height / BLOCK / 2 ** level;
-      const blockBytes = BLOCK * BLOCK * this.bytesPerSquare;
-      // Compressed textures come in rows of blocks, and others in rows of squares.
-      const lines = this.bytesPerSquare < 1 ? rows : rows * BLOCK;
-      const lineBytes = (columns * blockBytes * rows) / lines;
-      const bytesPerRow = Math.ceil(lineBytes / ROW_BYTES) * ROW_BYTES;
-      const sizes = new Int32Array(32);
-      sizes.set([columns, rows, bytesPerRow / 4, squareBits]);
-      sizes.set(shapeSizes(layer), 4);
-      const uniform = createBuffer(sizes.byteLength, UNIFORM | COPY_DST);
-      device.queue.writeBuffer(uniform, 0, sizes);
-      const coarser = { buffer: createBuffer(Math.max(columns * rows * 8, 16), STORAGE) };
-      const data = createBuffer(bytesPerRow * lines, STORAGE | COPY_SRC);
+  /** Size of a single layer's map in GPU memory, in bytes. */
+  sizeOf({ width, height }: CoveragePlan): number {
+    return mapBytes(width, height, this.bytesPerSquare);
+  }
 
-      const pipeline = level === 0 ? this.measure : this.halve;
-      const lists = [wires?.starts, wires?.wires, boxes?.starts, boxes?.pieces];
-      const inputs: [number, GPUBufferBinding][] =
-        level === 0
-          ? lists.map((list, i) => [i + 1, list ?? nothing] as [number, GPUBufferBinding])
-          : [[5, finer]];
-      const pass = encoder.beginComputePass();
-      pass.setPipeline(pipeline);
-      pass.setBindGroup(
-        0,
-        device.createBindGroup({
-          layout: pipeline.getBindGroupLayout(0),
-          entries: [
-            [0, { buffer: uniform }] as const,
-            ...inputs,
-            [6, coarser] as const,
-            [7, { buffer: data }] as const,
-          ].map(([binding, resource]) => ({ binding, resource })),
-        }),
-      );
-      pass.dispatchWorkgroups(
-        Math.ceil(columns / WORKGROUP_BLOCKS),
-        Math.ceil(rows / WORKGROUP_BLOCKS),
-      );
-      pass.end();
-      encoder.copyBufferToTexture(
-        { buffer: data, bytesPerRow },
-        { texture, mipLevel: level, origin: [0, 0, index] },
-        [columns * BLOCK, rows * BLOCK],
-      );
-      finer = coarser;
-    }
-    device.queue.submit([encoder.finish()]);
-    // Work that was submitted still finishes.
-    temporary.forEach((buffer) => buffer.destroy());
+  /** Size of a version of a map, in blocks, and how its data is arranged. */
+  private levelOf({ width, height }: CoveragePlan, level: number) {
+    const [columns, rows] = [width, height].map((v) => v / BLOCK / 2 ** level);
+    const blockBytes = BLOCK * BLOCK * this.bytesPerSquare;
+    // Compressed textures come in rows of blocks, and others in rows of squares.
+    const lines = this.bytesPerSquare < 1 ? rows : rows * BLOCK;
+    const lineBytes = (columns * blockBytes * rows) / lines;
+    return { columns, rows, lines, bytesPerRow: Math.ceil(lineBytes / ROW_BYTES) * ROW_BYTES };
+  }
+
+  /** Creates the shader's `Sizes`. */
+  private createSizes(plan: CoveragePlan, level: number, others: number[]): GPUBuffer {
+    const { columns, rows, bytesPerRow } = this.levelOf(plan, level);
+    const sizes = new Int32Array(SIZES_BYTES / 4);
+    sizes.set([columns, rows, bytesPerRow / 4, plan.squareBits, ...others]);
+    const { UNIFORM, COPY_DST } = GPUBufferUsage;
+    const buffer = this.createBuffer(sizes.byteLength, UNIFORM | COPY_DST);
+    this.device.queue.writeBuffer(buffer, 0, sizes);
+    return buffer;
+  }
+
+  private createBuffer(bytes: number, usage: number): GPUBuffer {
+    const size = Math.max(bytes, 16);
+    checkSize(this.device, size);
+    return this.device.createBuffer({ size, usage });
+  }
+
+  private createGroup(pipeline: GPUComputePipeline, buffers: [number, GPUBuffer][]): GPUBindGroup {
+    return this.device.createBindGroup({
+      layout: pipeline.getBindGroupLayout(0),
+      entries: buffers.map(([binding, buffer]) => ({ binding, resource: { buffer } })),
+    });
   }
 }
 
-/** The part of the shader's `Sizes` that describes the shapes of a layer. */
-function shapeSizes({ bins, wires, boxes }: LooseLayer): number[] {
-  const grid = [bins.bits, bins.columns, boxes ? bins.rows : 0];
-  if (!wires) return grid;
-  const { tracks, trackCount, origin, repeat } = wires;
-  const { direction, period, width, offsets } = tracks;
-  const isHorizontal = direction === "horizontal";
-  const [along, across] = isHorizontal ? [bins.x, bins.y] : [bins.y, bins.x];
+/** The part of the shader's `Sizes` that describes the tracks of a layer. */
+function shapeNumbers({ tracks }: LayerGrid): number[] {
+  if (!tracks) return [];
+  const { repeat } = tracks;
   return [
-    ...[...grid, trackCount, isHorizontal ? 0 : 1, origin.along - along, period, width],
-    ...[offsets.length, repeat?.length ?? 0, repeat?.step ?? 1, 0],
-    ...offsets.map((offset) => origin.across - across + offset - width / 2),
+    ...trackNumbers(tracks),
+    ...[repeat?.length ?? 0, repeat?.step ?? 1, 0, 0, 0],
+    ...edgesOf(tracks.tracks),
   ];
 }

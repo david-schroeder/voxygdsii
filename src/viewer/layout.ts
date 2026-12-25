@@ -29,7 +29,7 @@ export interface Layout {
   layers: Set<number>;
   /** Two numbers per cell: flipX | flipY << 1 | cell << 2 | site << 14, and the row. */
   cells: Uint32Array<ArrayBuffer>;
-  /** What is outside the cells, from the lowest layer to the highest. */
+  /** The layers that have shapes outside the cells, from the lowest to the highest. */
   loose: LooseLayer[];
   /** Number of shapes outside the cells. */
   looseCount: number;
@@ -122,9 +122,8 @@ export class LayoutBuilder {
     const { library, low, high } = this;
     const { layers } = library.tech;
     const loose = looseLayers.toSorted((a, b) => layers[a.layer].bottom - layers[b.layer].bottom);
-    for (const { bins } of loose) {
-      const corners = [bins.x, bins.y, bins.x + bins.width, bins.y + bins.height];
-      const [x0, y0, x1, y1] = corners.map((v) => v * library.nmPerUnit);
+    for (const { extent } of loose) {
+      const [x0, y0, x1, y1] = extent.map((v) => v * library.nmPerUnit);
       this.include(x0, y0, x1, y1);
     }
 

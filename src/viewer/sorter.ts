@@ -1,11 +1,14 @@
 import { SITE_SHIFT, type Layout } from "./layout";
 import {
   bitsFor,
+  LENGTH_BITS,
   splitRuns,
-  type LooseLayer,
+  START_BITS,
+  TILE_BITS,
+  type LayerGrid,
   type PackedBoxes,
-  type PackedWires,
-  type Repeat,
+  type ShapeBatch,
+  type TileTracks,
 } from "./loose-layers";
 import {
   BLOCK_SIZE,
@@ -21,45 +24,56 @@ import {
 const DIGIT_BITS = 4;
 const DIGITS = 2 ** DIGIT_BITS;
 
-/** A layer in GPU memory, sorted so that rays can search it. */
-export interface SortedLayer {
-  /**
-   * One bit per bin, row by row, which is set if there is anything in it. With both wires and
-   * boxes, the numbers of their two maps take turns.
-   */
-  map: GPUBuffer;
-  wires: SortedWires | null;
-  boxes: SortedBoxes | null;
+/**
+ * What a layer has in some tiles, sorted so that rays can search it. The lists are numbers, in GPU
+ * memory or in the page's memory.
+ */
+export interface SortedShapes<List> {
+  wires: SortedWires<List> | null;
+  boxes: SortedBoxes<List> | null;
 }
 
-/** The wires of a layer, sorted and merged. */
-export interface SortedWires {
+/** Wires, sorted by tile, track and start, and merged. */
+export interface SortedWires<List> {
+  /**
+   * One bit per bin, row by row and tile by tile, which is set if there is anything in it. Every
+   * row starts with a new number.
+   */
+  marks: List;
   /** Per track: its first wire. One more at the end has the number of wires. */
-  starts: GPUBuffer;
+  starts: List;
   /**
-   * Per wire: where it starts and ends. The highest bit of the start is set unless all of it
-   * is fill, and that of the end if it is a run. The buffer can be longer than needed.
+   * Per wire: where it starts and ends in the tile. The highest bit of the start is set unless
+   * all of it is fill, and that of the end if it is a run.
    */
-  wires: GPUBuffer;
-  wireCount: number;
-  /** What runs repeat, if there are any. */
-  repeat: Repeat | null;
+  wires: List;
 }
 
-/** The pieces of a layer's boxes, sorted by the row and column of their bin. */
-export interface SortedBoxes {
+/** The pieces of boxes, sorted by the row and column of their bin. */
+export interface SortedBoxes<List> {
+  /** As in `SortedWires`. */
+  marks: List;
   /** Per row of bins: its first piece. One more at the end has the number of pieces. */
-  starts: GPUBuffer;
+  starts: List;
   /** Two numbers per piece, as in `PackedBoxes`. */
-  pieces: GPUBuffer;
-  pieceCount: number;
+  pieces: List;
 }
 
-/** Size of a layer's map: numbers per row, number of maps, and all numbers together. */
-export function mapSize({ bins, wires, boxes }: LooseLayer) {
-  const words = Math.ceil(bins.columns / 32);
-  const maps = wires && boxes ? 2 : 1;
-  return { words, maps, numbers: words * bins.rows * maps };
+/** A batch that has been sorted. */
+export interface SortedBatch {
+  /** The GPU's lists can be longer than needed. */
+  onGpu: SortedShapes<GPUBuffer>;
+  /** As in `ShapeBatch`. */
+  tiles: GPUBuffer;
+  inPage: SortedShapes<Uint32Array>;
+  /** Frees the GPU's lists. */
+  free: () => void;
+}
+
+/** How many bins are side by side in a tile, and how many numbers a map of them has. */
+export function binsPerTile({ binBits }: LayerGrid): { bins: number; marks: number } {
+  const bins = 2 ** (TILE_BITS - binBits);
+  return { bins, marks: (bins * bins) / 32 };
 }
 
 /** A running total or maximum over a list. */
@@ -69,8 +83,8 @@ interface Scan {
 }
 
 /**
- * Sorts the parts of a layout on the GPU, so that rays can find them by binary search.
- * This beats the CPU from about 25,000 shapes. A million take about 20 ms.
+ * Sorts the parts of a layout on the GPU, so that rays can find them by binary search. The result
+ * comes back to the page, which decides what the GPU needs. This beats the CPU from about 25,000 shapes. A million take about 20 ms.
  */
 export class Sorter {
   private readonly count: GPUComputePipeline;
@@ -116,55 +130,97 @@ export class Sorter {
   }
 
   /** Sorts cells by row and site. Returns the start of every row, and the cells. */
-  sortCells({ cells, rowCount }: Layout): { starts: GPUBuffer; placed: GPUBuffer } {
+  async sortCells({
+    cells,
+    rowCount,
+  }: Pick<Layout, "cells" | "rowCount">): Promise<{ starts: Uint32Array; placed: Uint32Array }> {
     const count = cells.length / 2;
-    if (count === 0) {
-      return { starts: createStorage(this.device, 1), placed: createStorage(this.device, 1) };
-    }
+    if (count === 0) return { starts: new Uint32Array(1), placed: new Uint32Array(1) };
     const job = new Job(this.device);
     const sorted = this.sort(job, cells, SITE_SHIFT, 32 + bitsFor(rowCount - 1));
-    const placed = job.createResult(count);
-    const starts = job.createResult(rowCount + 1);
+    const placed = job.createBuffer(count);
+    const starts = job.createBuffer(rowCount + 1);
     const blocks = Math.ceil(count / BLOCK_SIZE);
     const sizes = job.createNumbers(count, blocks, rowCount);
     job.run(this.findRows, [sizes, sorted, placed, starts], blocks);
-    job.submit();
+    const numbers = await job.submitAndRead([starts, rowCount + 1], [placed, count]);
+    const result = { starts: numbers[0].slice(), placed: numbers[1].slice() };
     job.dispose();
-    return { starts, placed };
+    return result;
   }
 
-  /** Sorts everything that a layer has outside the cells. */
-  async sortLayer(layer: LooseLayer): Promise<SortedLayer> {
-    const { wires, boxes } = layer;
-    const map = createStorage(this.device, mapSize(layer).numbers);
-    return {
-      map,
-      wires: wires && (await this.sortWires(wires, layer, map)),
-      boxes: boxes && this.sortBoxes(boxes, layer, map),
+  /** Sorts what a layer has in some tiles. Call `free` on the result. */
+  async sortBatch(grid: LayerGrid, { tiles, wires, boxes }: ShapeBatch): Promise<SortedBatch> {
+    const tileCount = tiles.length / 2;
+    const job = new Job(this.device);
+    const forTiles = job.createResult(tiles.length);
+    this.device.queue.writeBuffer(forTiles, 0, tiles);
+    const { bins, marks } = binsPerTile(grid);
+    const [trackCount, rowCount] = [tileCount * (grid.tracks?.perTile ?? 0), tileCount * bins];
+    const sortedWires = wires && this.sortWires(job, wires, grid, forTiles, tileCount);
+    const sortedBoxes = boxes && this.sortBoxes(job, boxes, grid, tileCount);
+    const onGpu = {
+      wires: sortedWires && sortedWires.lists,
+      boxes: sortedBoxes,
     };
+    const free = () => {
+      const lists = [onGpu.wires, onGpu.boxes].flatMap((lists) => Object.values(lists ?? {}));
+      [forTiles, ...lists].forEach((buffer) => buffer.destroy());
+    };
+
+    const [conflicts, total, wireMarks, trackStarts, allWires, boxMarks, rowStarts, pieces] =
+      await job.submitAndRead(
+        sortedWires && [sortedWires.conflicts, Math.ceil(trackCount / 32)],
+        sortedWires && [sortedWires.begun, 1, sortedWires.begun.size / 4 - 1],
+        sortedWires && [sortedWires.lists.marks, tileCount * marks],
+        sortedWires && [sortedWires.lists.starts, trackCount + 1],
+        wires && sortedWires && [sortedWires.lists.wires, wires.length],
+        sortedBoxes && [sortedBoxes.marks, tileCount * marks],
+        sortedBoxes && [sortedBoxes.starts, rowCount + 1],
+        boxes && sortedBoxes && [sortedBoxes.pieces, boxes.pieces.length],
+      );
+    if (wires && conflicts.some((bits) => bits !== 0)) {
+      const split = splitRuns(wires, grid.tracks!.repeat!, conflicts);
+      job.dispose();
+      free();
+      return this.sortBatch(grid, { tiles, wires: split, boxes });
+    }
+    const inPage = {
+      wires: wires && {
+        ...{ marks: wireMarks.slice(), starts: trackStarts.slice() },
+        wires: allWires.slice(0, total[0] * 2),
+      },
+      boxes: boxes && {
+        ...{ marks: boxMarks.slice(), starts: rowStarts.slice(), pieces: pieces.slice() },
+      },
+    };
+    job.dispose();
+    return { onGpu, tiles: forTiles, inPage, free };
   }
 
-  /** Sorts shapes by track and start, merges those that touch, and marks them on the map. */
-  private async sortWires(
-    packed: PackedWires,
-    layer: LooseLayer,
-    map: GPUBuffer,
-  ): Promise<SortedWires> {
-    const { shapes, trackCount, lengthBits, startBits, repeat } = packed;
+  /** Sorts shapes by track and start, merges those that touch, and marks them on the maps. */
+  private sortWires(
+    job: Job,
+    shapes: Uint32Array<ArrayBuffer>,
+    grid: LayerGrid,
+    tiles: GPUBuffer,
+    tileCount: number,
+  ): { lists: SortedWires<GPUBuffer>; begun: GPUBuffer; conflicts: GPUBuffer } {
+    const { tracks, origin, perTile, repeat } = grid.tracks!;
+    const trackCount = tileCount * perTile;
     const count = shapes.length / 2;
     const blocks = Math.ceil(count / BLOCK_SIZE);
-    const job = new Job(this.device);
-    const firstBit = 2 + lengthBits;
-    const lastBit = firstBit + startBits + bitsFor(trackCount - 1);
+    const firstBit = 2 + LENGTH_BITS;
+    const lastBit = firstBit + START_BITS + bitsFor(trackCount - 1);
     const sorted = this.sort(job, shapes, firstBit, lastBit);
 
     const sizes = job.createNumbers(
-      ...[count, blocks, trackCount, lengthBits, startBits],
+      ...[count, blocks, trackCount, LENGTH_BITS, START_BITS],
       ...[repeat?.length ?? 0, repeat?.step ?? 0],
     );
     const reaches = job.createBuffer(blocks * 2);
     // One more, which will have the total.
-    const begun = job.createBuffer(blocks + 1);
+    const begun = job.createBuffer(Math.max(blocks + 1, 4));
     const wires = job.createResult(count * 2);
     const starts = job.createResult(trackCount + 1);
     const conflicts = job.createBuffer(Math.ceil(trackCount / 32));
@@ -175,57 +231,42 @@ export class Sorter {
     job.runGroup(this.findReaches, createGroup(this.findReaches, [0, 1, 2]), blocks);
     this.scan(job, this.findFurthest, reaches, blocks, 2);
     job.runGroup(this.countWires, createGroup(this.countWires, [0, 1, 2, 3, 6]), blocks);
-    this.scan(job, this.sumUp, begun, blocks + 1, 1);
+    this.scan(job, this.sumUp, begun, begun.size / 4, 1);
     job.runGroup(this.writeWires, createGroup(this.writeWires, [0, 1, 2, 3, 4, 5]), blocks);
-    const { tracks, origin } = packed;
-    const { bins } = layer;
-    const { words, maps } = mapSize(layer);
-    const along = tracks.direction === "horizontal" ? 0 : 1;
-    const [x, y] = along === 0 ? [origin.along, origin.across] : [origin.across, origin.along];
-    const [fromLeft, fromBottom] = [x - bins.x, y - bins.y];
-    const [start, across] = along === 0 ? [fromLeft, fromBottom] : [fromBottom, fromLeft];
-    const grid = job.createNumbers(
-      ...[count, blocks, words, bins.bits, firstBit, startBits],
-      ...[along, start, tracks.period, tracks.width, tracks.offsets.length, maps],
-      ...tracks.offsets.map((offset) => across + offset - tracks.width / 2),
+
+    const marks = job.createResult(tileCount * binsPerTile(grid).marks);
+    const forMarks = job.createNumbers(
+      ...[count, blocks, grid.binBits, firstBit, START_BITS],
+      ...trackNumbers({ tracks, origin, perTile, repeat }),
+      ...[0, ...edgesOf(tracks)],
     );
-    job.run(this.markWires, [grid, sorted, map], blocks);
-    const [[wireCount], conflictTracks] = await job.submitAndRead(
-      { buffer: begun, first: blocks, count: 1 },
-      { buffer: conflicts, first: 0, count: Math.ceil(trackCount / 32) },
-    );
-    job.dispose();
-    if (conflictTracks.some((bits) => bits !== 0)) {
-      starts.destroy();
-      wires.destroy();
-      return this.sortWires(splitRuns(packed, conflictTracks), layer, map);
-    }
-    return { starts, wires, wireCount, repeat };
+    job.run(this.markWires, [forMarks, sorted, marks, tiles], blocks);
+    return { lists: { marks, starts, wires }, begun, conflicts };
   }
 
-  /** Sorts pieces by the row and column of their bin, and marks them on the map. */
-  private sortBoxes(packed: PackedBoxes, layer: LooseLayer, map: GPUBuffer): SortedBoxes {
-    const { pieces, keys, indexBits, columnBits } = packed;
-    const { bins } = layer;
-    const { words, maps } = mapSize(layer);
+  /** Sorts pieces by the row and column of their bin, and marks them on the maps. */
+  private sortBoxes(
+    job: Job,
+    { pieces, keys, indexBits }: PackedBoxes,
+    grid: LayerGrid,
+    tileCount: number,
+  ): SortedBoxes<GPUBuffer> {
+    const { bins, marks: marksPerTile } = binsPerTile(grid);
+    const rowCount = tileCount * bins;
+    const columnBits = TILE_BITS - grid.binBits;
     const count = pieces.length / 2;
     const blocks = Math.ceil(count / BLOCK_SIZE);
-    const job = new Job(this.device);
-    const sorted = this.sort(job, keys, indexBits, indexBits + columnBits + bitsFor(bins.rows - 1));
+    const sorted = this.sort(job, keys, indexBits, indexBits + columnBits + bitsFor(rowCount - 1));
     const unsorted = job.createBuffer(count * 2);
     this.device.queue.writeBuffer(unsorted, 0, pieces);
     const gathered = job.createResult(count * 2);
-    const starts = job.createResult(bins.rows + 1);
-    const sizes = job.createNumbers(count, blocks, bins.rows, indexBits, columnBits);
+    const starts = job.createResult(rowCount + 1);
+    const sizes = job.createNumbers(count, blocks, rowCount, indexBits, columnBits);
     job.run(this.gather, [sizes, sorted, unsorted, gathered, starts], blocks);
-    const grid = job.createNumbers(
-      ...[count, blocks, words, bins.bits, indexBits, columnBits],
-      ...[0, 0, 0, 0, 0, maps],
-    );
-    job.run(this.markBoxes, [grid, sorted, map], blocks);
-    job.submit();
-    job.dispose();
-    return { starts, pieces: gathered, pieceCount: count };
+    const marks = job.createResult(tileCount * marksPerTile);
+    const forMarks = job.createNumbers(count, blocks, grid.binBits, indexBits, columnBits);
+    job.run(this.markBoxes, [forMarks, sorted, marks], blocks);
+    return { marks, starts, pieces: gathered };
   }
 
   /** Sorts 64-bit numbers by the given bits. */
@@ -320,37 +361,44 @@ class Job {
     this.pass.dispatchWorkgroups(lines > 1 ? DISPATCH_WIDTH : workgroups, lines);
   }
 
-  submit(): void {
-    this.pass.end();
-    this.device.queue.submit([this.encoder.finish()]);
-  }
-
-  /** Runs everything and returns some stretches of numbers from buffers. */
+  /**
+   * Runs everything and returns numbers from buffers: a certain count of each, from the start or
+   * from the given place on. The lists are gone after `dispose`, and empty where the part is null.
+   */
   async submitAndRead(
-    ...parts: { buffer: GPUBuffer; first: number; count: number }[]
+    ...parts: ([buffer: GPUBuffer, count: number, first?: number] | null)[]
   ): Promise<Uint32Array[]> {
     this.pass.end();
-    const usage = GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST;
-    const copy = this.createBuffer(
-      parts.reduce((sum, { count }) => sum + count, 0),
-      usage,
-    );
+    const total = parts.reduce((sum, part) => sum + (part?.[1] ?? 0), 0);
+    const copy = this.createBuffer(total, GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST);
     let next = 0;
-    for (const { buffer, first, count } of parts) {
+    for (const [buffer, count, first = 0] of parts.filter((part) => part !== null)) {
       this.encoder.copyBufferToBuffer(buffer, first * 4, copy, next * 4, count * 4);
       next += count;
     }
     this.device.queue.submit([this.encoder.finish()]);
     await copy.mapAsync(GPUMapMode.READ);
-    const numbers = new Uint32Array(copy.getMappedRange()).slice();
+    const numbers = new Uint32Array(copy.getMappedRange());
     next = 0;
-    return parts.map(({ count }) => numbers.subarray(next, (next += count)));
+    return parts.map((part) => numbers.subarray(next, (next += part?.[1] ?? 0)));
   }
 
   dispose(): void {
     // Work that was submitted still finishes.
     this.temporary.forEach((buffer) => buffer.destroy());
   }
+}
+
+/** Where tracks are, as the shaders have it. */
+export function trackNumbers({ tracks, origin, perTile }: TileTracks): number[] {
+  const { direction, period, width, offsets } = tracks;
+  const along = direction === "horizontal" ? 0 : 1;
+  return [along, origin, period, width, offsets.length, perTile];
+}
+
+/** The lower edges of the tracks in a period. */
+export function edgesOf({ offsets, width }: TileTracks["tracks"]): number[] {
+  return offsets.map((offset) => offset - width / 2);
 }
 
 /** Creates a buffer that is filled with zeros. */

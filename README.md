@@ -37,6 +37,9 @@ Choose _Open GDSII file…_ or drop a file on the page. It can be gzipped, and i
 computer. The viewer finds out by itself which PDK the file is made with. If the file has several cells
 that are in no other, it shows the largest.
 
+The whole design has to fit into the browser's memory, but not into the GPU's. The GPU only gets the
+shapes near the camera. Moving on can look blurred for a moment, until those there are loaded.
+
 Without a file of your own, you can look at the PDKs' standard cells, or [add an
 example](#example-design).
 

@@ -12,11 +12,25 @@ export class CellCover {
   private readonly cells: Uint32Array;
   /** Where the cells of each row start. One more at the end has the number of cells. */
   private readonly starts: Uint32Array;
+  /**
+   * Every row is cut into equal stretches. For each, the last cell that starts in one before it, or
+   * the one before the row. There are about as many stretches as cells, so that finding a cell takes
+   * a step or two.
+   */
+  private readonly before: Int32Array;
+  private readonly stretch: number;
+  private readonly perRow: number;
   private readonly infos: CellInfo[];
   /** By the index of the cell. */
   private readonly rects: Rect[][];
   private readonly site: number;
   private readonly row: number;
+  /**
+   * By y in the space of a cell, counted from `lowest`: up to where any of the cells has something,
+   * without a gap. Most boxes reach past that, so there is no need to look for the cells there.
+   */
+  private readonly reach: Int32Array;
+  private readonly lowest: number;
 
   /**
    * Takes two numbers per cell, like those in `Layout.cells`. `origin` is the corner of the first
@@ -33,6 +47,8 @@ export class CellCover {
     this.site = library.tech.site.width / library.nmPerUnit;
     this.row = library.tech.site.height / library.nmPerUnit;
 
+    ({ lowest: this.lowest, reach: this.reach } = this.findReach());
+
     const hasLayer = (i: number) => this.rects[unpackCell(placed[i]).index].length > 0;
     let rowCount = 0;
     for (let i = 1; i < placed.length; i += 2) rowCount = Math.max(rowCount, placed[i] + 1);
@@ -44,10 +60,46 @@ export class CellCover {
     for (let i = 0; i < placed.length; i += 2) {
       if (hasLayer(i)) this.cells[next[placed[i + 1]]++] = placed[i];
     }
-    // The site is in the highest bits.
+    let lastSite = 0;
+    for (const cell of this.cells) lastSite = Math.max(lastSite, cell >>> SITE_SHIFT);
+    // The list may only have cells of some rows.
+    let usedRows = 0;
     for (let row = 0; row < rowCount; row++) {
-      this.cells.subarray(this.starts[row], this.starts[row + 1]).sort();
+      if (this.starts[row + 1] > this.starts[row]) usedRows++;
     }
+    this.stretch = Math.ceil((usedRows * (lastSite + 1)) / Math.max(this.cells.length, 1)) || 1;
+    this.perRow = Math.floor(lastSite / this.stretch) + 1;
+    this.before = new Int32Array(rowCount * this.perRow);
+    for (let row = 0; row < rowCount; row++) {
+      // The site is in the highest bits.
+      this.cells.subarray(this.starts[row], this.starts[row + 1]).sort();
+      let i = this.starts[row];
+      for (let k = 0; k < this.perRow; k++) {
+        const site = k * this.stretch;
+        while (i < this.starts[row + 1] && this.cells[i] >>> SITE_SHIFT < site) i++;
+        this.before[row * this.perRow + k] = i - 1;
+      }
+    }
+  }
+
+  private findReach(): { lowest: number; reach: Int32Array } {
+    const ranges = this.rects.flatMap((rects, index) => {
+      const height = this.infos[index].space[1];
+      // Every other row is upside down.
+      return rects.flatMap(({ y0, y1 }) => [
+        [y0, y1],
+        [height - y1, height - y0],
+      ]);
+    });
+    // Shapes can reach out of the row on both sides.
+    const lowest = ranges.reduce((low, [y0]) => Math.min(low, y0), 0);
+    const highest = ranges.reduce((high, [, y1]) => Math.max(high, y1), 0);
+    const reach = new Int32Array(highest - lowest);
+    for (const [y0, y1] of ranges) reach.fill(1, y0 - lowest, y1 - lowest);
+    for (let i = reach.length - 1; i >= 0; i--) {
+      if (reach[i] === 1) reach[i] = Math.max(reach[i + 1] ?? 0, i + 1);
+    }
+    return { lowest, reach: reach.map((v) => v + lowest) };
   }
 
   /** Whether cells hide a box. Its position is in grid units from the design's origin. */
@@ -69,6 +121,9 @@ export class CellCover {
   private rowHides(row: number, x0: number, y0: number, x1: number, y1: number): boolean {
     const { cells, starts } = this;
     if (row < 0 || row + 1 >= starts.length) return false;
+    const bottom = y0 - row * this.row;
+    // Outside of the list, nothing has any metal.
+    if (!(y1 - row * this.row <= this.reach[bottom - this.lowest])) return false;
     let x = x0;
     for (let i = this.lastBefore(row, x0); i < starts[row + 1] && x < x1; i++) {
       if (i < starts[row]) return false;
@@ -93,19 +148,22 @@ export class CellCover {
 
   /** The last cell of a row that starts at or before x, or the one before the row. */
   private lastBefore(row: number, x: number): number {
+    const { cells, starts, before, stretch, perRow } = this;
     const site = Math.floor(x / this.site);
-    let [low, high] = [this.starts[row], this.starts[row + 1]];
-    while (low < high) {
-      const middle = (low + high) >> 1;
-      if (this.cells[middle] >>> SITE_SHIFT <= site) low = middle + 1;
-      else high = middle;
-    }
-    return low - 1;
+    if (site < 0) return starts[row] - 1;
+    let i = before[row * perRow + Math.min(Math.floor(site / stretch), perRow - 1)];
+    while (i + 1 < starts[row + 1] && cells[i + 1] >>> SITE_SHIFT <= site) i++;
+    return i;
   }
 }
 
 /** Whether the rectangles from `next` on cover all of a box together. */
 function isCovered({ x0, y0, x1, y1 }: Rect, rects: Rect[], next: number): boolean {
+  // Mostly, a single one does.
+  for (let i = next; i < rects.length; i++) {
+    const rect = rects[i];
+    if (rect.x0 <= x0 && rect.y0 <= y0 && rect.x1 >= x1 && rect.y1 >= y1) return true;
+  }
   for (let i = next; i < rects.length; i++) {
     const rect = rects[i];
     if (rect.x0 >= x1 || rect.x1 <= x0 || rect.y0 >= y1 || rect.y1 <= y0) continue;

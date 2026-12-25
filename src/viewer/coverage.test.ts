@@ -1,25 +1,15 @@
 import { describe, expect, test } from "vitest";
 
 import { PDKS } from "@/pdk";
-import type { Tracks } from "@/pdk/tech";
 
-import { coveredEnds, planCoverage } from "./coverage";
-import { LooseLayerBuilder } from "./loose-layers";
+import { coveredEnds, mappedLayers, planCoverage } from "./coverage";
+import type { Extent } from "./loose-layers";
 
 const [{ tech }, { tech: tallTech }] = PDKS;
 const library = { tech, nmPerUnit: 0.25 };
 
-const tracks: Tracks = { direction: "horizontal", width: 72, period: 144, offsets: [0] };
-const origin = { x: 0, y: 0 };
-
-/** A layer with a single wire, whose track number tells how far up it is. */
-function layerWith(name: string, track: number, length: number, { layers } = tech) {
-  const index = layers.findIndex((layer) => layer.name === name);
-  const builder = new LooseLayerBuilder(index, tracks);
-  builder.addWire(0, 0, length, false);
-  builder.addWire(track, 0, length, false);
-  return builder.finish(origin);
-}
+const layersOf = (names: string[], binBits = 10, { layers } = tech) =>
+  names.map((name) => ({ layer: layers.findIndex((layer) => layer.name === name), binBits }));
 
 const indicesOf = (names: string[], { layers } = tech) =>
   new Set(names.map((name) => layers.findIndex((layer) => layer.name === name)));
@@ -38,54 +28,69 @@ test.each([tech, tallTech])("finds the metal on both ends of every via ($name)",
   expect(coveredEnds(tech, m3, new Set())).toBe(0);
 });
 
-describe("planCoverage", () => {
-  test("covers the largest layer with squares half as wide as a bin", () => {
-    const loose = [layerWith("M2", 10, 1000), layerWith("M4", 600, 200_000)];
-    // The wires reach over 390.6 x 168.8 squares.
-    expect(loose[1].bins.bits).toBe(10);
-    expect(planCoverage(loose, library, 0.5, 8192)).toEqual({
-      ...{ layers: [0, 1], squareBits: 9, width: 512, height: 256 },
-    });
-  });
+describe("mappedLayers", () => {
+  const names = ["M2", "V2", "M3", "V3", "M4"];
+  const mapped = (squareBits: number, ...hidden: string[]) =>
+    mappedLayers(layersOf(names), library, squareBits, indicesOf(hidden)).map((i) => names[i]);
 
   test("leaves out flat vias, whatever is left", () => {
-    const names = ["M2", "V2", "M3", "V3"];
-    const loose = names.map((name) => layerWith(name, 1, 100));
-    expect(planCoverage(loose, library, 0.5, 8192).layers).toEqual([0, 2]);
-    expect(planCoverage([loose[1]], library, 0.5, 8192)).toMatchObject({ layers: [], width: 128 });
-    expect(planCoverage([], library, 0.5, 8192)).toMatchObject({ layers: [], height: 128 });
+    expect(mapped(9)).toEqual(["M2", "M3", "M4"]);
+    expect(mappedLayers(layersOf(["V2"]), library, 9, new Set())).toEqual([]);
   });
 
-  test("maps vias that are taller than a square is wide", () => {
+  test("has vias that are taller than a square is wide", () => {
     const names = ["Metal1", "Via1", "TopVia1", "TopVia2", "TopMetal2"];
-    const loose = names.map((name) => layerWith(name, 1, 100, tallTech));
-    // Squares are 512 nm wide, and the vias are 540, 850 and 2800 nm tall. Then 1024 nm.
-    const plan = (nmPerUnit: number) =>
-      planCoverage(loose, { tech: tallTech, nmPerUnit }, 0.5, 8192).layers;
-    expect(plan(1)).toEqual([0, 1, 2, 3, 4]);
-    expect(plan(2)).toEqual([0, 3, 4]);
+    // The vias are 540, 850 and 2800 nm tall.
+    const mapped = (squareBits: number) =>
+      mappedLayers(
+        layersOf(names, 10, tallTech),
+        { tech: tallTech, nmPerUnit: 1 },
+        squareBits,
+        new Set(),
+      );
+    expect(mapped(9)).toEqual([0, 1, 2, 3, 4]);
+    expect(mapped(10)).toEqual([0, 3, 4]);
   });
 
-  test("leaves out hidden layers, and maps vias that lose their metal", () => {
-    const names = ["M2", "V2", "M3", "V3", "M4"];
-    const loose = names.map((name) => layerWith(name, 1, 100));
-    const plan = (...hidden: string[]) =>
-      planCoverage(loose, library, 0.5, 8192, indicesOf(hidden)).layers.map((i) => names[i]);
-    expect(plan()).toEqual(["M2", "M3", "M4"]);
-    expect(plan("M4")).toEqual(["M2", "M3", "V3"]);
-    expect(plan("M3")).toEqual(["M2", "V2", "V3", "M4"]);
-    expect(plan("M3", "V2")).toEqual(["M2", "V3", "M4"]);
-    expect(plan(...names)).toEqual([]);
+  test("leaves out hidden layers, and has vias that lose their metal", () => {
+    expect(mapped(9, "M4")).toEqual(["M2", "M3", "V3"]);
+    expect(mapped(9, "M3")).toEqual(["M2", "V2", "V3", "M4"]);
+    expect(mapped(9, "M3", "V2")).toEqual(["M2", "V3", "M4"]);
+    expect(mapped(9, ...names)).toEqual([]);
+  });
+});
+
+describe("planCoverage", () => {
+  const plan = (loose: ReturnType<typeof layersOf>, extent: Extent, largestSize = 8192) =>
+    planCoverage(loose, extent, library, 0.5, largestSize);
+
+  test("covers everything with squares half as wide as the smallest bin", () => {
+    const loose = [...layersOf(["M2"], 10), ...layersOf(["M4"], 11), ...layersOf(["V2"], 9)];
+    // Flat vias don't get a map, so their bins don't matter.
+    expect(plan(loose, [0, 0, 200_000, 80_000])).toEqual({
+      ...{ squareBits: 9, corner: [0, 0], width: 512, height: 256 },
+    });
+    expect(plan(layersOf(["V2"], 9), [0, 0, 1, 1])).toMatchObject({ squareBits: 8, width: 128 });
+  });
+
+  test("starts with a whole block of squares", () => {
+    const { corner, width } = plan(layersOf(["M2"]), [-3000, 5000, 62_000, 6000]);
+    // Blocks are 2048 units wide.
+    expect(corner).toEqual([-4096, 4096]);
+    // 65,000 units are 127 squares, but the first one starts 2 squares earlier.
+    expect(width).toBe(256);
   });
 
   test("uses wider squares for layouts that would take too much memory or space", () => {
     // 10 x 10 mm with 0.25 nm per unit.
-    const loose = ["M2", "M3", "M4", "M5", "M6"].map((name) => layerWith(name, 277_777, 4e7));
-    const plan = planCoverage(loose, library, 0.5, 8192);
-    expect(plan).toMatchObject({ squareBits: 13, width: 4992, height: 4992 });
-    expect((5 * plan.width * plan.height * 0.5 * 4) / 3).toBeLessThan(256e6);
+    const loose = layersOf(["M2", "M3", "M4", "M5", "M6"]);
+    const extent: Extent = [0, 0, 4e7, 4e7];
+    const { squareBits, width, height } = plan(loose, extent);
+    expect({ squareBits, width, height }).toEqual({ squareBits: 13, width: 4992, height: 4992 });
+    expect((5 * width * height * 0.5 * 4) / 3).toBeLessThan(256e6);
     // The next finer version would take 4 times as much.
-    expect((5 * plan.width * plan.height * 2 * 4) / 3).toBeGreaterThan(256e6);
-    expect(planCoverage(loose, library, 0.5, 4096)).toMatchObject({ squareBits: 14, width: 2560 });
+    expect((5 * width * height * 2 * 4) / 3).toBeGreaterThan(256e6);
+    expect(plan(loose, extent, 4096)).toMatchObject({ squareBits: 14, width: 2560 });
+    expect(() => plan(loose, extent, 64)).toThrow("too large");
   });
 });

@@ -1,15 +1,20 @@
-import type { Layout } from "./layout";
+import type { StoredLayer, StoredLayout } from "./stored-layout";
 
 /** What a layout takes in GPU memory, in bytes. The image isn't part of it. */
 export interface GpuMemory {
-  /** What is outside the cells, by layer, as in `Layout.loose`. */
-  loose: LooseMemory[];
+  /** The room for shapes outside the cells. */
+  tiles: number;
+  /** How many tiles are in it. */
+  loadedTiles: number;
+  /** The maps for distant views. */
+  maps: number;
   /** The place of every cell, and where the rows start. */
   cells: number;
   /** All cell libraries that are loaded. */
   libraries: number;
 }
 
+/** What a layer has outside the cells, in bytes. */
 export interface LooseMemory {
   wires: number;
   boxes: number;
@@ -21,23 +26,36 @@ export interface LooseMemory {
 
 /** What a layout takes in the page's own memory, in bytes. */
 export interface PageMemory {
+  /** By layer, as in `Layout.loose`. */
+  loose: LooseMemory[];
   cells: number;
-  wires: number;
-  boxes: number;
   library: number;
 }
 
-/** The layout's lists stay in the page's memory, too, so that it can be shown again. */
-export function pageMemoryOf({ cells, loose, library }: Layout): PageMemory {
-  const { layerData, cellData, runData, rectData } = library;
-  const total = (lists: { byteLength: number }[]) =>
-    lists.reduce((sum, { byteLength }) => sum + byteLength, 0);
+/** All of the layout stays in the page's memory, and the GPU gets what it needs from there. */
+export function pageMemoryOf({ layout, cells, rows, loose }: StoredLayout): PageMemory {
+  const { layerData, cellData, runData, rectData } = layout.library;
   return {
-    cells: cells.byteLength,
-    wires: total(loose.flatMap(({ wires }) => wires?.shapes ?? [])),
-    boxes: total(loose.flatMap(({ boxes }) => (boxes ? [boxes.pieces, boxes.keys] : []))),
-    library: total([layerData, cellData, runData, rectData]),
+    loose: loose.map(looseMemoryOf),
+    cells: cells.byteLength + rows.byteLength,
+    library: totalOf([layerData, cellData, runData, rectData]),
   };
+}
+
+function looseMemoryOf({ tiles, map }: StoredLayer): LooseMemory {
+  const memory = { wires: 0, boxes: 0, search: 0, map: totalOf(map.map(({ data }) => data)) };
+  for (const { wires, boxes } of tiles.values()) {
+    memory.wires += wires?.wires.byteLength ?? 0;
+    memory.boxes += boxes?.pieces.byteLength ?? 0;
+    memory.search += totalOf(
+      [wires, boxes].flatMap((lists) => (lists ? [lists.marks, lists.starts] : [])),
+    );
+  }
+  return memory;
+}
+
+function totalOf(lists: { byteLength: number }[]): number {
+  return lists.reduce((sum, { byteLength }) => sum + byteLength, 0);
 }
 
 /** All memory that the page uses, in bytes. Null in browsers other than those based on Chromium. */

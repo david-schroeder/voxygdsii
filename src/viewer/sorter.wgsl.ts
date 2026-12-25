@@ -1,3 +1,5 @@
+import { TILE_BITS } from "./loose-layers";
+
 /** Elements per workgroup. Larger lists are split into blocks of this size. */
 export const BLOCK_SIZE = 256;
 /** Workgroups along x. Longer lists continue along y, because WebGPU limits both. */
@@ -13,6 +15,16 @@ fn bitsOf(value: vec2u, first: u32, count: u32) -> u32 {
     bits = (value.x >> first) | (value.y << (32 - first));
   }
   return select(bits & ((1u << (count & 31)) - 1), bits, count >= 32);
+}
+`;
+
+/** Where the tracks of a tile are. The same as `firstPeriodOf` in `loose-layers.ts`. */
+export const PHASE_OF = /* wgsl */ `
+// Where the first period of a tile begins, from the edge of the tile. The tile and the origin of
+// the tracks count from the corner of the first site.
+fn phaseOf(tile: i32, origin: i32, period: i32) -> i32 {
+  let distance = ((tile << ${TILE_BITS}) - origin) % period;
+  return -select(distance, distance + period, distance < 0) - period;
 }
 `;
 
@@ -390,65 +402,72 @@ fn gather(@builtin(local_invocation_index) i: u32, @builtin(workgroup_id) workgr
 `;
 
 /**
- * Draws a map of a layer, with one bit per bin that tells whether there is anything in it. If
- * the layer has both wires and boxes, they have separate maps, whose numbers take turns.
+ * Draws maps of tiles, with one bit per bin that tells whether there is anything in it. The maps
+ * of all tiles follow each other.
  */
 export const MAP_SHADER = /* wgsl */ `
 struct Grid {
   count: u32,
   blocks: u32,
-  // Numbers per row of bins.
-  words: u32,
-  // Bins are 2 ** bits units wide.
-  bits: u32,
+  // Bins are 2 ** binBits units wide.
+  binBits: u32,
   // How the shapes are packed: the bits before the start or column, and its own number of bits.
   firstBit: u32,
   bitCount: u32,
-  // For wires: the axis they run along, and where they are, from the corner of the first bin.
+  // For wires: the axis they run along, and where they are.
   along: u32,
-  start: i32,
+  origin: i32,
   period: i32,
   width: i32,
   offsetCount: u32,
-  // How many maps there are. The one for wires comes first.
-  maps: u32,
+  tracksPerTile: u32,
   // The lower edges of the tracks in a period.
-  edges: array<vec4i, 4>,
+  @align(16) edges: array<vec4i, 4>,
 }
 @group(0) @binding(0) var<uniform> grid: Grid;
 @group(0) @binding(1) var<storage, read> shapes: array<vec2u>;
 @group(0) @binding(2) var<storage, read_write> map: array<atomic<u32>>;
+@group(0) @binding(3) var<storage, read> tiles: array<vec2i>;
 ${BLOCK_INDEX}
 ${BITS_OF}
+${PHASE_OF}
 @compute @workgroup_size(${BLOCK_SIZE})
 fn markWires(@builtin(local_invocation_index) i: u32, @builtin(workgroup_id) workgroup: vec3u) {
   let at = blockIndex(workgroup) * ${BLOCK_SIZE} + i;
   if (at >= grid.count) { return; }
   let shape = shapes[at];
   let firstTrack = grid.firstBit + grid.bitCount;
-  let track = bitsOf(shape, firstTrack, 64 - firstTrack);
+  let number = bitsOf(shape, firstTrack, 64 - firstTrack);
+  let tile = number / grid.tracksPerTile;
+  let track = number % grid.tracksPerTile;
   let offset = track % grid.offsetCount;
-  let edge = i32(track / grid.offsetCount) * grid.period + grid.edges[offset / 4][offset % 4];
-  let start = grid.start + i32(bitsOf(shape, grid.firstBit, grid.bitCount));
+  let edge = phaseOf(tiles[tile][1 - grid.along], grid.origin, grid.period)
+    + i32(track / grid.offsetCount) * grid.period + grid.edges[offset / 4][offset % 4];
+  let start = i32(bitsOf(shape, grid.firstBit, grid.bitCount));
   let end = start + i32(bitsOf(shape, 2, grid.firstBit - 2));
 
-  var low = vec2i(start, edge);
-  var high = vec2i(end, edge + grid.width) - 1;
+  // Wires on the edge of the tile reach out of it.
+  var low = vec2i(start, max(edge, 0));
+  var high = vec2i(end, min(edge + grid.width, ${2 ** TILE_BITS})) - 1;
   if (grid.along == 1) {
     low = low.yx;
     high = high.yx;
   }
-  let first = vec2u(low) >> vec2u(grid.bits);
-  let last = vec2u(high) >> vec2u(grid.bits);
+  let words = wordsPerRow();
+  let first = vec2u(low) >> vec2u(grid.binBits);
+  let last = vec2u(high) >> vec2u(grid.binBits);
   for (var row = first.y; row <= last.y; row++) {
     for (var word = first.x / 32; word <= last.x / 32; word++) {
       var marks = 0xffffffffu;
       if (word == first.x / 32) { marks &= 0xffffffffu << (first.x % 32); }
       if (word == last.x / 32) { marks &= 0xffffffffu >> (31 - last.x % 32); }
-      atomicOr(&map[(row * grid.words + word) * grid.maps], marks);
+      atomicOr(&map[(tile * binsPerTile() + row) * words + word], marks);
     }
   }
 }
+
+fn binsPerTile() -> u32 { return 1u << (${TILE_BITS} - grid.binBits); }
+fn wordsPerRow() -> u32 { return binsPerTile() / 32; }
 
 @compute @workgroup_size(${BLOCK_SIZE})
 fn markBoxes(@builtin(local_invocation_index) i: u32, @builtin(workgroup_id) workgroup: vec3u) {
@@ -457,7 +476,6 @@ fn markBoxes(@builtin(local_invocation_index) i: u32, @builtin(workgroup_id) wor
   let column = bitsOf(shapes[at], grid.firstBit, grid.bitCount);
   let firstRow = grid.firstBit + grid.bitCount;
   let row = bitsOf(shapes[at], firstRow, 64 - firstRow);
-  let place = (row * grid.words + column / 32) * grid.maps + grid.maps - 1;
-  atomicOr(&map[place], 1u << (column % 32));
+  atomicOr(&map[row * wordsPerRow() + column / 32], 1u << (column % 32));
 }
 `;

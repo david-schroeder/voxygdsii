@@ -31,11 +31,12 @@ export async function acquireGpu(): Promise<Gpu> {
 
   const device = await adapter.requestDevice({
     requiredFeatures: [...adapter.features] as GPUFeatureName[],
-    // The defaults (256 MiB buffers, 128 MiB bindings) are too small for large
+    // The defaults (256 MiB buffers, 128 MiB bindings, 8192 texels) are too small for large
     // layouts, so ask for everything the adapter has.
     requiredLimits: {
       maxBufferSize: adapter.limits.maxBufferSize,
       maxStorageBufferBindingSize: adapter.limits.maxStorageBufferBindingSize,
+      maxTextureDimension2D: adapter.limits.maxTextureDimension2D,
     },
   });
 

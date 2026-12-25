@@ -1,0 +1,156 @@
+import { beforeAll, describe, expect, test, vi } from "vitest";
+
+import type { StoredLayout } from "./stored-layout";
+import { EMPTY, NOT_LOADED, Room, TILE_HEADER, TileCache } from "./tile-cache";
+
+describe("Room", () => {
+  test("finds the first place that is large enough", () => {
+    const room = new Room(10, 100);
+    expect([room.take(30), room.take(30), room.take(30)]).toEqual([10, 40, 70]);
+    expect(room.take(11)).toBeNull();
+    room.give({ at: 40, size: 30 });
+    expect(room.take(31)).toBeNull();
+    expect([room.take(20), room.take(11), room.take(10)]).toEqual([40, null, 60]);
+    expect([room.take(10), room.take(1)]).toEqual([100, null]);
+  });
+
+  test("joins what is free, in any order", () => {
+    const orders = [
+      [0, 1, 2],
+      [0, 2, 1],
+      [1, 0, 2],
+      [2, 1, 0],
+    ];
+    for (const order of orders) {
+      const room = new Room(5, 30);
+      const places = [0, 1, 2].map(() => room.take(10)!);
+      for (const i of order) room.give({ at: places[i], size: 10 });
+      expect(room.take(30)).toBe(5);
+    }
+  });
+});
+
+describe("TileCache", () => {
+  beforeAll(() => {
+    vi.stubGlobal("GPUBufferUsage", { STORAGE: 128, COPY_DST: 8 });
+    return () => vi.unstubAllGlobals();
+  });
+
+  // Four tiles in a row. The first two are next to each other in a batch, and the last is empty.
+  const starts = Uint32Array.of(0, 1, 1, 3);
+  const wires = Uint32Array.of(11, 12, 21, 22, 23, 24);
+  const wiresOf = (tile: number) => ({
+    marks: Uint32Array.of(100 + tile),
+    starts: starts.subarray(tile, tile + 2),
+    wires: wires.subarray(starts[tile] * 2, starts[tile + 1] * 2),
+  });
+  const boxes = {
+    marks: Uint32Array.of(200),
+    starts: Uint32Array.of(5, 6),
+    pieces: Uint32Array.of(31, 32),
+  };
+  const stored = {
+    tiles: { x: 0, y: 0, columns: 4, rows: 1 },
+    loose: [
+      { tiles: new Map([0, 2].map((tile) => [tile, { wires: wiresOf(tile), boxes: null }])) },
+      {
+        tiles: new Map([
+          [0, { wires: wiresOf(0), boxes }],
+          [1, { wires: null, boxes }],
+        ]),
+      },
+    ],
+  } as unknown as StoredLayout;
+  // The numbers of tiles are 2 headers, and then 4, or 1 + 2 + 2 for wires and boxes each.
+  const SIZES = [16 + 5 + 10, 16 + 5, 16 + 7];
+  const TABLE = 1 + 4;
+
+  /** The cache may take so many numbers, and the GPU has so many. */
+  async function create(numbers: number, available = Infinity) {
+    let memory = new Uint32Array();
+    let isTooLarge = false;
+    const device = {
+      pushErrorScope: () => {},
+      popErrorScope: async () => (isTooLarge ? new Error("out of memory") : null),
+      limits: { maxBufferSize: 1e9, maxStorageBufferBindingSize: 1e9 },
+      createBuffer: ({ size }: { size: number }) => {
+        isTooLarge = size / 4 > available;
+        memory = new Uint32Array(size / 4);
+        return { size, destroy: () => {} };
+      },
+      queue: {
+        writeBuffer: (_: unknown, at: number, data: Uint32Array) => memory.set(data, at / 4),
+      },
+    } as unknown as GPUDevice;
+    const cache = await TileCache.create(device, stored, numbers * 4);
+    /** Reads a layer of a tile like the shader. */
+    const read = (tile: number, layer: number) => {
+      const start = memory[1 + tile];
+      if (start <= EMPTY) return start;
+      const [marks, firstTrack, firstWire, firstRow, firstPiece] = memory.subarray(
+        start + layer * TILE_HEADER,
+      );
+      const listOf = (at: number, first: number) =>
+        at && [...memory.subarray(first + memory[at] * 2, first + memory[at + 1] * 2)];
+      const maps = firstTrack && firstRow ? 2 : 1;
+      return {
+        marks: marks && [...memory.subarray(marks, marks + maps)],
+        wires: listOf(firstTrack, firstWire),
+        pieces: listOf(firstRow, firstPiece),
+      };
+    };
+    const loaded = () => [0, 1, 2, 3].filter((tile) => memory[1 + tile] > EMPTY);
+    return { cache, read, loaded };
+  }
+
+  test("puts all lists of a tile where the shader finds them", async () => {
+    const { cache, read } = await create(1000);
+    expect(cache.buffer.size / 4).toBe(TABLE + SIZES[0] + SIZES[1] + SIZES[2]);
+    expect([read(0, 0), read(3, 0)]).toEqual([NOT_LOADED, EMPTY]);
+    expect(cache.load([2, 0, 1, 3], 1e6)).toBe(true);
+    expect(cache.loadedCount).toBe(3);
+    const first = { marks: [100], wires: [11, 12], pieces: 0 };
+    expect(read(0, 0)).toEqual(first);
+    expect(read(0, 1)).toEqual({ marks: [100, 200], wires: [11, 12], pieces: [31, 32] });
+    expect(read(1, 0)).toEqual({ marks: 0, wires: 0, pieces: 0 });
+    expect(read(1, 1)).toEqual({ marks: [200], wires: 0, pieces: [31, 32] });
+    expect(read(2, 0)).toEqual({ marks: [102], wires: [21, 22, 23, 24], pieces: 0 });
+  });
+
+  test("loads some tiles at once, the first ones first", async () => {
+    const { cache, loaded } = await create(1000);
+    expect(cache.load([1, 2, 0], 1)).toBe(false);
+    expect(loaded()).toEqual([1]);
+    expect(cache.load([1, 2, 0], (SIZES[2] + 1) * 4)).toBe(true);
+    expect(loaded()).toEqual([0, 1, 2]);
+  });
+
+  test("drops what is needed least if there is no more room", async () => {
+    const { cache, loaded } = await create(TABLE + SIZES[0] + SIZES[1]);
+    cache.load([0, 1], 1e6);
+    expect(loaded()).toEqual([0, 1]);
+    // Tile 2 needs more room than tile 1 has, and nobody looks at either of the others.
+    expect(cache.load([2], 1e6)).toBe(true);
+    expect(loaded()).toEqual([1, 2]);
+    // There is no room for tile 0, unless a more important one goes.
+    expect(cache.load([2, 1, 0], 1e6)).toBe(true);
+    expect(loaded()).toEqual([1, 2]);
+    expect(cache.load([0, 1, 2], 1e6)).toBe(true);
+    expect(loaded()).toEqual([0, 1]);
+  });
+
+  test("takes less if the GPU has no more memory", async () => {
+    const { cache, loaded } = await create(1000, TABLE + SIZES[0] + 1);
+    expect(cache.buffer.size / 4).toBe(TABLE + SIZES[0]);
+    expect(cache.load([1, 2], 1e6)).toBe(true);
+    expect(loaded()).toEqual([1]);
+    await expect(create(1000, TABLE + SIZES[0] - 1)).rejects.toThrow("enough memory");
+  });
+
+  test("has room for the largest tile, whatever the limit is", async () => {
+    const { cache, loaded } = await create(1);
+    expect(cache.buffer.size / 4).toBe(TABLE + SIZES[0]);
+    expect(cache.load([0, 1, 2], 1e6)).toBe(true);
+    expect(loaded()).toEqual([0]);
+  });
+});
