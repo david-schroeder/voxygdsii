@@ -22,6 +22,8 @@ export const GPU_FLAGS =
  * get it over with. Headed browsers don't do this.
  */
 export async function warmUpGpu(page: Page) {
+  // The browser asks for this because the page below names no icon. The error would show up at any time.
+  await page.route("**/favicon.ico", (route) => route.fulfill({ status: 204 }));
   // Any same-origin URL without a viewport works; WebGPU needs a secure context.
   await page.goto("/icon.svg");
   await page.waitForFunction(async () => (await navigator.gpu.requestAdapter()) !== null);

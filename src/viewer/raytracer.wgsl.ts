@@ -13,10 +13,11 @@ export const SQUARE_PIXELS = 3;
 /** Around the distance where versions change, how much of the way to the next change they mix. */
 export const LEVEL_MIX = 0.5;
 
+/** While the camera moves, images also use the rays of this many frames before. */
+export const OLD_FRAMES = 7;
+
 /** The raytracer's shaders. `CellLibrary` and `Layout` describe the data they read. */
 export const RAYTRACER_WGSL = /* wgsl */ `
-// Whether pixels on an edge get extra rays, to smooth it.
-override IS_SMOOTHED = false;
 // Whether the layout has macros. Looking for them takes time, even if there are none.
 override HAS_MACROS = false;
 
@@ -37,10 +38,27 @@ struct Camera {
   offset: vec2f,
   // Width of a pixel at distance 1.
   pixelWidth: f32,
-  // Number of rays per pixel that are in the image already.
+  // Number of rays per pixel that are in the image already. While the camera moves, this is 0.
   samples: u32,
-  // How many extra rays pixels on an edge get. Every pixel gets one ray, and these come on top.
-  edgeRays: u32,
+  // How many frames there were before. It gives each of them other noise.
+  frame: u32,
+  // Which of the images gets what the rays hit.
+  image: u32,
+  // How many of the frames before can be used, and all of their cameras.
+  oldCount: u32,
+  @align(16) old: array<OldCamera, ${OLD_FRAMES}>,
+}
+struct OldCamera {
+  // How far the camera has moved since then.
+  moved: vec3f,
+  // Which of the images has what the rays hit.
+  image: u32,
+  // As in Camera, but divided by the square of their lengths.
+  right: vec3f,
+  offsetX: f32,
+  up: vec3f,
+  offsetY: f32,
+  forward: vec3f,
 }
 
 // The rows as a whole. Shapes reach out of their row or cell by up to the overhang.
@@ -1023,6 +1041,7 @@ fn blendLayers(ray: Ray, width: f32, noise: f32) -> Nearest {
   var open = 1.0;
   var color = vec3f(0);
   var distance = 0.0;
+  var lowest = 0.0;
   for (var i = 0u; i < coverage.count && open > 0.01; i++) {
     let index = select(i, coverage.count - 1 - i, isDown);
     let layer = coverage.list[index];
@@ -1058,6 +1077,7 @@ fn blendLayers(ray: Ray, width: f32, noise: f32) -> Nearest {
       open *= 1 - hit;
     }
     if (before >= 0.5 && open < 0.5) { distance = enter; }
+    lowest = enter;
   }
 
   var behind = Nearest(1e30, 0);
@@ -1066,7 +1086,8 @@ fn blendLayers(ray: Ray, width: f32, noise: f32) -> Nearest {
     if (cell.surface != 0) { behind = cell; }
   }
   if (open == 1) { return behind; }
-  if (distance == 0) { distance = behind.distance; }
+  // Between sparse shapes, the last layer is as good as any. They are all close to each other.
+  if (distance == 0) { distance = min(behind.distance, lowest); }
   color += open * shade(behind.surface);
   return Nearest(distance, columnColor(pow(color, vec3f(1 / 2.2))));
 }
@@ -1084,11 +1105,11 @@ fn litColor(layer: u32, side: u32) -> vec3f {
   return shade((layer + 1) | (side << 8));
 }
 
-// Follows a ray through a point of the image. Rays of the same pixel need different numbers.
-fn trace(point: vec2f, ray: u32) -> Nearest {
+// Follows a ray through a point of the image.
+fn trace(point: vec2f) -> Nearest {
   // Interleaved gradient noise: neighboring pixels get very different values.
   let pattern = 52.9829189 * fract(dot(floor(point), vec2f(0.06711056, 0.00583715)));
-  let noise = fract(pattern + f32(ray) * 0.618034);
+  let noise = fract(pattern + f32(camera.frame % 1024) * 0.618034);
   let line = rayThrough(point);
   if (coverage.count > 0) {
     let layers = clipToHeights(line, coverage.bottom, coverage.top, Span(0, 1e30));
@@ -1110,20 +1131,38 @@ fn trace(point: vec2f, ray: u32) -> Nearest {
   return above;
 }
 
-// ---- Pass 1: one ray per pixel. Stores the distance (as f32 bits) and the surface.
+// ---- Pass 1: one ray per pixel. Stores the distance and the surface.
 
-@group(3) @binding(0) var output: texture_storage_2d<rg32uint, write>;
+@group(3) @binding(0) var output: texture_storage_2d<r32uint, write>;
 
 @compute @workgroup_size(8, 8)
 fn traceMain(@builtin(global_invocation_id) id: vec3u) {
   if (any(id.xy >= textureDimensions(output))) { return; }
-  let nearest = trace(vec2f(id.xy) + camera.offset, camera.samples);
-  textureStore(output, id.xy, vec4u(bitcast<u32>(nearest.distance), nearest.surface, 0, 0));
+  let nearest = trace(vec2f(id.xy) + camera.offset);
+  textureStore(output, id.xy, vec4u(packHit(nearest, id.xy)));
 }
 
-// ---- Pass 2: turns the stored surfaces into colors and adds them to the average image.
+// Steps for each doubling of a distance, which can have up to 32 of those.
+const DISTANCE_STEPS = 2048.0;
+const IS_PACKED_COLOR = 0x8000u;
 
-@group(3) @binding(0) var traced: texture_2d<u32>;
+// Many frames are kept, so a hit has to fit into 32 bits. The upper half is the logarithm of the
+// distance. The lower half is the surface, or for average colors 5 bits per channel. Those are
+// rounded up or down at random, so that averages of many rays are exact.
+fn packHit(nearest: Nearest, pixel: vec2u) -> u32 {
+  if (nearest.surface == 0) { return 0; }
+  let distance = u32(clamp(log2(nearest.distance) * DISTANCE_STEPS, 0, 65535));
+  if ((nearest.surface & IS_COLUMN) == 0) { return (distance << 16) | nearest.surface; }
+  let pattern = 52.9829189 * fract(dot(vec2f(pixel), vec2f(0.00583715, 0.06711056)));
+  let noise = fract(pattern + f32(camera.frame % 1024) * vec3f(0.8191725, 0.6710436, 0.5497005));
+  let color = vec3u(unpack4x8unorm(nearest.surface).xyz * 31 + noise * 0.999);
+  return (distance << 16) | IS_PACKED_COLOR | (color.x << 10) | (color.y << 5) | color.z;
+}
+
+// ---- Pass 2: turns the stored surfaces into colors, and averages those of several frames.
+
+// What the rays of the latest frames hit.
+@group(3) @binding(0) var traced: texture_2d_array<u32>;
 
 const BACKGROUND = vec3f(14, 17, 22) / 255;
 const TO_LIGHT = vec3f(0.267, -0.535, 0.802);
@@ -1150,14 +1189,10 @@ fn shade(surface: u32) -> vec3f {
   return pow(color, vec3f(2.2));
 }
 
-// Columns next to each other need no smoothing. Their colors are averages already.
-fn isEdge(a: u32, b: u32) -> bool {
-  return a != b && (a & b & IS_COLUMN) == 0;
-}
-
-fn surfaceAt(pixel: vec2i) -> u32 {
-  let last = vec2i(textureDimensions(traced)) - 1;
-  return textureLoad(traced, clamp(pixel, vec2i(0), last), 0).y;
+// The same for what packHit has stored.
+fn shadeHit(hit: u32) -> vec3f {
+  if ((hit & IS_PACKED_COLOR) == 0) { return shade(hit & 0xffff); }
+  return pow(vec3f((vec3u(hit) >> vec3u(10, 5, 0)) & vec3u(31)) / 31, vec3f(2.2));
 }
 
 @vertex
@@ -1166,34 +1201,94 @@ fn fullScreen(@builtin(vertex_index) index: u32) -> @builtin(position) vec4f {
   return vec4f(f32(index & 1) * 4 - 1, f32(index >> 1) * 4 - 1, 0, 1);
 }
 
+// While the camera rests, the average gets more precise with every frame.
 @fragment
-fn shadeMain(@builtin(position) position: vec4f) -> @location(0) vec4f {
-  let pixel = vec2i(position.xy);
-  let surface = surfaceAt(pixel);
-  var color = shade(surface);
-
-  if (IS_SMOOTHED && (isEdge(surface, surfaceAt(pixel + vec2i(1, 0)))
-      || isEdge(surface, surfaceAt(pixel - vec2i(1, 0)))
-      || isEdge(surface, surfaceAt(pixel + vec2i(0, 1)))
-      || isEdge(surface, surfaceAt(pixel - vec2i(0, 1))))) {
-    // Two in a row are opposite each other, for when there are only two.
-    var offsets = array(vec2f(-0.125, -0.375), vec2f(0.125, 0.375),
-                        vec2f(0.375, -0.125), vec2f(-0.375, 0.125));
-    for (var i = 0u; i < camera.edgeRays; i++) {
-      color += shade(trace(position.xy + offsets[i], camera.samples + 1 + i).surface);
-    }
-    color /= f32(camera.edgeRays + 1);
-  }
-  return vec4f(color, 1);
+fn refineMain(@builtin(position) position: vec4f) -> @location(0) vec4f {
+  return vec4f(shadeHit(textureLoad(traced, vec2i(position.xy), camera.image, 0).x), 1);
 }
 
-// ---- Pass 3: shows the average image.
+// How far around a pixel's center the points are that count, in pixels.
+const PIXEL_REACH = 0.5;
+// Points this much closer or farther than the closest and farthest ones around a pixel are hidden.
+const DEPTH_MARGIN = 0.002;
 
-@group(0) @binding(0) var average: texture_2d<f32>;
+// While it moves, this uses the rays of the frames before, too. In each of them, about one ray went
+// through what a pixel covers now. Nothing in the scene moves, so what it hit is still there, but it
+// can be hidden by now.
+@fragment
+fn followMain(@builtin(position) position: vec4f) -> @location(0) vec4f {
+  let pixel = vec2i(position.xy);
+  let size = vec2i(textureDimensions(traced));
+  // The closest and the farthest point around the pixel.
+  var low = 1e30;
+  var high = 0.0;
+  for (var y = -1; y <= 1; y++) {
+    for (var x = -1; x <= 1; x++) {
+      let around = clamp(pixel + vec2i(x, y), vec2i(0), size - 1);
+      let distance = distanceOf(textureLoad(traced, around, camera.image, 0).x);
+      low = min(low, distance);
+      high = max(high, distance);
+    }
+  }
+  let own = textureLoad(traced, pixel, camera.image, 0).x;
+  let direction = rayThrough(position.xy).direction;
+  let right = camera.right / dot(camera.right, camera.right);
+  let up = camera.up / dot(camera.up, camera.up);
+  let imageSize = vec2f(size);
+
+  var color = shadeHit(own);
+  var count = 1.0;
+  for (var i = 0u; i < camera.oldCount; i++) {
+    let old = camera.old[i];
+    let offset = vec2f(old.offsetX, old.offsetY);
+    // At an edge, the pixel has things at several distances in it. Each has moved another way, so
+    // look for all of them. What lands in the pixel counts, which is one ray on average.
+    var found = array(vec2i(-1), vec2i(-1), vec2i(-1));
+    let distances = array(low, high, distanceOf(own));
+    for (var guess = 0; guess < 3; guess++) {
+      let there = placeOf(direction * distances[guess] + old.moved, old.right, old.up, old.forward);
+      let at = vec2i(floor(there.xy * imageSize - offset + 0.5));
+      if (there.z <= 0 || any(at < vec2i(0)) || any(at >= size)) { continue; }
+      if (all(at == found[0]) || all(at == found[1])) { continue; }
+      found[guess] = at;
+      let hit = textureLoad(traced, at, old.image, 0).x;
+      // Where that is in the image now.
+      let place = 2 * (vec2f(at) + offset) / imageSize - 1;
+      let ray = old.forward + place.x * old.right / dot(old.right, old.right)
+        - place.y * old.up / dot(old.up, old.up);
+      let here = placeOf(ray * distanceOf(hit) - old.moved, right, up, camera.forward);
+      if (here.z < low * (1 - DEPTH_MARGIN) || here.z > high * (1 + DEPTH_MARGIN)
+          || any(abs(here.xy * imageSize - position.xy) > vec2f(PIXEL_REACH))) { continue; }
+      color += shadeHit(hit);
+      count += 1;
+    }
+  }
+  return vec4f(color / count, 1);
+}
+
+// How far away what a ray has hit is. The background is as far as possible.
+fn distanceOf(hit: u32) -> f32 {
+  return select(exp2((f32(hit >> 16) + 0.5) / DISTANCE_STEPS), 1e20, hit == 0);
+}
+
+// Where a camera sees a point, as a share of the image, and at which distance.
+fn placeOf(point: vec3f, right: vec3f, up: vec3f, forward: vec3f) -> vec3f {
+  let depth = dot(point, forward);
+  let place = vec2f(dot(point, right), dot(point, up)) / depth;
+  return vec3f(0.5 + vec2f(0.5, -0.5) * place, depth);
+}
+
+// ---- Pass 3: shows the image.
+
+@group(0) @binding(0) var older: texture_2d<f32>;
+@group(0) @binding(1) var newer: texture_2d<f32>;
+struct Mix { share: f32 }
+@group(0) @binding(2) var<uniform> mixed: Mix;
 
 @fragment
 fn showMain(@builtin(position) position: vec4f) -> @location(0) vec4f {
-  let color = textureLoad(average, vec2i(position.xy), 0).xyz;
+  let pixel = vec2i(position.xy);
+  let color = mix(textureLoad(older, pixel, 0).xyz, textureLoad(newer, pixel, 0).xyz, mixed.share);
   return vec4f(pow(color, vec3f(1 / 2.2)), 1);
 }
 

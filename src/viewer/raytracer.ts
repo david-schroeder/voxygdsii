@@ -10,13 +10,21 @@ import { GpuTimer } from "./gpu-timer";
 import type { Layout } from "./layout";
 import type { LooseLayer } from "./loose-layers";
 import type { GpuMemory } from "./memory";
-import { LEVEL_MIX, MAX_LOOSE_LAYERS, RAYTRACER_WGSL, SQUARE_PIXELS } from "./raytracer.wgsl";
+import {
+  LEVEL_MIX,
+  MAX_LOOSE_LAYERS,
+  OLD_FRAMES,
+  RAYTRACER_WGSL,
+  SQUARE_PIXELS,
+} from "./raytracer.wgsl";
 import { Sorter } from "./sorter";
 import { DesignSorter, storeCells, visibleMaps, type StoredLayout } from "./stored-layout";
 import { TileCache, type CopyLists } from "./tile-cache";
 import { tilesInView, type Eye } from "./tiles-in-view";
 
-const CAMERA_BYTES = 96;
+// The WGSL structs `Camera` and `OldCamera`.
+const CAMERA_BYTES = 96 + OLD_FRAMES * 64;
+const OLD_CAMERA_OFFSET = 96;
 // Size of the WGSL struct `LooseLayer`, and where its list starts in `LooseLayers`.
 const LOOSE_LAYER_BYTES = 112;
 const LOOSE_LIST_OFFSET = 80;
@@ -35,8 +43,8 @@ const MAP_SAMPLES = 8;
 const OUT_OF_REACH = 1e9;
 // What takes turns on the GPU to draw a frame.
 const [TRACE, SHADE, SHOW] = [0, 1, 2];
-/** Per pixel, in the textures for hits and for the average. */
-const IMAGE_PIXEL_BYTES = 16;
+/** Per pixel, for what the rays of the latest frames hit and for both images. */
+const IMAGE_PIXEL_BYTES = 4 * (1 + OLD_FRAMES) + 16;
 /**
  * The most GPU memory for tiles, in bytes. Browsers don't tell how much there is, and this is
  * more than a view needs even in large designs, because distant shapes are only on maps.
@@ -53,14 +61,7 @@ interface Scene {
   rows: GPUBuffer;
   cells: GPUBuffer;
   tiles: TileCache;
-  tracing: TracingPipelines;
-}
-
-/** The passes that trace rays: one ray per pixel, and then colors, with more rays or without. */
-interface TracingPipelines {
-  trace: GPUComputePipeline;
-  smooth: GPURenderPipeline;
-  plain: GPURenderPipeline;
+  tracePipeline: GPUComputePipeline;
 }
 
 /** What rays need to know about the visible layers of the scene. */
@@ -93,19 +94,38 @@ interface UploadedLibrary {
 }
 
 /** What depends on the image size. */
-interface Image {
+interface Screen {
   textures: GPUTexture[];
-  writeHits: GPUBindGroup;
+  /** What the rays of the latest frames hit. They take turns. */
+  writeHits: GPUBindGroup[];
   readHits: GPUBindGroup;
-  average: GPUTextureView;
-  readAverage: GPUBindGroup;
+  /** They take turns, too, so that a new image can replace the older one step by step. */
+  images: [Image, Image];
+}
+
+interface Image {
+  view: GPUTextureView;
+  isEmpty: boolean;
+  /** Shows it, mixed with the other one. */
+  show: GPUBindGroup;
+}
+
+/** A frame before, while the camera moves. */
+interface OldFrame {
+  eye: Eye;
+  /** Where in each pixel its rays passed. */
+  offset: number[];
+  /** The number of its texture. */
+  image: number;
 }
 
 /**
  * Draws standard cells and what is outside of them by tracing a ray through every pixel.
  *
- * The first pass stores what each ray hits. The second turns that into colors and adds them
- * to an average of all frames since the last `restart`, and the third shows that average.
+ * The first pass stores what each ray hits. The second turns that into colors. While the camera
+ * moves, it averages them with those that the rays of the latest frames have hit in the same place,
+ * which smooths edges. While it rests, it adds them to an average that gets more precise with every
+ * frame. The third pass shows the image.
  * Post-processing effects belong after the first pass: it provides the distance for every
  * pixel, and for nearby cells the layer and the side of the box.
  */
@@ -116,10 +136,14 @@ export class Raytracer {
   private readonly shapesLayout: GPUBindGroupLayout;
   private readonly sceneLayout: GPUBindGroupLayout;
   private readonly bakePipeline: GPUComputePipeline;
-  private readonly createTracing: (hasMacros: boolean) => TracingPipelines;
+  private readonly createTracePipeline: (hasMacros: boolean) => GPUComputePipeline;
   /** Those for layouts with macros and without, once one of them has been shown. */
-  private readonly tracing = new Map<boolean, TracingPipelines>();
+  private readonly tracePipelines = new Map<boolean, GPUComputePipeline>();
+  private readonly refinePipeline: GPURenderPipeline;
+  private readonly followPipeline: GPURenderPipeline;
   private readonly showPipeline: GPURenderPipeline;
+  /** The share of the newer image in what is shown. */
+  private readonly shareBuffer: GPUBuffer;
   private readonly hitsLayouts: Record<"write" | "read", GPUBindGroupLayout>;
   private readonly sorter: Sorter;
   private readonly mapper: CoverageMapper;
@@ -127,11 +151,18 @@ export class Raytracer {
   /** Null if the browser can't measure GPU time. */
   private readonly timer: GpuTimer | null;
   private readonly uploaded = new Map<CellLibrary, UploadedLibrary>();
-  private image: Image | null = null;
+  private screen: Screen | null = null;
+  /** The image that was drawn last. */
+  private latest: 0 | 1 = 0;
+  /** Counts the frames while the camera moves. */
+  private frameCount = 0;
+  /** The latest of them, from the newest on. */
+  private oldFrames: OldFrame[] = [];
   private scene: Scene | null = null;
   private latestShow = 0;
   /** Belongs to the scene. */
   private visible: VisibleLayers | null = null;
+  /** How many rays per pixel the latest image has, if the camera rests. */
   private sampleCount = 0;
 
   constructor(
@@ -177,13 +208,16 @@ export class Raytracer {
         {
           binding: 0,
           visibility: GPUShaderStage.COMPUTE,
-          storageTexture: { format: "rg32uint" },
+          storageTexture: { format: "r32uint" },
         },
       ],
     });
     const readHits = device.createBindGroupLayout({
       entries: [
-        { binding: 0, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: "uint" } },
+        {
+          ...{ binding: 0, visibility: GPUShaderStage.FRAGMENT },
+          texture: { sampleType: "uint", viewDimension: "2d-array" },
+        },
       ],
     });
 
@@ -201,29 +235,23 @@ export class Raytracer {
     const shadeLayout = device.createPipelineLayout({
       bindGroupLayouts: [cameraLayout, this.shapesLayout, this.sceneLayout, readHits],
     });
+    const createShadePipeline = (entryPoint: string, blend?: GPUBlendState) =>
+      device.createRenderPipeline({
+        ...{ layout: shadeLayout, vertex },
+        fragment: { module: shader, entryPoint, targets: [{ format: "rgba16float", blend }] },
+      });
     // Mixes the new frame into the average, in proportion to the blend constant.
     const mix = { srcFactor: "constant", dstFactor: "one-minus-constant" } as const;
-    this.createTracing = (hasMacros) => {
-      const HAS_MACROS = hasMacros ? 1 : 0;
-      const createShadePipeline = (isSmoothed: boolean) =>
-        device.createRenderPipeline({
-          layout: shadeLayout,
-          vertex,
-          fragment: {
-            module: shader,
-            entryPoint: "shadeMain",
-            targets: [{ format: "rgba16float", blend: { color: mix, alpha: mix } }],
-            constants: { HAS_MACROS, IS_SMOOTHED: isSmoothed ? 1 : 0 },
-          },
-        });
-      return {
-        trace: device.createComputePipeline({
-          layout: traceLayout,
-          compute: { module: shader, entryPoint: "traceMain", constants: { HAS_MACROS } },
-        }),
-        ...{ smooth: createShadePipeline(true), plain: createShadePipeline(false) },
-      };
-    };
+    this.refinePipeline = createShadePipeline("refineMain", { color: mix, alpha: mix });
+    this.followPipeline = createShadePipeline("followMain");
+    this.createTracePipeline = (hasMacros) =>
+      device.createComputePipeline({
+        layout: traceLayout,
+        compute: {
+          ...{ module: shader, entryPoint: "traceMain" },
+          constants: { HAS_MACROS: hasMacros ? 1 : 0 },
+        },
+      });
     this.hitsLayouts = { write: writeHits, read: readHits };
     this.showPipeline = device.createRenderPipeline({
       layout: "auto",
@@ -231,24 +259,23 @@ export class Raytracer {
       fragment: { module: shader, entryPoint: "showMain", targets: [{ format }] },
     });
 
-    this.cameraBuffer = device.createBuffer({
-      size: CAMERA_BYTES,
-      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
-    });
+    const usage = GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST;
+    this.cameraBuffer = device.createBuffer({ size: CAMERA_BYTES, usage });
+    this.shareBuffer = device.createBuffer({ size: 4, usage });
     this.cameraGroup = this.createGroup(cameraLayout, [this.cameraBuffer]);
-  }
-
-  /** Whether `render` can tell how long a frame takes. */
-  get isTimed(): boolean {
-    return this.timer !== null;
   }
 
   /** Whether there is a layout to draw and an image to draw them into. */
   get isReady(): boolean {
-    return this.scene !== null && this.image !== null;
+    return this.scene !== null && this.screen !== null;
   }
 
-  /** How many rays per pixel are in the image so far. */
+  /** Whether there is an image of the current scene. */
+  get hasImage(): boolean {
+    return this.screen !== null && !this.screen.images[this.latest].isEmpty;
+  }
+
+  /** How many rays per pixel are in the image so far. This is 0 while the camera moves. */
   get samples(): number {
     return this.sampleCount;
   }
@@ -268,12 +295,14 @@ export class Raytracer {
 
   /** Size of the image in GPU memory, in bytes. The browser's own copies come on top. */
   get imageBytes(): number {
-    return this.image ? this.canvas.width * this.canvas.height * IMAGE_PIXEL_BYTES : 0;
+    return this.screen ? this.canvas.width * this.canvas.height * IMAGE_PIXEL_BYTES : 0;
   }
 
-  /** Makes the next frame start a new image instead of refining the current one. */
+  /** Forgets the images so far, because they don't show what there is now. */
   restart(): void {
     this.sampleCount = 0;
+    this.screen?.images.forEach((image) => (image.isEmpty = true));
+    this.oldFrames = [];
   }
 
   /** Sorts a layout that has nothing but cells. */
@@ -298,10 +327,10 @@ export class Raytracer {
     if (this.latestShow !== request) return tiles.destroy();
     const { min, max, macros } = stored.layout;
     const hasMacros = macros.length > 0;
-    const tracing = this.tracing.get(hasMacros) ?? this.createTracing(hasMacros);
-    this.tracing.set(hasMacros, tracing);
+    const tracePipeline = this.tracePipelines.get(hasMacros) ?? this.createTracePipeline(hasMacros);
+    this.tracePipelines.set(hasMacros, tracePipeline);
     this.scene = {
-      ...{ stored, tracing },
+      ...{ stored, tracePipeline },
       center: new Vector3(...min).add(new Vector3(...max)).multiplyScalar(0.5),
       rows: this.createBuffer("rows", stored.rows as Uint32Array<ArrayBuffer>),
       cells: this.createBuffer("placed cells", stored.cells as Uint32Array<ArrayBuffer>),
@@ -324,7 +353,7 @@ export class Raytracer {
    * far as there is room. It only loads some at once, so it can take several frames. Without them,
    * the image is blurred where they are missing.
    */
-  loadTiles(camera: PerspectiveCamera): boolean {
+  loadTiles(camera: PerspectiveCamera, isMoving: boolean): boolean {
     const { scene, visible } = this;
     if (!scene || !visible?.hasTiles) return true;
     const { stored, tiles } = scene;
@@ -334,7 +363,8 @@ export class Raytracer {
     const { position, right, up, forward } = this.eyeOf(camera, scene);
     position.divideScalar(nmPerUnit);
     const pixelWidth = (2 * up.length()) / this.canvas.height;
-    const depth = (visible.reach * Math.sqrt(1 + this.sampleCount)) / pixelWidth;
+    const samples = isMoving ? 0 : this.sampleCount;
+    const depth = (visible.reach * Math.sqrt(1 + samples)) / pixelWidth;
     const layers = loose.map(({ layer }) => tech.layers[layer]);
     const heights: [number, number] = [
       Math.min(...layers.map(({ bottom }) => bottom)) / nmPerUnit,
@@ -368,60 +398,84 @@ export class Raytracer {
   resize(width: number, height: number): void {
     this.canvas.width = width;
     this.canvas.height = height;
-    this.image?.textures.forEach((texture) => texture.destroy());
-    const createTexture = (format: GPUTextureFormat, usage: number) =>
+    this.screen?.textures.forEach((texture) => texture.destroy());
+    const createTexture = (format: GPUTextureFormat, usage: number, count: number) =>
       this.device.createTexture({
-        size: [width, height],
+        size: [width, height, count],
         format,
         usage: usage | GPUTextureUsage.TEXTURE_BINDING,
       });
-    const hits = createTexture("rg32uint", GPUTextureUsage.STORAGE_BINDING);
-    const average = createTexture("rgba16float", GPUTextureUsage.RENDER_ATTACHMENT);
-    const createGroup = (layout: GPUBindGroupLayout, texture: GPUTexture) =>
-      this.device.createBindGroup({
-        layout,
-        entries: [{ binding: 0, resource: texture.createView() }],
-      });
-    this.image = {
-      textures: [hits, average],
-      writeHits: createGroup(this.hitsLayouts.write, hits),
-      readHits: createGroup(this.hitsLayouts.read, hits),
-      average: average.createView(),
-      readAverage: createGroup(this.showPipeline.getBindGroupLayout(0), average),
+    const hitCount = 1 + OLD_FRAMES;
+    const hits = createTexture("r32uint", GPUTextureUsage.STORAGE_BINDING, hitCount);
+    const views = [0, 1].map(() => {
+      const texture = createTexture("rgba16float", GPUTextureUsage.RENDER_ATTACHMENT, 1);
+      return { texture, view: texture.createView() };
+    });
+    const createImage = ({ view }: { view: GPUTextureView }, other: GPUTextureView): Image => ({
+      ...{ view, isEmpty: true },
+      show: this.createGroup(
+        this.showPipeline.getBindGroupLayout(0),
+        [],
+        [other, view, { buffer: this.shareBuffer }],
+      ),
+    });
+    this.screen = {
+      textures: [hits, ...views.map(({ texture }) => texture)],
+      writeHits: Array.from({ length: hitCount }, (_, baseArrayLayer) => {
+        const view = hits.createView({ dimension: "2d", baseArrayLayer, arrayLayerCount: 1 });
+        return this.createGroup(this.hitsLayouts.write, [], [view]);
+      }),
+      readHits: this.createGroup(this.hitsLayouts.read, [], [hits.createView()]),
+      images: [createImage(views[0], views[1].view), createImage(views[1], views[0].view)],
     };
     this.restart();
   }
 
   /**
-   * Draws a frame. Until the next `restart`, every frame refines the image by adding one ray
-   * per pixel, each through a slightly different point.
-   *
-   * Pixels on an edge can get up to `MOST_EDGE_RAYS` more. That can take several times as long,
-   * but looks better while the camera moves and there is no time to refine.
+   * Draws a frame. While the camera moves, every frame is a new image, which also uses the rays of
+   * the frames before. While it rests, the first frame starts another image, and the next ones refine
+   * it by adding one ray per pixel, each through a slightly different point.
    *
    * Returns how long the frame takes, or null if that isn't measured.
    */
-  async render(camera: PerspectiveCamera, edgeRays: number): Promise<FrameTime | null> {
-    const samples = 1 + edgeRays;
+  async render(camera: PerspectiveCamera, isMoving: boolean): Promise<FrameTime | null> {
+    const { scene, screen } = this;
+    if (!scene || !screen) return null;
+    // An image that refines replaces the older one step by step, so it doesn't overwrite that.
+    if (!isMoving && this.sampleCount === 0) this.latest = this.latest === 0 ? 1 : 0;
+    if (isMoving) this.sampleCount = 0;
     const timer = this.timer?.start() ?? null;
-    this.draw(camera, edgeRays, this.sampleCount, samples / (this.sampleCount + samples), timer);
-    this.sampleCount += samples;
+    this.draw(camera, isMoving, timer);
+    screen.images[this.latest].isEmpty = false;
+    if (!isMoving) this.sampleCount++;
     const times = await timer?.read();
     return times ? { trace: times[TRACE], shade: times[SHADE], show: times[SHOW] } : null;
   }
 
-  /** Adds a frame to the image that has the given samples already. It gets `share` of it. */
+  /** Draws a frame into the latest image. */
   private draw(
     camera: PerspectiveCamera,
-    edgeRays: number,
-    samples: number,
-    share: number,
+    isMoving: boolean,
     timer: ReturnType<GpuTimer["start"]>,
   ): void {
-    const { scene, visible, image } = this;
-    if (!scene || !visible || !image) return;
+    const { scene, visible, screen, sampleCount } = this;
+    if (!scene || !visible || !screen) return;
+    const image = screen.images[this.latest];
+    const hasOther = !screen.images[1 - this.latest].isEmpty;
     const { shapes } = this.upload(scene.stored.layout.library);
-    this.writeCamera(camera, scene, samples, edgeRays);
+    // While the camera rests, images should always be the same.
+    const frame = isMoving ? this.frameCount++ : sampleCount;
+    const eye = this.eyeOf(camera, scene);
+    const offset = isMoving ? movingOffset(frame) : restingOffset(frame);
+    // Old frames stay in place until they are replaced.
+    const used = new Set(this.oldFrames.map(({ image }) => image));
+    const hits = screen.writeHits.findIndex((_, i) => !used.has(i));
+    this.writeCamera(scene, { eye, offset, image: hits }, sampleCount, frame);
+    if (isMoving) {
+      this.oldFrames = [{ eye, offset, image: hits }, ...this.oldFrames].slice(0, OLD_FRAMES);
+    }
+    const shown = isMoving || !hasOther ? 1 : Math.min((sampleCount + 1) / (1 + OLD_FRAMES), 1);
+    this.device.queue.writeBuffer(this.shareBuffer, 0, Float32Array.of(shown));
     const encoder = this.device.createCommandEncoder();
     const setGroups = (pass: GPUComputePassEncoder | GPURenderPassEncoder, hits: GPUBindGroup) =>
       [this.cameraGroup, shapes, visible.group, hits].forEach((group, index) =>
@@ -429,8 +483,8 @@ export class Raytracer {
       );
 
     const trace = encoder.beginComputePass({ timestampWrites: timer?.pass(TRACE) });
-    trace.setPipeline(scene.tracing.trace);
-    setGroups(trace, image.writeHits);
+    trace.setPipeline(scene.tracePipeline);
+    setGroups(trace, screen.writeHits[hits]);
     trace.dispatchWorkgroups(
       Math.ceil(this.canvas.width / WORKGROUP_SIZE),
       Math.ceil(this.canvas.height / WORKGROUP_SIZE),
@@ -438,11 +492,14 @@ export class Raytracer {
     trace.end();
 
     const shade = encoder.beginRenderPass({
-      colorAttachments: [{ view: image.average, loadOp: "load", storeOp: "store" }],
+      colorAttachments: [
+        { view: image.view, loadOp: sampleCount > 0 ? "load" : "clear", storeOp: "store" },
+      ],
       timestampWrites: timer?.pass(SHADE),
     });
-    shade.setPipeline(edgeRays > 0 ? scene.tracing.smooth : scene.tracing.plain);
-    setGroups(shade, image.readHits);
+    shade.setPipeline(isMoving ? this.followPipeline : this.refinePipeline);
+    setGroups(shade, screen.readHits);
+    const share = 1 / (sampleCount + 1);
     shade.setBlendConstant([share, share, share, share]);
     shade.draw(3);
     shade.end();
@@ -454,7 +511,7 @@ export class Raytracer {
       timestampWrites: timer?.pass(SHOW),
     });
     show.setPipeline(this.showPipeline);
-    show.setBindGroup(0, image.readAverage);
+    show.setBindGroup(0, image.show);
     show.draw(3);
     show.end();
 
@@ -594,15 +651,16 @@ export class Raytracer {
     return { position, right, up, forward: backward.negate() };
   }
 
-  /** Writes the shader's `Camera` struct. */
+  /** Writes the shader's `Camera` struct, for a frame with the given number of rays before it. */
   private writeCamera(
-    camera: PerspectiveCamera,
-    scene: Scene,
+    { stored }: Scene,
+    { eye, offset, image }: OldFrame,
     samples: number,
-    edgeRays: number,
+    frame: number,
   ): void {
-    const { nmPerUnit, tech } = scene.stored.layout.library;
-    const { position, right, up, forward } = this.eyeOf(camera, scene);
+    const { nmPerUnit, tech } = stored.layout.library;
+    const { right, up, forward } = eye;
+    const position = eye.position.clone();
     const site = Math.floor(position.x / tech.site.width);
     const row = Math.floor(position.y / tech.site.height);
     position.x -= site * tech.site.width;
@@ -610,14 +668,45 @@ export class Raytracer {
     position.divideScalar(nmPerUnit);
 
     const data = new Float32Array(CAMERA_BYTES / 4);
+    const numbers = new Uint32Array(data.buffer);
     data.set([...position, this.canvas.width, ...right, this.canvas.height], 0);
     data.set([...up, site, ...forward, row], 8);
-    // The first ray goes through the center of the pixel, and the next ones spread out evenly.
-    const offset = [0.7548777, 0.5698403].map((step) => (0.5 + samples * step) % 1);
     data.set([...offset, (2 * up.length()) / this.canvas.height], 16);
-    new Uint32Array(data.buffer).set([samples, edgeRays], 19);
+    numbers.set([samples, frame, image, this.oldFrames.length], 19);
+    for (const [i, old] of this.oldFrames.entries()) {
+      const at = OLD_CAMERA_OFFSET / 4 + i * 16;
+      const moved = eye.position.clone().sub(old.eye.position).divideScalar(nmPerUnit);
+      const [oldRight, oldUp] = [old.eye.right, old.eye.up].map((axis) =>
+        axis.clone().divideScalar(axis.lengthSq()),
+      );
+      data.set([...moved, 0, ...oldRight, old.offset[0]], at);
+      data.set([...oldUp, old.offset[1], ...old.eye.forward], at + 8);
+      numbers[at + 3] = old.image;
+    }
     this.device.queue.writeBuffer(this.cameraBuffer, 0, data);
   }
+}
+
+/** Where rays pass in each pixel. The first ones go through its center, and the next ones spread out. */
+function restingOffset(frame: number): [x: number, y: number] {
+  return [(0.5 + frame * 0.7548777) % 1, (0.5 + frame * 0.5698403) % 1];
+}
+
+/**
+ * The same while the camera moves. If the offset moved on by the same step in each frame, that could
+ * cancel out with the camera's own steps, and the rays of all frames would hit the same place. These
+ * are Halton sequences.
+ */
+function movingOffset(frame: number): [x: number, y: number] {
+  const digitsBehind = (base: number) => {
+    let [sum, share] = [0, 1];
+    for (let left = (frame % 1024) + 1; left > 0; left = Math.floor(left / base)) {
+      share /= base;
+      sum += (left % base) * share;
+    }
+    return sum;
+  };
+  return [digitsBehind(2), digitsBehind(3)];
 }
 
 /** The WGSL struct `Block`. */

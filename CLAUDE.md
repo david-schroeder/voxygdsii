@@ -45,7 +45,7 @@ To launch the app and look at it, use the `run-viewer` skill.
   - `coverage.ts` draws maps of how much of each layer is covered, for distant views.
     `macro-stamps.ts` adds the copies of macros to them. `coverage.wgsl.ts` has the shaders.
   - `raytracer.ts` uploads layouts and runs the passes. `raytracer.wgsl.ts` has the shaders.
-  - `smoothing.ts` decides how many extra rays edges get while the camera moves.
+  - `smooth-zoom.ts` spreads the steps of the mouse wheel over several frames.
   - `gpu-timer.ts` measures how long each pass takes, `frame-history.ts` remembers it for the latest
     frames, and `memory.ts` describes what takes memory.
 - `src/gds/`: reading GDSII files.
@@ -165,10 +165,14 @@ To launch the app and look at it, use the `run-viewer` skill.
   same goes for maps.
 - **Images refine while the camera rests.** Each frame adds a ray per pixel to the average, up to
   `REFINED_SAMPLES`.
-- **Edges are smoothed while the camera moves,** with up to `MOST_EDGE_RAYS` extra rays, as many as
-  fit into 60 frames per second. `Smoothing` predicts that from how long the latest frames took on the
-  GPU. In crowded views almost every pixel is on an edge, so one more ray costs as much as the frame
-  itself.
+- **While the camera moves, images use the rays of the frames before.** `followMain` looks for what
+  the rays of the last `OLD_FRAMES` frames hit, and takes what lies in the pixel now. That smooths
+  edges for about 1 ms, no matter what is in view. Extra rays cost as much as the frame itself, and how
+  much isn't known before: when shapes came into view, frames took 60 ms.
+- **Don't mix images while the camera moves.** Reading an image between its pixels blurs it, and it
+  gets worse with every frame. What single rays have hit stays exact.
+- **Rays in moving images are in a random order** (`movingOffset`). With a fixed step between frames,
+  rays can hit the same places again and again, because the camera also moves by the same step.
 - **Every shape is a box.** Only rectangles are stored, in grid units. Heights belong to the layer.
 - **Draw on demand.** Call `requestRender()` after a visible change. It starts a new image. Don't add
   a permanent loop. The canvas has `aria-busy="false"` once the image is finished.
@@ -176,8 +180,8 @@ To launch the app and look at it, use the `run-viewer` skill.
 - **Free what you allocate.** Destroy GPU textures and buffers that are replaced.
 - **Count what you allocate.** `GpuMemory` and `imageBytes` should add up to everything on the GPU,
   except for buffers of a few kB.
-- **Effects go after the trace pass.** It stores the distance for every pixel, and the layer and side,
-  or for columns the color.
+- **Effects go after the trace pass.** `packHit` puts the distance for every pixel and the layer and
+  side, or for columns the color, into 32 bits.
 
 ## Reading files
 

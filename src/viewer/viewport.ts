@@ -10,7 +10,8 @@ import { randomRows, singleCell, type Layout } from "./layout";
 import { DesignLoader, type LoadedDesign } from "./load-design";
 import { pageMemoryInUse, pageMemoryOf, type GpuMemory, type PageMemory } from "./memory";
 import { Raytracer } from "./raytracer";
-import { Smoothing } from "./smoothing";
+import { OLD_FRAMES } from "./raytracer.wgsl";
+import { SmoothZoom } from "./smooth-zoom";
 import type { StoredLayout, StoredTiles } from "./stored-layout";
 
 const MAX_PIXEL_RATIO = 2;
@@ -63,7 +64,7 @@ export interface Stats {
   /** Size of the image in pixels. */
   width: number;
   height: number;
-  /** Rays per pixel in the image so far. */
+  /** Rays per pixel in the image so far. While the camera moves, they come from several frames. */
   samples: number;
   /** Frames per second, or null if there were none in a row. */
   frameRate: number | null;
@@ -71,8 +72,6 @@ export interface Stats {
   frames: FrameTime[];
   /** The average of the last few. */
   frameTime: FrameTime | null;
-  /** While the camera moves, there is time for this many extra rays per pixel on an edge. */
-  edgeRays: number;
   /** What takes GPU memory, apart from the image. */
   gpuMemory: GpuMemory;
   /** Size of the image in GPU memory, in bytes. */
@@ -102,7 +101,7 @@ export class Viewport {
   /** The camera's position and rotation in the current image. */
   private readonly shownPosition = new Vector3();
   private readonly shownRotation = new Quaternion();
-  private readonly smoothing = new Smoothing();
+  private readonly zoom: SmoothZoom;
   private stopped = false;
   private pdk: Pdk | null = null;
   /** Every PDK keeps its hidden layers when another layout is shown. */
@@ -157,6 +156,7 @@ export class Viewport {
     this.controls.cursorStyle = "grab";
     this.controls.listenToKeyEvents(this.canvas);
     this.controls.addEventListener("change", this.requestFrame);
+    this.zoom = new SmoothZoom(container, this.canvas, this.requestFrame);
 
     this.stats = this.collectStats();
     this.resizeObserver = new ResizeObserver(this.resize);
@@ -204,7 +204,6 @@ export class Viewport {
     }
     this.fileLibrary = content.kind === "file" ? layout.library : null;
     this.frameLayout(layout);
-    this.smoothing.clear();
     this.history.clear();
     this.updateStats();
     this.requestRender();
@@ -260,6 +259,7 @@ export class Viewport {
 
   dispose(): void {
     this.stop();
+    this.zoom.dispose();
     this.controls.dispose();
     this.canvas.remove();
     // This also frees everything that was created on the device.
@@ -331,44 +331,34 @@ export class Viewport {
   private readonly render = (now: number | null): void => {
     this.frame = 0;
     if (!this.raytracer.isReady) return;
+    if (now !== null) this.zoom.step(now);
     // While damping is still settling, update() moves the camera a little further.
     this.controls.update();
-    const moved = this.hasMoved();
-    if (moved) this.raytracer.restart();
+    const isMoving = this.hasMoved();
 
-    if (!moved && this.raytracer.samples >= REFINED_SAMPLES) {
+    if (!isMoving && this.raytracer.samples >= REFINED_SAMPLES) {
       this.canvas.ariaBusy = "false";
       this.history.pause();
       this.updateStats();
       return;
     }
 
-    const hasTiles = this.raytracer.loadTiles(this.camera);
-    if (!hasTiles && !moved && this.raytracer.samples > 0) {
+    const hasTiles = this.raytracer.loadTiles(this.camera, isMoving);
+    if (!hasTiles && !isMoving && this.raytracer.hasImage) {
       // The next frame refines the image with shapes that are still missing. Until they are all
       // there, keep the image as it is.
       this.requestFrame();
       return;
     }
 
-    // While the camera moves, every frame is a new image, so smooth it as far as there is time.
-    // While it rests, the image gets smooth by itself.
-    const edgeRays = moved ? this.smoothing.next() : 0;
     const start = performance.now();
     if (now === null) this.history.pause();
     else this.history.start(now);
-    void this.raytracer.render(this.camera, edgeRays).then((time) => {
-      if (!time) return;
-      this.history.add(time);
-      this.smoothing.add(time, edgeRays);
+    void this.raytracer.render(this.camera, isMoving).then((time) => {
+      if (time) this.history.add(time);
     });
-    if (!this.raytracer.isTimed) {
-      void this.gpu.device.queue.onSubmittedWorkDone().then(() => {
-        this.smoothing.addTotal(performance.now() - start, edgeRays);
-      });
-    }
     // It is blurred where tiles are missing, so don't mix it with the next ones.
-    if (!hasTiles) this.raytracer.restart();
+    if (!hasTiles && !isMoving) this.raytracer.restart();
     if (start - this.statsTime >= STATS_INTERVAL) this.updateStats();
     this.requestFrame();
   };
@@ -381,11 +371,14 @@ export class Viewport {
   }
 
   private collectStats(): Stats {
-    const { canvas, history, raytracer, smoothing } = this;
+    const { canvas, history, raytracer } = this;
     return {
-      ...{ width: canvas.width, height: canvas.height, samples: raytracer.samples },
+      ...{
+        width: canvas.width,
+        height: canvas.height,
+        samples: raytracer.samples || 1 + OLD_FRAMES,
+      },
       ...{ frameRate: history.rate, frames: history.frames, frameTime: history.average },
-      edgeRays: smoothing.edgeRays,
       ...{ gpuMemory: raytracer.memory, imageBytes: raytracer.imageBytes },
       pageBytes: pageMemoryInUse(),
     };
