@@ -255,13 +255,14 @@ export class Viewport {
     this.loadingRequest = request;
     this.canvas.ariaBusy = "true";
     const isOutdated = () => this.stopped || this.latestRequest !== request;
-    const previews = new Previews<PartialDesign>(async ({ pdk, snapshot }) => {
+    const preview = async ({ pdk, snapshot }: PartialDesign) => {
       const stored = await snapshot();
       if (!stored || isOutdated()) return;
       const partial = { pdk, content, stored, readTime: null, named: Promise.resolve() };
       const view = await this.display(request, partial, false);
       if (view) onView(view);
-    });
+    };
+    const previews = new Previews(preview, () => this.raytracer.settled());
     const before = this.complete;
     try {
       const design = await this.load(chosenPdk, content, (partial) => previews.add(partial));

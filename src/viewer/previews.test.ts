@@ -10,10 +10,15 @@ const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve,
 test("shows the latest after a while, and then not too often", async () => {
   const start = performance.now();
   const shown: [item: number, time: number][] = [];
-  const previews = new Previews<number>(async (item) => {
-    shown.push([item, performance.now() - start]);
-    await sleep(item === 9 ? 100 : 10);
-  }, 400);
+  const previews = new Previews<number>(
+    async (item) => {
+      shown.push([item, performance.now() - start]);
+      await sleep(item === 9 ? 120 : 5);
+    },
+    // The time that the GPU takes counts, too.
+    () => sleep(shown.at(-1)![0] === 9 ? 80 : 5),
+    400,
+  );
   for (let i = 0; i < 30; i++) {
     previews.add(i);
     await vi.advanceTimersByTimeAsync(50);
@@ -40,11 +45,13 @@ test("shows the latest after a while, and then not too often", async () => {
 test("shows nothing once it has ended", async () => {
   const shown: number[] = [];
   let isDone = false;
-  const previews = new Previews<number>(async (item) => {
+  const show = async (item: number) => {
     shown.push(item);
     await sleep(30);
     isDone = true;
-  }, 100);
+  };
+  // It waits for the preview that has begun, but not until the GPU is done with it.
+  const previews = new Previews(show, () => new Promise(() => {}), 100);
   previews.add(1);
   await vi.advanceTimersByTimeAsync(110);
   previews.add(2);
@@ -56,7 +63,7 @@ test("shows nothing once it has ended", async () => {
   expect(shown).toEqual([1]);
 
   // Designs that load quickly have none at all.
-  const other = new Previews<number>(async (item) => void shown.push(item));
+  const other = new Previews(show, () => sleep(0));
   other.add(4);
   await other.end();
   await vi.advanceTimersByTimeAsync(1000);

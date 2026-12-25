@@ -77,12 +77,16 @@ const TILES_PER_FRAME = 16e6;
 const MIX_FACTOR = 2 ** (LEVEL_MIX / 2);
 
 /** A layout in GPU memory. None of this depends on which layers are visible. */
-interface Scene {
-  stored: StoredLayout;
-  center: Vector3;
+/** The placed cells of a layout on the GPU. */
+interface PlacedCells {
   /** The first cell of each row, and the sorted cells. */
   rows: GPUBuffer;
   cells: GPUBuffer;
+}
+
+interface Scene extends PlacedCells {
+  stored: StoredLayout;
+  center: Vector3;
   tiles: TileCache;
   tracePipeline: GPUComputePipeline;
 }
@@ -232,6 +236,8 @@ export class Raytracer {
   /** The latest of them, from the newest on. */
   private oldFrames: OldFrame[] = [];
   private scene: Scene | null = null;
+  /** The cells of the scene, or of the one before if they are the same. */
+  private placed: (PlacedCells & { source: StoredLayout["cells"] }) | null = null;
   private latestShow = 0;
   /** Belongs to the scene. */
   private visible: VisibleLayers | null = null;
@@ -430,8 +436,10 @@ export class Raytracer {
     isPreview = false,
   ): Promise<void> {
     const request = ++this.latestShow;
-    // Both may not fit into the memory at once.
+    // Both may not fit into the memory at once. But while a layout is loading, its cells are the same
+    // in all previews, and they can take longer to upload than the rest.
     this.freeScene();
+    if (this.placed?.source !== stored.cells) this.freePlaced();
     const [tiles, tracePipeline, pipelines] = await Promise.all([
       TileCache.create(
         this.device,
@@ -445,11 +453,15 @@ export class Raytracer {
     if (this.latestShow !== request) return tiles.destroy();
     this.pipelines = pipelines;
     const { min, max } = stored.layout;
-    this.scene = {
-      ...{ stored, tracePipeline },
-      center: new Vector3(...min).add(new Vector3(...max)).multiplyScalar(0.5),
+    this.placed ??= {
+      source: stored.cells,
       rows: this.createBuffer("rows", stored.rows as Uint32Array<ArrayBuffer>),
       cells: this.createBuffer("placed cells", stored.cells as Uint32Array<ArrayBuffer>),
+    };
+    const { rows, cells } = this.placed;
+    this.scene = {
+      ...{ stored, tracePipeline, rows, cells },
+      center: new Vector3(...min).add(new Vector3(...max)).multiplyScalar(0.5),
       tiles,
     };
     this.hide(hidden);
@@ -511,12 +523,15 @@ export class Raytracer {
   private freeScene(): void {
     this.freeVisible();
     this.freeNet();
-    if (!this.scene) return;
-    const { rows, cells, tiles } = this.scene;
-    [rows, cells, tiles].forEach((part) => part.destroy());
+    this.scene?.tiles.destroy();
     this.scene = null;
   }
 
+  private freePlaced(): void {
+    this.placed?.rows.destroy();
+    this.placed?.cells.destroy();
+    this.placed = null;
+  }
   private freeVisible(): void {
     this.visible?.buffers.forEach((buffer) => buffer.destroy());
     this.visible?.coverage.destroy();
@@ -601,6 +616,11 @@ export class Raytracer {
     this.sampleCount = 0;
     this.oldFrames = [];
   }
+  /** Waits until the GPU has done everything so far, including the work of others. */
+  settled(): Promise<undefined> {
+    return this.device.queue.onSubmittedWorkDone();
+  }
+
   /** Frees a cell library. The layout that is shown must not use it. */
   forget(library: CellLibrary): void {
     this.uploaded.get(library)?.buffers.forEach((buffer) => buffer.destroy());

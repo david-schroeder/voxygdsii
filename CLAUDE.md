@@ -127,8 +127,9 @@ To launch the app and look at it, use the `run-viewer` skill.
   Where one is missing, rays read the maps, so images are blurred there but have no holes. Don't add
   buffers for all shapes of a design.
 - **The GPU sorts one batch at a time**, because that takes several times the memory of its shapes.
-  Every tile is in one batch per layer. Its map is drawn right after sorting it. Macros come first,
-  because the maps of the design need them. Their lists stay on the GPU until all maps are done.
+  Every tile is in one batch per layer. Its map is drawn right after sorting it. On each layer, macros
+  come first, because the maps of the design need them. Their lists stay on the GPU until all maps are
+  done.
 - **Buffers can be larger than what is in them,** because bindings have a smallest size. Don't take the
   number of tiles or shapes from it.
 - **Wires are (start, end) pairs** within a tile, sorted along their track, and they never overlap.
@@ -262,7 +263,8 @@ To launch the app and look at it, use the `run-viewer` skill.
 - **Designs show up layer by layer** if loading takes longer than 0.4 s: first the standard cells, and
   then each layer once all of it is packed and has its map. So previews are as sharp as the finished
   image, and only layers are missing. The last image stays until the next one has all of its tiles.
-  Previews only have a few rays per pixel and little GPU memory, because the GPU is still sorting.
+  Previews only have a few rays per pixel and little GPU memory, because the GPU is still sorting. The
+  pauses between them also count the GPU's time, or else large designs load much slower with previews.
   `aria-busy` is "true" from the moment a layout is chosen until nothing is missing.
 - **The thread that reads a design also passes on all batches,** so workers wait while it is busy.
   Splitting large layers there, to spread the work evenly, made loading slower.

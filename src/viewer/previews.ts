@@ -2,8 +2,8 @@
 const FIRST_DELAY = 400;
 /** The shortest time between two previews, in ms. */
 const SHORTEST_PAUSE = 250;
-/** How much longer the pause is than what comes before it. So previews don't hold up loading for long. */
-const PAUSE_FACTOR = 5;
+/** How much longer the pause is than what comes before it, so that previews don't hold up loading. */
+const PAUSE_FACTOR = 2;
 
 /**
  * Shows what there is while something is loading, but not each time that more comes in. If it can't
@@ -14,11 +14,13 @@ export class Previews<T> {
   private running: Promise<void> | null = null;
   private hasEnded = false;
   private next: number;
-  /** Ends the pause. */
+  /** Ends what `untilEnd` waits for. */
   private wake = () => {};
 
+  /** `settle` waits until the GPU is done with a preview, too. That isn't needed at the end. */
   constructor(
     private readonly show: (item: T) => Promise<void>,
+    private readonly settle: () => Promise<unknown>,
     firstDelay = FIRST_DELAY,
   ) {
     this.next = performance.now() + firstDelay;
@@ -39,16 +41,15 @@ export class Previews<T> {
 
   private async run(): Promise<void> {
     while (this.latest !== null) {
-      await new Promise<void>((resolve) => {
-        this.wake = resolve;
-        setTimeout(resolve, this.next - performance.now());
-      });
+      const pause = this.next - performance.now();
+      await this.untilEnd(new Promise((resolve) => setTimeout(resolve, pause)));
       if (this.hasEnded) return;
       const item = this.latest;
       this.latest = null;
       const start = performance.now();
       try {
         await this.show(item);
+        await this.untilEnd(this.settle());
       } catch (error) {
         // If there is a real problem, it comes up again with the complete one.
         console.error("There are no previews while this is loading.", error);
@@ -57,5 +58,11 @@ export class Previews<T> {
       const now = performance.now();
       this.next = now + Math.max(SHORTEST_PAUSE, PAUSE_FACTOR * (now - start));
     }
+  }
+
+  /** Waits for something, but not after the end. */
+  private async untilEnd(done: Promise<unknown>): Promise<void> {
+    if (this.hasEnded) return;
+    await Promise.race([done, new Promise<void>((resolve) => (this.wake = resolve))]);
   }
 }

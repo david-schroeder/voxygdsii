@@ -116,10 +116,11 @@ function movePlaces(inner: Iterable<Int32Array>, outer: PlacedCell): Int32Array[
     for (let i = 0; i < chunk.length; i += 2) {
       const [x, y] = turn(outer, chunk[i], chunk[i + 1]);
       for (const places of outer.places) {
+        const at = moved.reserve(places.length);
+        const { current } = moved;
         for (let j = 0; j < places.length; j += 2) {
-          const at = moved.reserve(2);
-          moved.current[at] = places[j] + x;
-          moved.current[at + 1] = places[j + 1] + y;
+          current[at + j] = places[j] + x;
+          current[at + j + 1] = places[j + 1] + y;
         }
       }
     }

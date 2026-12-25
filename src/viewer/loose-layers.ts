@@ -141,14 +141,17 @@ export class NumberList {
   length = 0;
 
   push(value: number): void {
-    if (this.length === this.data.length) {
-      const larger = new Int32Array(this.length * 2);
-      larger.set(this.data);
-      this.data = larger;
-    }
+    if (this.length === this.data.length) this.reserve(this.length);
     this.data[this.length++] = value;
   }
 
+  /** Makes room for this many more numbers. Without it, long lists are copied again and again. */
+  reserve(count: number): void {
+    if (this.length + count <= this.data.length) return;
+    const larger = new Int32Array(this.length + count);
+    larger.set(this.values);
+    this.data = larger;
+  }
   get values(): Int32Array {
     return this.data.subarray(0, this.length);
   }

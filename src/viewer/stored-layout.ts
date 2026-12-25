@@ -11,7 +11,6 @@ import {
   type TileArea,
 } from "./loose-layers";
 import type { MacroStamps } from "./macro-stamps";
-import type { Macro } from "./macros";
 import type { LayerBatch } from "./pack-layer";
 import { binsPerTile, type SortedBatch, type SortedShapes, type Sorter } from "./sorter";
 
@@ -84,16 +83,20 @@ export class DesignSorter {
   private readonly layers = new Map<number, OpenLayer>();
   /** The layout without any layers. */
   private cells: Promise<StoredLayout> | null = null;
-  /** As in `Layout.macros`, once they are sorted. */
-  private describedMacros: Macro[] = [];
   /** The layers that are done, for `snapshot`. */
   private readonly done: { described: LooseLayer; stored: StoredLayer }[] = [];
-  private readonly macros: { tiles: TileArea; layers: Map<number, StoredTiles> }[];
+  private readonly macros: {
+    tiles: TileArea;
+    layers: Map<number, StoredTiles>;
+    grids: Map<number, LayerGrid>;
+  }[];
   /** Draws macros on the maps of the design. */
   private readonly stamps: MacroStamps | null;
   /** The GPU sorts one batch at a time, because that takes several times the batch's memory. */
   private queue: Promise<unknown>;
   private sortTime = 0;
+  /** How many layers aren't done yet. */
+  private missing: number;
 
   constructor(
     private readonly sorter: Sorter,
@@ -103,9 +106,12 @@ export class DesignSorter {
   ) {
     const { layers, extent, nmPerUnit, macros } = design;
     this.queue = Promise.all([sorter.ready, mapper.ready]);
+    this.missing = layers.length;
     this.tiles = tilesIn(extent ?? [0, 0, 1, 1]);
     this.plan = extent && mapper.plan(layers, extent, { tech, nmPerUnit });
-    this.macros = macros.map(({ extent }) => ({ tiles: tilesIn(extent), layers: new Map() }));
+    this.macros = macros.map(({ extent }) => ({
+      ...{ tiles: tilesIn(extent), layers: new Map(), grids: new Map() },
+    }));
     this.stamps =
       this.plan && macros.length > 0 ? mapper.stampMacros(this.plan, this.tiles, macros) : null;
   }
@@ -117,24 +123,24 @@ export class DesignSorter {
     await this.cells;
   }
 
-  /** Takes the description of all macros. All of their batches have to be added before. */
-  addMacros(macros: Macro[]): void {
-    this.describedMacros = macros;
-  }
-
   /**
-   * Finishes a layer of the design. All of its batches have to be added before, and those of macros.
+   * Finishes a layer. All of its batches have to be added before, and those of macros.
    * `described` is null if there is nothing on it.
    */
   async finishLayer(layer: number, described: LooseLayer | null): Promise<void> {
+    this.missing--;
     const stored = await this.storeLayer(layer);
     if (described) this.done.push({ described, stored });
   }
 
-  /** All layers that are done, with the cells. Null if there is nothing to show yet. */
+  /**
+   * All layers that are done, with the cells. Null if there is nothing to show yet, or if the last
+   * layer is on its way: the finished layout comes right after it, and would have to wait.
+   */
   async snapshot(): Promise<StoredLayout | null> {
     const cells = await this.cells;
     if (!cells || cells.layout.cellCount + this.done.length === 0) return null;
+    if (this.missing === 0) return null;
     const { layout } = cells;
     const { layers } = this.tech;
     const done = this.done.toSorted(
@@ -142,25 +148,28 @@ export class DesignSorter {
     );
     const loose = done.map(({ described }) => described);
     const { min, max } = this.extentWith(layout);
-    // The first layers only come after all macros. Without layers, there is nothing to draw in them.
-    const hasMacros = loose.length > 0 && this.describedMacros.length > 0;
+    // Without layers, there is nothing to draw in macros.
+    const macros = loose.length > 0 ? this.design.macros : [];
     return {
       ...cells,
       layout: {
         ...{ ...layout, min, max, loose },
         layers: new Set([...layout.layers, ...this.design.layers.map(({ layer }) => layer)]),
         looseCount: loose.reduce((sum, { count }) => sum + count, 0),
-        macros: hasMacros ? this.describedMacros : [],
+        macros: macros.map((macro, i) => ({
+          ...macro,
+          layers: loose.flatMap(({ layer }) => this.macros[i].grids.get(layer) ?? []),
+        })),
       },
       ...{ tiles: this.tiles, loose: done.map(({ stored }) => stored) },
-      macros: hasMacros ? this.macrosFor(loose) : [],
+      macros: macros.length > 0 ? this.macrosFor(loose) : [],
       maps: loose.length > 0 ? this.plan : null,
     };
   }
 
   /**
    * Sorts a batch and draws it on the map of its layer. It belongs to the macro with the given index,
-   * or else to the design. Those of macros have to come first.
+   * or else to the design. On each layer, those of macros have to come first.
    */
   add(batch: LayerBatch, macro: number | null): Promise<void> {
     const sorted = this.queue.then(() => this.sort(batch, macro));
@@ -178,7 +187,8 @@ export class DesignSorter {
       sorted.free();
       keepTiles(tiles, this.tiles, grid, batch, sorted);
     } else {
-      const { tiles, layers } = this.macros[macro];
+      const { tiles, layers, grids } = this.macros[macro];
+      grids.set(grid.layer, grid);
       const own: StoredTiles = layers.get(grid.layer) ?? new Map();
       layers.set(grid.layer, own);
       keepTiles(own, tiles, grid, batch, sorted);

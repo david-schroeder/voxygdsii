@@ -42,12 +42,14 @@ interface Task {
 
 /**
  * Packs all layers, several at a time if there are many shapes. Takes the shapes away from the
- * jobs, so that they don't take memory any longer than needed.
+ * jobs, so that they don't take memory any longer than needed. The first `macroJobs` are those of
+ * macros. Others only start once those on the same layer are done, because their maps need them.
  */
 export async function packLayers(
   jobs: LayerJob[],
   take: TakeBatch,
   finishLayer: TakeLayer = () => {},
+  macroJobs = 0,
 ): Promise<PackedLayer[]> {
   const total = jobs.reduce((sum, job) => sum + countShapes(job), 0);
   const layers: PackedLayer[] = [];
@@ -89,10 +91,16 @@ export async function packLayers(
       idle.push(worker);
       startNext();
     };
+    const isBlocked = (index: number) =>
+      index >= macroJobs &&
+      jobs.some(({ layer }, i) => i < macroJobs && layer === jobs[index].layer && !layers[i]);
     /** Gives the idle workers something to do, or ends if there is nothing left. */
     const startNext = () => {
-      while (idle.length > 0 && waiting.length > 0) {
-        work(idle.pop()!, waiting.shift()!).catch(reject);
+      while (idle.length > 0) {
+        const next = waiting.findIndex(({ index }) => !isBlocked(index));
+        if (next < 0) break;
+        const [task] = waiting.splice(next, 1);
+        work(idle.pop()!, task).catch(reject);
       }
       if (idle.length === count && !isSplitting) resolve();
     };

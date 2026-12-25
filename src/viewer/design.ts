@@ -1,4 +1,5 @@
 import { layerKey, type GdsFile } from "@/gds/parse";
+import { rangeOf } from "@/gds/ranges";
 import { placeCells, placeInside, topCells, turn, type PlacedCell } from "@/gds/walk";
 import type { Tech } from "@/pdk/tech";
 
@@ -38,6 +39,9 @@ import {
   type PackedLayer,
 } from "./pack-layer";
 
+/** How many places are enough to find the grid that cells are on. */
+const SAMPLED_PLACES = 100_000;
+
 /** All places of a standard cell where it has the same orientation. */
 interface PlacedStandardCell {
   info: CellInfo;
@@ -45,6 +49,7 @@ interface PlacedStandardCell {
   flipY: boolean;
   /** From the cell's place to the lower left corner of its space. */
   corner: [x: number, y: number];
+  count: number;
   places: Int32Array[];
 }
 
@@ -56,10 +61,15 @@ export interface SortedDesign {
   macros: SortedMacro[];
   /** The standard cells, before anything else. There may be none. */
   start: Layout;
-  /** Describes the macros once they are packed. */
-  describeMacros: (inMacros: PackedLayer[][]) => Macro[];
-  /** Describes a layer of the design, with what all macros have on it. They have to be packed before. */
-  describe: (own: PackedLayer, inMacros: PackedLayer[][]) => LooseLayer | null;
+  /**
+   * Describes a layer, with what the design has on it, if anything, and all macros. For each macro,
+   * `inMacros` has to have at least this layer.
+   */
+  describe: (
+    layer: number,
+    own: PackedLayer | undefined,
+    inMacros: PackedLayer[][],
+  ) => LooseLayer | null;
   /** Makes a layout of the packed layers, which have to be in the same order as the jobs. */
   finish: (layers: PackedLayer[], inMacros: PackedLayer[][]) => Layout;
   /** What the file calls nets and instances. Null if it doesn't. */
@@ -211,11 +221,11 @@ export function sortDesign(gds: GdsFile, tech: Tech): SortedDesign {
     }
     return { grid: grid!, slantedCount, stats: joinStats(parts.map(({ stats }) => stats)) };
   };
-  const describe: SortedDesign["describe"] = (own, inMacros) => {
-    const { grid, stats } = joinLayer(own.grid.layer, own, inMacros);
+  const describe: SortedDesign["describe"] = (layer, own, inMacros) => {
+    const { grid, stats } = joinLayer(layer, own, inMacros);
     return describeLayer(grid, stats);
   };
-  const describeMacros: SortedDesign["describeMacros"] = (inMacros) =>
+  const describeMacros = (inMacros: PackedLayer[][]): Macro[] =>
     used.map(({ name, corner, extent, copies }, i) => {
       const own = inMacros[i].filter(({ stats }) => stats.count > 0);
       return { name, corner, extent, copies, layers: own.map(({ grid }) => grid) };
@@ -232,7 +242,7 @@ export function sortDesign(gds: GdsFile, tech: Tech): SortedDesign {
     return builder.finish(described, describeMacros(inMacros));
   };
   return {
-    ...{ jobs, start: builder.start(), describe, describeMacros, finish, names: collected },
+    ...{ jobs, start: builder.start(), describe, finish, names: collected },
     macros: used.map(({ name, corner, extent, copies, jobs }) => ({
       ...{ name, corner, extent, copies, jobs },
     })),
@@ -383,7 +393,7 @@ function addStandardCells(
     const [x, y] = turnBox({ mirrored, quarterTurns }, space, 0);
     // Half a turn flips both ways, and mirroring flips once more upside down.
     const flipX = quarterTurns === 2;
-    inLine.push({ info, flipX, flipY: flipX !== mirrored, corner: [x, y], places });
+    inLine.push({ info, flipX, flipY: flipX !== mirrored, corner: [x, y], count, places });
   }
 
   const site = { x: tech.site.width / nmPerUnit, y: tech.site.height / nmPerUnit };
@@ -394,16 +404,9 @@ function addStandardCells(
     return inLine.length > 0 ? Math.min(first, before) : before;
   };
   const origin = { x: start("x"), y: start("y") };
+  builder.reserve(placed.reduce((sum, { count }) => sum + count, 0));
   for (const { info, flipX, flipY, corner, places } of inLine) {
-    const [left, bottom] = [corner[0] - origin.x, corner[1] - origin.y];
-    for (const chunk of places) {
-      for (let i = 0; i < chunk.length; i += 2) {
-        const column = nearInteger((chunk[i] + left) / site.x);
-        const row = nearInteger((chunk[i + 1] + bottom) / site.y);
-        if (column === null || row === null) skipped.cells++;
-        else builder.addCell(info, row, column, flipX, flipY);
-      }
-    }
+    builder.addCells(info, places, [corner[0] - origin.x, corner[1] - origin.y], flipX, flipY);
   }
   return origin;
 }
@@ -530,30 +533,43 @@ export function techOf(gds: GdsFile, techs: Tech[]): Tech | null {
 
 /**
  * Finds the grid that most cells are on, and the first line of it that has a cell. Without any
- * cells, that is 0.
+ * cells, that is 0. For the grid, it only looks at a sample.
  */
 function firstLine(placed: PlacedStandardCell[], axis: 0 | 1, step: number): number {
-  const counts = new Map<number, { count: number; first: number }>();
+  // A whole number, so that rounding doesn't matter.
+  const phaseOf = (position: number) =>
+    Math.round((position - Math.floor(position / step + 1e-6) * step) * 1e3);
+
+  const total = placed.reduce((sum, { count }) => sum + count, 0);
+  const stride = Math.ceil(total / SAMPLED_PLACES) * 2;
+  const counts = new Map<number, number>();
+  let next = axis as number;
   for (const { corner, places } of placed) {
     for (const chunk of places) {
-      for (let i = axis; i < chunk.length; i += 2) {
+      for (; next < chunk.length; next += stride) {
+        const phase = phaseOf(chunk[next] + corner[axis]);
+        counts.set(phase, (counts.get(phase) ?? 0) + 1);
+      }
+      next -= chunk.length;
+    }
+  }
+  const [best] = [...counts].sort(([, a], [, b]) => b - a);
+  if (!best) return 0;
+
+  let first = Infinity;
+  for (const { corner, places } of placed) {
+    for (const chunk of places) {
+      const low = rangeOf(chunk, 2)[axis] + corner[axis];
+      if (low >= first) continue;
+      if (phaseOf(low) === best[0]) {
+        first = low;
+        continue;
+      }
+      for (let i = axis as number; i < chunk.length; i += 2) {
         const position = chunk[i] + corner[axis];
-        const phase = position - Math.floor(position / step + 1e-6) * step;
-        const key = Math.round(phase * 1e3);
-        const known = counts.get(key);
-        if (!known) counts.set(key, { count: 1, first: position });
-        else {
-          known.count++;
-          known.first = Math.min(known.first, position);
-        }
+        if (position < first && phaseOf(position) === best[0]) first = position;
       }
     }
   }
-  const [best] = [...counts.values()].sort((a, b) => b.count - a.count);
-  return best?.first ?? 0;
-}
-
-function nearInteger(value: number): number | null {
-  const nearest = Math.round(value);
-  return nearest >= 0 && Math.abs(value - nearest) < 1e-6 ? nearest : null;
+  return first;
 }

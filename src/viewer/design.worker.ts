@@ -33,22 +33,20 @@ export interface DesignPlan {
   layers: { layer: number; binBits: number }[];
   /** Has all shapes outside the cells in it, from the corner of the first site. */
   extent: Extent | null;
-  macros: Pick<Macro, "extent" | "copies">[];
+  macros: Omit<Macro, "layers">[];
 }
 
 /**
- * The plan comes first, then the cells, all batches, the layout, and what it calls things. Batches of
- * macros come before those of the design.
+ * The plan comes first, then the cells, all batches, the layout, and what it calls things. On each
+ * layer, batches of macros come before those of the design.
  */
 export type DesignReply =
   | { kind: "plan"; plan: DesignPlan }
   /** The layout without any layers. */
   | { kind: "cells"; layout: Layout }
-  /** All batches of macros have been there. */
-  | { kind: "macros"; macros: Macro[] }
   /** Belongs to the macro with this index, or to the design itself if it is null. */
   | { kind: "batch"; number: number; macro: number | null; batch: LayerBatch }
-  /** There are no more batches for a layer, apart from those that only macros have. */
+  /** There are no more batches for a layer. */
   | { kind: "layer"; layer: number; described: LooseLayer | null }
   | { kind: "layout"; layout: Layout }
   | { kind: "names"; names: LayoutNames | null }
@@ -88,19 +86,19 @@ async function read(source: string | File, techs: Tech[]) {
     const names = techs.map(({ name }) => name).join(" or ");
     throw new Error(`It has nothing on the layers of ${names}`);
   }
-  const { jobs, macros, start, describeMacros, describe, finish, names } = sortDesign(gds, tech);
+  const { jobs, macros, start, describe, finish, names } = sortDesign(gds, tech);
   // The jobs have what is needed from here on.
   gds.cells.clear();
+  // Null stands for the design itself.
   const inMacros = macros.flatMap(({ jobs }, macro) => jobs.map((job) => ({ macro, job })));
+  const all = [...inMacros, ...jobs.map((job) => ({ macro: null, job }))];
   const extents = [...jobs.map(extentOf), ...macros.map(extentOfCopies)];
-  const binBits = [...jobs, ...inMacros.map(({ job }) => job)].map(
-    ({ layer, binBits }) => [layer, binBits] as const,
-  );
+  const binBits = all.map(({ job: { layer, binBits } }) => [layer, binBits] as const);
   const plan: DesignPlan = {
     ...{ tech: techs.indexOf(tech), nmPerUnit: gds.nmPerUnit },
     layers: [...new Map(binBits)].map(([layer, binBits]) => ({ layer, binBits })),
     extent: extents.length > 0 ? extents.reduce(unionOf) : null,
-    macros: macros.map(({ extent, copies }) => ({ extent, copies })),
+    macros: macros.map(({ name, corner, extent, copies }) => ({ name, corner, extent, copies })),
   };
   post({ kind: "plan", plan });
   post({ kind: "cells", layout: start }, [start.cells.buffer]);
@@ -109,23 +107,25 @@ async function read(source: string | File, techs: Tech[]) {
     post({ kind: "batch", number, macro, batch }, buffersOf(batch));
     return new Promise((resolve) => taken.set(number, resolve));
   };
-  // The maps of the design need the macros.
-  const packed = await packLayers(
-    inMacros.map(({ job }) => job),
-    (index, batch) => send(inMacros[index].macro, batch),
+  // What is done so far, as in `all`.
+  const packed: (PackedLayer | undefined)[] = all.map(() => undefined);
+  const packedIn = (macro: number | null) =>
+    packed.flatMap((layer, i) => (layer && all[i].macro === macro ? [layer] : []));
+  const byMacro = () => macros.map((_, macro) => packedIn(macro));
+  const finishJob = (index: number, done: PackedLayer) => {
+    packed[index] = done;
+    const { layer } = done.grid;
+    if (all.some(({ job }, i) => job.layer === layer && !packed[i])) return;
+    const own = packedIn(null).find(({ grid }) => grid.layer === layer);
+    post({ kind: "layer", layer, described: describe(layer, own, byMacro()) });
+  };
+  await packLayers(
+    all.map(({ job }) => job),
+    (index, batch) => send(all[index].macro, batch),
+    finishJob,
+    inMacros.length,
   );
-  const byMacro = macros.map((_, index): PackedLayer[] =>
-    packed.filter((_, i) => inMacros[i].macro === index),
-  );
-  if (macros.length > 0) post({ kind: "macros", macros: describeMacros(byMacro) });
-  const layers = await packLayers(
-    jobs,
-    (_, batch) => send(null, batch),
-    (_, own) => {
-      post({ kind: "layer", layer: own.grid.layer, described: describe(own, byMacro) });
-    },
-  );
-  const layout = finish(layers, byMacro);
+  const layout = finish(packedIn(null), byMacro());
   return { layout, collectNames: names };
 }
 

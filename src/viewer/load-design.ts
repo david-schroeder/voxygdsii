@@ -73,8 +73,6 @@ export class DesignLoader {
         } else if (reply.kind === "cells") {
           await sorter!.addCells(reply.layout);
           report();
-        } else if (reply.kind === "macros") {
-          sorter!.addMacros(reply.macros);
         } else if (reply.kind === "layer") {
           await sorter!.finishLayer(reply.layer, reply.described);
           report();

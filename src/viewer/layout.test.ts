@@ -42,6 +42,24 @@ describe("LayoutBuilder", () => {
     ]);
   });
 
+  test("adds many cells like single ones, and skips those that aren't in line", () => {
+    const { tech, nmPerUnit } = asap7;
+    const [width, height] = [tech.site.width / nmPerUnit, tech.site.height / nmPerUnit];
+    const sites = [
+      [5, 1],
+      [2, 3],
+      [40, 0],
+    ];
+    const [one, many] = [new LayoutBuilder(asap7), new LayoutBuilder(asap7)];
+    for (const [site, row] of sites) one.addCell(cell, row, site, true, false);
+    const places = sites.map(([site, row]) => Int32Array.of(site * width - 7, row * height + 3));
+    const outside = [Int32Array.of(-7 + width / 2, 3), Int32Array.of(-7 - width, 3)];
+    many.reserve(5);
+    many.addCells(cell, [...places, ...outside], [7, -3], true, false);
+    expect(many.skipped.cells).toBe(2);
+    expect({ ...many.finish(), skipped: null }).toEqual({ ...one.finish(), skipped: null });
+  });
+
   test("reports the extent, including the rails that reach out of the rows", () => {
     const builder = new LayoutBuilder(asap7);
     builder.addCell(cell, 0, 2, false, false);

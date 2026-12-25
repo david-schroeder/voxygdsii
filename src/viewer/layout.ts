@@ -76,6 +76,11 @@ export function unpackCell(bits: number) {
   };
 }
 
+/** The lower bits of a cell in `Layout.cells`. */
+function bitsOf({ index }: CellInfo, flipX: boolean, flipY: boolean): number {
+  return (index << CELL_SHIFT) | (flipY ? 2 : 0) | (flipX ? 1 : 0);
+}
+
 /** Collects cells in any order. */
 export class LayoutBuilder {
   /** As in `Layout`. */
@@ -96,27 +101,79 @@ export class LayoutBuilder {
   constructor(private readonly library: CellLibrary) {}
 
   addCell(cell: CellInfo, row: number, site: number, flipX: boolean, flipY: boolean): void {
-    this.sites = Math.max(this.sites, site + cell.sites);
-    this.rowCount = Math.max(this.rowCount, row + 1);
-    if (this.sites > MAX_SITE || cell.index > MAX_CELL) throw new Error("The row is too long");
-    const flips = (flipY ? 2 : 0) | (flipX ? 1 : 0);
-    this.cells.push((site << SITE_SHIFT) | (cell.index << CELL_SHIFT) | flips);
+    this.cells.push((site << SITE_SHIFT) | bitsOf(cell, flipX, flipY));
     this.cells.push(row);
-
-    const { width, height } = this.library.tech.site;
-    const { min, max } = cell;
-    const x = site * width;
-    const y = row * height;
-    this.include(
-      x + (flipX ? cell.sites * width - max[0] : min[0]),
-      y + (flipY ? height - max[1] : min[1]),
-      x + (flipX ? cell.sites * width - min[0] : max[0]),
-      y + (flipY ? height - min[1] : max[1]),
-    );
-    this.used[cell.index] = cell;
-    this.boxCount += cell.boxCount;
+    this.countCells(cell, 1, [site, row, site, row], flipX, flipY);
   }
 
+  /** Makes room for this many more cells. */
+  reserve(count: number): void {
+    this.cells.reserve(count * 2);
+  }
+
+  /**
+   * Adds a cell at many places, each with x and y in grid units. The lower left corner of its space
+   * is at `corner` from there, counted from the first site. Those between sites or rows are skipped.
+   * Designs can have many millions of places, so this doesn't call anything for each.
+   */
+  addCells(
+    cell: CellInfo,
+    places: Int32Array[],
+    corner: readonly [x: number, y: number],
+    flipX: boolean,
+    flipY: boolean,
+  ): void {
+    const { cells } = this;
+    const { tech, nmPerUnit } = this.library;
+    const [width, height] = [tech.site.width / nmPerUnit, tech.site.height / nmPerUnit];
+    const [left, bottom] = corner;
+    const bits = bitsOf(cell, flipX, flipY);
+    const before = cells.length;
+    let [firstSite, firstRow, lastSite, lastRow] = [Infinity, Infinity, 0, 0];
+    for (const chunk of places) {
+      for (let i = 0; i < chunk.length; i += 2) {
+        const [across, up] = [(chunk[i] + left) / width, (chunk[i + 1] + bottom) / height];
+        const [site, row] = [Math.round(across), Math.round(up)];
+        const isInLine = Math.abs(across - site) < 1e-6 && Math.abs(up - row) < 1e-6;
+        if (!isInLine || site < 0 || row < 0) {
+          this.skipped.cells++;
+          continue;
+        }
+        cells.push((site << SITE_SHIFT) | bits);
+        cells.push(row);
+        if (site < firstSite) firstSite = site;
+        if (site > lastSite) lastSite = site;
+        if (row < firstRow) firstRow = row;
+        if (row > lastRow) lastRow = row;
+      }
+    }
+    const count = (cells.length - before) / 2;
+    if (count === 0) return;
+    this.countCells(cell, count, [firstSite, firstRow, lastSite, lastRow], flipX, flipY);
+  }
+
+  /** Takes note of cells that have been added. `range` has their first and last sites and rows. */
+  private countCells(
+    cell: CellInfo,
+    count: number,
+    [firstSite, firstRow, lastSite, lastRow]: [number, number, number, number],
+    flipX: boolean,
+    flipY: boolean,
+  ): void {
+    this.sites = Math.max(this.sites, lastSite + cell.sites);
+    this.rowCount = Math.max(this.rowCount, lastRow + 1);
+    if (this.sites > MAX_SITE || cell.index > MAX_CELL) throw new Error("The row is too long");
+    const { width, height } = this.library.tech.site;
+    const { min, max } = cell;
+    this.include(
+      firstSite * width + (flipX ? cell.sites * width - max[0] : min[0]),
+      firstRow * height + (flipY ? height - max[1] : min[1]),
+      lastSite * width + (flipX ? cell.sites * width - min[0] : max[0]),
+      lastRow * height + (flipY ? height - min[1] : max[1]),
+    );
+    this.used[cell.index] = cell;
+    this.boxCount += cell.boxCount * count;
+  }
   /** The cells so far, in the same form as `Layout.cells`. */
   get placedCells(): Int32Array {
     return this.cells.values;
@@ -166,7 +223,7 @@ export class LayoutBuilder {
         ...used.flatMap((cell) => [...cell.layers]),
         ...loose.map(({ layer }) => layer),
       ]),
-      cells: new Uint32Array(this.cells.values),
+      cells: new Uint32Array(this.cells.values.slice().buffer),
       ...{ loose, macros },
       looseCount: loose.reduce((sum, { count }) => sum + count, 0),
       hiddenCount: this.hiddenCount,
