@@ -120,6 +120,8 @@ export class Viewport {
   private readonly controls: OrbitControls;
   private readonly resizeObserver: ResizeObserver;
   private latestRequest = 0;
+  /** The request that is still loading, if there is one. */
+  private loadingRequest: number | null = null;
   /** The request that is shown. */
   private shownRequest = 0;
   /** Whether all of it is there. */
@@ -250,6 +252,8 @@ export class Viewport {
     onView: (view: View | null) => void = () => {},
   ): Promise<View | null> {
     const request = ++this.latestRequest;
+    this.loadingRequest = request;
+    this.canvas.ariaBusy = "true";
     const isOutdated = () => this.stopped || this.latestRequest !== request;
     const previews = new Previews<PartialDesign>(async ({ pdk, snapshot }) => {
       const stored = await snapshot();
@@ -275,6 +279,12 @@ export class Viewport {
         onView(before && (await this.display(++this.latestRequest, before, true)));
       }
       throw error;
+    } finally {
+      // The next frame finds out whether the image is finished.
+      if (this.loadingRequest === request) {
+        this.loadingRequest = null;
+        this.requestFrame();
+      }
     }
   }
 
@@ -557,7 +567,11 @@ export class Viewport {
   /** `now` is null if this frame doesn't follow the one before. */
   private readonly render = (now: number | null): void => {
     this.frame = 0;
-    if (!this.raytracer.isReady) return;
+    if (!this.raytracer.isReady) {
+      // There is nothing to show if the first layout can't be loaded.
+      if (this.loadingRequest === null) this.canvas.ariaBusy = "false";
+      return;
+    }
     if (now !== null) this.zoom.step(now);
     // While damping is still settling, update() moves the camera a little further.
     this.controls.update();
@@ -565,7 +579,8 @@ export class Viewport {
 
     const mostSamples = this.isComplete ? REFINED_SAMPLES : PREVIEW_SAMPLES;
     if (!isMoving && this.raytracer.samples >= mostSamples) {
-      if (this.isComplete) this.canvas.ariaBusy = "false";
+      // Even if the last image is finished, a new one is on its way.
+      if (this.loadingRequest === null) this.canvas.ariaBusy = "false";
       this.history.pause();
       this.updateStats();
       return;

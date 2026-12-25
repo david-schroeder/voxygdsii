@@ -573,6 +573,8 @@ test("shows what is there while a design loads, and goes back if that fails", as
   await save();
 
   await open("slow.gds", true);
+  // The finished image of the other design doesn't count.
+  expect(await page.getByLabel("3D viewport").getAttribute("aria-busy")).toBe("true");
   await expect(shapes).toHaveText("1");
   await expect(chosen).toHaveText("slow.gds");
   await expect(status).toHaveText("Loading slow.gds…");
