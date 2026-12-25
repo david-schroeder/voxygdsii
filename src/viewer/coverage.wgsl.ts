@@ -1,5 +1,5 @@
-import { TILE_BITS } from "./loose-layers";
-import { BITS_OF, PHASE_OF, TURN_BACK } from "./sorter.wgsl";
+import { COMPRESS, measureAreas } from "./areas.wgsl";
+import { TILE_BITS, TILE_SIZE } from "./loose-layers";
 
 /** Side of the blocks of squares that compressed textures consist of. */
 export const BLOCK = 4;
@@ -14,10 +14,6 @@ export const WORKGROUP_BLOCKS = 8;
 export const COVERAGE_WGSL = /* wgsl */ `
 // Whether the texture is compressed to 4 bits per square. Otherwise a square takes 8.
 override COMPRESSED = true;
-
-// Most boxes per bin to look at. Bins are about 16 wires wide, so they have at most about 64,
-// unless many overlap.
-const MAX_BOXES = 256u;
 
 // Lengths are in grid units, and positions count from the corner of the tile.
 struct Sizes {
@@ -64,146 +60,15 @@ const FULL = 16777216.0;
 // tile of a copy: where the macro's corner is, how it is turned and the number of the tile, and then
 // the box that the macro has in the tile, from the macro's corner.
 @group(0) @binding(10) var<storage, read> places: array<vec4i>;
-${BITS_OF}
-${PHASE_OF}
-${TURN_BACK}
-// The tile that is being drawn: its number, and where its first period of tracks begins.
-var<private> tile: u32;
-var<private> phase: i32;
+// The first track and row of bins in the lists of the tile that is being measured.
+var<private> firstTrack: u32;
+var<private> firstRow: u32;
 
-fn startOfWire(i: u32) -> i32 { return i32(wires[i].x & 0x7fffffff); }
-
-// How much of a run is covered from its start to a point.
-fn coveredUpTo(point: i32) -> i32 {
-  let steps = point / sizes.repeatStep;
-  return steps * sizes.repeatLength + min(point - steps * sizes.repeatStep, sizes.repeatLength);
-}
-
-// How much of a track is covered between two points.
-fn coveredOnTrack(track: u32, low: i32, high: i32) -> i32 {
-  let end = tracks[track + 1];
-  // Find the last wire that starts at or before the first point.
-  var found = tracks[track];
-  var count = end - found;
-  while (count > 1) {
-    let half = count / 2;
-    let goRight = startOfWire(found + half) <= low;
-    found = select(found, found + half, goRight);
-    count = select(half, count - half, goRight);
-  }
-  var sum = 0;
-  for (; found < end; found++) {
-    let start = startOfWire(found);
-    if (start >= high) { break; }
-    let first = max(low, start) - start;
-    let last = min(high, i32(wires[found].y & 0x7fffffff)) - start;
-    if (first >= last) { continue; }
-    let isRun = wires[found].y >= 0x80000000;
-    sum += select(last - first, coveredUpTo(last) - coveredUpTo(first), isRun);
-  }
-  return sum;
-}
-
-fn areaOfWires(low: vec2i, high: vec2i) -> f32 {
-  if (sizes.hasWires == 0) { return 0; }
-  let across = 1 - sizes.along;
-  var area = 0.0;
-  let firstPeriod = max(low[across] - phase - sizes.edges[0].x - sizes.width, 0) / sizes.period;
-  let firstTrack = tile * sizes.tracksPerTile;
-  // The last tracks of the period before can reach into this one.
-  var track = u32(max(firstPeriod - 1, 0)) * sizes.offsetCount;
-  for (; track < sizes.tracksPerTile; track++) {
-    let offset = track % sizes.offsetCount;
-    let edge = phase + i32(track / sizes.offsetCount) * sizes.period
-      + sizes.edges[offset / 4][offset % 4];
-    if (edge >= high[across]) { break; }
-    let width = min(high[across], edge + sizes.width) - max(low[across], edge);
-    if (width <= 0) { continue; }
-    let covered = coveredOnTrack(firstTrack + track, low[sizes.along], high[sizes.along]);
-    area += f32(width) * f32(covered);
-  }
-  return area;
-}
-
-// The boxes in the bin that is being looked at, as their lower and upper corners.
-var<private> boxes: array<vec4i, MAX_BOXES>;
-
-// Finds the boxes of a bin, cut to an area. Returns how many there are.
-fn findBoxes(bin: vec2u, low: vec2i, high: vec2i) -> u32 {
-  let bits = sizes.binBits;
-  let firstColumnBit = 4 * bits + 1;
-  let row = (tile << (${TILE_BITS} - bits)) + bin.y;
-  let end = binRows[row + 1];
-  // Find the first piece in this column or a later one.
-  var next = binRows[row];
-  var count = end - next;
-  while (count > 0) {
-    let half = count / 2;
-    if (bitsOf(pieces[next + half], firstColumnBit, 64 - firstColumnBit) < bin.x) {
-      next += half + 1;
-      count -= half + 1;
-    } else {
-      count = half;
-    }
-  }
-  let corner = vec2i(bin << vec2u(bits));
-  var found = 0u;
-  for (; next < end && found < MAX_BOXES; next++) {
-    let piece = pieces[next];
-    if (bitsOf(piece, firstColumnBit, 64 - firstColumnBit) != bin.x) { break; }
-    let first = vec2u(bitsOf(piece, 0, bits), bitsOf(piece, bits, bits));
-    let last = vec2u(bitsOf(piece, 2 * bits, bits), bitsOf(piece, 3 * bits, bits));
-    let box = vec4i(max(corner + vec2i(first), low), min(corner + vec2i(last) + 1, high));
-    if (all(box.xy < box.zw)) {
-      boxes[found] = box;
-      found++;
-    }
-  }
-  return found;
-}
-
-// The area of a square's boxes, without what wires cover, too. Boxes can overlap each other, so
-// this goes through the area from edge to edge.
-fn areaOfBoxes(low: vec2i, high: vec2i) -> f32 {
-  if (sizes.hasBoxes == 0) { return 0; }
-  let bits = vec2u(sizes.binBits);
-  let lastBin = vec2u(high - 1) >> bits;
-  let firstBin = vec2u(low) >> bits;
-  var area = 0.0;
-  for (var row = firstBin.y; row <= lastBin.y; row++) {
-    for (var column = firstBin.x; column <= lastBin.x; column++) {
-      let count = findBoxes(vec2u(column, row), low, high);
-      var y = low.y;
-      while (count > 0 && y < high.y) {
-        // The same boxes reach across this strip from its bottom to its top.
-        var top = high.y;
-        for (var i = 0u; i < count; i++) {
-          if (boxes[i].y > y) { top = min(top, boxes[i].y); }
-          if (boxes[i].w > y) { top = min(top, boxes[i].w); }
-        }
-        var x = low.x;
-        while (x < high.x) {
-          var reach = x;
-          var next = high.x;
-          for (var i = 0u; i < count; i++) {
-            if (boxes[i].y > y || boxes[i].w <= y) { continue; }
-            if (boxes[i].x <= x) { reach = max(reach, boxes[i].z); }
-            else { next = min(next, boxes[i].x); }
-          }
-          if (reach > x) {
-            area += f32(reach - x) * f32(top - y) - areaOfWires(vec2i(x, y), vec2i(reach, top));
-            x = reach;
-          } else {
-            x = next;
-          }
-        }
-        y = top;
-      }
-    }
-  }
-  return area;
-}
-
+fn startOfTrack(track: u32) -> u32 { return tracks[firstTrack + track]; }
+fn wireAt(i: u32) -> vec2u { return wires[i]; }
+fn startOfRow(row: u32) -> u32 { return binRows[firstRow + row]; }
+fn pieceAt(i: u32) -> vec2u { return pieces[i]; }
+${measureAreas("sizes")}
 // Draws the blocks of one tile, whose number is z.
 @compute @workgroup_size(${WORKGROUP_BLOCKS}, ${WORKGROUP_BLOCKS})
 fn measure(@builtin(global_invocation_id) id: vec3u) {
@@ -212,27 +77,27 @@ fn measure(@builtin(global_invocation_id) id: vec3u) {
   if (any(id.xy >= vec2u(1u << blockBits)) || any(block < vec2i(0))
       || any(vec2u(block) >= sizes.blocks)) { return; }
   startTile(id.z);
+  let low = vec2i((id.xy * ${BLOCK}) << vec2u(sizes.squareBits));
+  measureSquares(low, 1i << sizes.squareBits, vec2i(0), vec2i(${TILE_SIZE}));
   var shares: array<f32, 16>;
-  for (var i = 0u; i < 16; i++) {
-    let square = id.xy * ${BLOCK} + vec2u(i % ${BLOCK}, i / ${BLOCK});
-    let low = vec2i(square << vec2u(sizes.squareBits));
-    let high = low + (1i << sizes.squareBits);
-    shares[i] = min(shareOf(low, high), 1);
-  }
+  for (var i = 0u; i < 16; i++) { shares[i] = shareOf(vec2u(i % ${BLOCK}, i / ${BLOCK})); }
   store(vec2u(block), &shares);
 }
 
 fn startTile(number: u32) {
-  tile = number;
-  if (sizes.hasWires != 0) {
-    phase = phaseOf(tiles[tile][1 - sizes.along], sizes.origin, sizes.period);
+  firstTrack = number * sizes.tracksPerTile;
+  firstRow = number << (${TILE_BITS} - sizes.binBits);
+  shapes = Shapes(sizes.hasWires != 0, sizes.hasBoxes != 0, 0, sizes.repeatLength,
+                  sizes.repeatStep);
+  if (shapes.hasWires) {
+    shapes.phase = phaseOf(tiles[number][1 - sizes.along], sizes.origin, sizes.period);
   }
 }
 
-// How much of a square the shapes cover that are in a part of it.
-fn shareOf(low: vec2i, high: vec2i) -> f32 {
-  let size = f32(1u << sizes.squareBits);
-  return (areaOfWires(low, high) + areaOfBoxes(low, high)) / (size * size);
+// How much of one of the 4 x 4 squares is covered that measureSquares has measured.
+fn shareOf(place: vec2u) -> f32 {
+  let width = f32(1u << sizes.squareBits);
+  return min(covered[place.y][place.x] / (width * width), 1);
 }
 
 fn addShare(square: vec2i, share: f32) {
@@ -244,13 +109,17 @@ fn addShare(square: vec2i, share: f32) {
 // Adds what the design has in some tiles. The number of the place is z.
 @compute @workgroup_size(${WORKGROUP_BLOCKS}, ${WORKGROUP_BLOCKS})
 fn addTiles(@builtin(global_invocation_id) id: vec3u) {
-  let tileBits = vec2u(${TILE_BITS} - sizes.squareBits);
-  if (any(id.xy >= vec2u(1) << tileBits)) { return; }
+  let blockBits = ${TILE_BITS - Math.log2(BLOCK)} - sizes.squareBits;
+  if (any(id.xy >= vec2u(1u << blockBits))) { return; }
   let place = places[id.z];
   startTile(u32(place.z));
-  let low = vec2i(id.xy << vec2u(sizes.squareBits));
-  let square = (place.xy << tileBits) - sizes.corner * ${BLOCK} + vec2i(id.xy);
-  addShare(square, shareOf(low, low + (1i << sizes.squareBits)));
+  let low = vec2i((id.xy * ${BLOCK}) << vec2u(sizes.squareBits));
+  measureSquares(low, 1i << sizes.squareBits, vec2i(0), vec2i(${TILE_SIZE}));
+  let first = ((place.xy << vec2u(blockBits)) - sizes.corner + vec2i(id.xy)) * ${BLOCK};
+  for (var i = 0u; i < 16; i++) {
+    let at = vec2u(i % ${BLOCK}, i / ${BLOCK});
+    addShare(first + vec2i(at), shareOf(at));
+  }
 }
 
 // Adds what copies of a macro have in some of its tiles. The number of the place is z.
@@ -263,18 +132,16 @@ fn addCopies(@builtin(global_invocation_id) id: vec3u) {
   // The box in the design.
   let a = turn(copy.z, part.xy) + copy.xy;
   let b = turn(copy.z, part.zw) + copy.xy;
-  let square = ((min(a, b) - mapCorner) >> bits) + vec2i(id.xy);
-  let corner = mapCorner + (square << bits);
-  if (any(corner >= max(a, b))) { return; }
-  // The square, as seen from the macro.
-  let c = turnBack(copy.z, corner - copy.xy);
-  let d = turnBack(copy.z, corner + (1i << sizes.squareBits) - copy.xy);
+  let first = ((min(a, b) - mapCorner) >> bits) + vec2i(id.xy) * ${BLOCK};
+  let low = mapCorner + (first << bits);
+  if (any(low >= max(a, b))) { return; }
   startTile(u32(copy.w));
-  let tileCorner = tiles[tile] << vec2u(${TILE_BITS});
-  let low = max(min(c, d), part.xy) - tileCorner;
-  let high = min(max(c, d), part.zw) - tileCorner;
-  if (any(low >= high)) { return; }
-  addShare(square, shareOf(low, high));
+  let tileCorner = tiles[copy.w] << vec2u(${TILE_BITS});
+  measureCopy(low - copy.xy, 1i << sizes.squareBits, copy.z, part - tileCorner.xyxy, tileCorner);
+  for (var i = 0u; i < 16; i++) {
+    let at = vec2u(i % ${BLOCK}, i / ${BLOCK});
+    addShare(first + vec2i(at), shareOf(squareInCopy(copy.z, at)));
+  }
 }
 
 // Stores the sums as the blocks of some tiles. The number of the place is z.
@@ -328,31 +195,5 @@ fn store(block: vec2u, shares: ptr<function, array<f32, 16>>) {
   }
 }
 
-// Packs 16 values in the format BC4: the highest and lowest one with 8 bits, and then 3 bits per
-// value, which choose one of these or of six values between them.
-fn compress(shares: ptr<function, array<f32, 16>>) -> vec2u {
-  var low = 1.0;
-  var high = 0.0;
-  for (var i = 0u; i < 16; i++) {
-    low = min(low, (*shares)[i]);
-    high = max(high, (*shares)[i]);
-  }
-  let ends = vec2u(round(vec2f(high, low) * 255));
-  var packed = vec2u(ends.x | (ends.y << 8), 0);
-  if (ends.x == ends.y) { return packed; }
-  let exact = vec2f(ends) / 255;
-  for (var i = 0u; i < 16; i++) {
-    let step = u32(round(saturate((exact.x - (*shares)[i]) / (exact.x - exact.y)) * 7));
-    // 0 is the highest value, 1 the lowest, and those from 2 on go down from the highest.
-    let choice = select(select(step + 1, 1u, step == 7), 0u, step == 0);
-    let bit = 16 + i * 3;
-    if (bit < 32) {
-      packed.x |= choice << bit;
-      if (bit > 29) { packed.y |= choice >> (32 - bit); }
-    } else {
-      packed.y |= choice << (bit - 32);
-    }
-  }
-  return packed;
-}
+${COMPRESS}
 `;

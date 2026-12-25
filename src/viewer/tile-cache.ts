@@ -1,5 +1,14 @@
 import type { LayerGrid, TileArea } from "./loose-layers";
-import { boxInTile, boxOfCopy, COPY_NUMBERS, CopyMap, tilesAt, type Macro } from "./macros";
+import type { Box } from "./drawings";
+import {
+  boxInCopy,
+  boxInTile,
+  boxOfCopy,
+  COPY_NUMBERS,
+  CopyMap,
+  tilesAt,
+  type Macro,
+} from "./macros";
 import type { StoredLayout, StoredTiles } from "./stored-layout";
 
 /** Numbers per layer at the start of a tile. The shader's struct `Lists` has them. */
@@ -42,6 +51,18 @@ export interface CopyLists {
   macros: number;
   /** One bit for each layer that the design has outside of macros, by its place in a tile. */
   ownLayers: number;
+}
+
+/** A part of the design that is in one tile: of the design itself, or of a copy of a macro. */
+export interface TilePart {
+  /** The tile's number in the table, and its place in the grid of the design or macro. */
+  tile: number;
+  x: number;
+  y: number;
+  /** Where the macro's corner is and how it is turned. All are 0 for the design. */
+  copy: ArrayLike<number>;
+  /** What the design or macro can have in the tile, from its own corner. */
+  box: Box;
 }
 
 /**
@@ -103,13 +124,23 @@ export class TileCache {
     return this.loaded.size;
   }
 
+  /** Where a tile is in the buffer, or undefined if it isn't. */
+  startOf(tile: number): number | undefined {
+    return this.loaded.get(tile)?.at;
+  }
+
+  /** Finds all tiles with shapes that reach into a box of the design. */
+  partsIn(box: Box): TilePart[] {
+    return this.source.partsIn(box);
+  }
+
   /**
    * Loads tiles of the design in the given order, and those of macros that are in them, up to about
-   * as many bytes as given. Returns whether that is all that can be done: either they are all there,
-   * or there is no room for more.
+   * as many bytes as given. `others` come last, and can be any tiles in the table. Returns whether
+   * that is all that can be done: either they are all there, or there is no room for more.
    */
-  load(tiles: number[], mostBytes: number): boolean {
-    const wanted = this.source.withMacros(tiles);
+  load(tiles: number[], mostBytes: number, others: Iterable<number> = []): boolean {
+    const wanted = [...new Set([...this.source.withMacros(tiles), ...others])];
     const ranks = new Map(wanted.map((tile, rank) => [tile, rank]));
     for (const tile of wanted) {
       const stretch = this.loaded.get(tile);
@@ -173,6 +204,10 @@ class TileSource {
   private readonly groups: { first: number; layers: TiledLayer[] }[] = [];
   /** The tiles of macros that rays need in each tile of the design. */
   private readonly inMacros = new Map<number, Set<number>>();
+  /** The grids of the design and of each macro, and the box around what is in them. */
+  private readonly areas: { area: TileArea; extent: Box }[];
+  private readonly copyMap: CopyMap;
+  private readonly macros: Macro[];
 
   constructor({ layout, tiles, loose, macros }: StoredLayout) {
     let count = 0;
@@ -205,7 +240,13 @@ class TileSource {
       }
     }
 
-    const { map, macroOf, placeOf, count: copyCount } = new CopyMap(layout.macros);
+    this.macros = layout.macros;
+    this.areas = [
+      { area: tiles, extent: [-Infinity, -Infinity, Infinity, Infinity] },
+      ...macros.map(({ tiles }, i) => ({ area: tiles, extent: layout.macros[i].extent })),
+    ];
+    this.copyMap = new CopyMap(layout.macros);
+    const { map, macroOf, placeOf, count: copyCount } = this.copyMap;
     // Without copies, there is nothing to find.
     const [firsts, list] = copyCount > 0 ? [map.starts, map.listed] : [[], []];
     const starts = 1 + count;
@@ -254,6 +295,31 @@ class TileSource {
   withMacros(tiles: number[]): number[] {
     if (this.inMacros.size === 0) return tiles;
     return [...new Set(tiles.flatMap((tile) => [tile, ...(this.inMacros.get(tile) ?? [])]))];
+  }
+
+  partsIn(box: Box): TilePart[] {
+    const parts: TilePart[] = [];
+    const add = (group: number, own: Box, copy: ArrayLike<number>) => {
+      const { area, extent } = this.areas[group];
+      const { first } = this.groups[group];
+      for (const i of tilesAt(own, area)) {
+        if (this.sizes[first + i] === 0) continue;
+        const [x, y] = [area.x + (i % area.columns), area.y + Math.floor(i / area.columns)];
+        parts.push({ ...{ tile: first + i, x, y, copy }, box: boxInTile({ extent }, area, i) });
+      }
+    };
+    add(0, box, [0, 0, 0]);
+    const { map, macroOf, placeOf, count } = this.copyMap;
+    if (count === 0) return parts;
+    const found = new Set<number>();
+    map.find(box, (index) => void found.add(index));
+    for (const index of found) {
+      const { copies } = this.macros[macroOf[index]];
+      const at = placeOf[index];
+      const copy = copies.subarray(at, at + COPY_NUMBERS);
+      add(1 + macroOf[index], boxInCopy(box, copies, at), copy);
+    }
+    return parts;
   }
 
   /** Puts all lists of a tile together, for a certain place in the buffer. */

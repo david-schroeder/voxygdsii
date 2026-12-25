@@ -2,7 +2,7 @@ import { PerspectiveCamera, Vector3 } from "three";
 import { expect, test } from "vitest";
 
 import { TILE_SIZE, type TileArea } from "./loose-layers";
-import { tilesInView, type Eye } from "./tiles-in-view";
+import { squaresInView, tilesInView, type Eye } from "./tiles-in-view";
 
 const tiles: TileArea = { x: -3, y: -2, columns: 12, rows: 9 };
 const heights: [number, number] = [0, 5000];
@@ -37,6 +37,21 @@ test("finds only the tile below a camera that is close to it", () => {
     tilesInView({ ...eye, forward: eye.forward.clone().negate() }, 1e9, tiles, heights),
   ).toEqual([]);
   expect(tilesInView(look([30, 1.49, 40_000], [30, 1.5]), 1e9, tiles, heights)).toEqual([]);
+});
+
+test("finds squares of any size within a range of depths", () => {
+  const eye = look([2.5, 1.49, 400_000], [2.5, 1.5]);
+  const size = TILE_SIZE / 8;
+  const area = { x: -24, y: -16, columns: 96, rows: 72 };
+  const all = squaresInView(eye, [0, Infinity], area, size, heights);
+  expect(all.length).toBeGreaterThan(64);
+  expect(all.map(({ depth }) => depth)).toEqual(
+    all.map(({ depth }) => depth).sort((a, b) => a - b),
+  );
+  // The camera looks straight down, so everything is about as far away.
+  expect(squaresInView(eye, [0, 390_000], area, size, heights)).toEqual([]);
+  expect(squaresInView(eye, [410_000, 1e9], area, size, heights)).toEqual([]);
+  expect(squaresInView(eye, [390_000, 410_000], area, size, heights)).toHaveLength(all.length);
 });
 
 test("has the tiles that rays pass, the closest first", () => {

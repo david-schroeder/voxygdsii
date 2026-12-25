@@ -10,12 +10,14 @@ import { GpuTimer } from "./gpu-timer";
 import type { Layout } from "./layout";
 import type { LooseLayer } from "./loose-layers";
 import type { GpuMemory } from "./memory";
+import { NearMaps, planNearMaps } from "./near-maps";
 import {
   LEVEL_MIX,
   MAX_LOOSE_LAYERS,
   OLD_FRAMES,
   RAYTRACER_WGSL,
   SQUARE_PIXELS,
+  WORKGROUP_SIZE,
 } from "./raytracer.wgsl";
 import { Sorter } from "./sorter";
 import { DesignSorter, storeCells, visibleMaps, type StoredLayout } from "./stored-layout";
@@ -33,7 +35,6 @@ const COPIES_OFFSET = 32;
 // The same for `CoveredLayer` and `Coverage`.
 const COVERED_LAYER_BYTES = 32;
 const COVERED_LIST_OFFSET = 32;
-const WORKGROUP_SIZE = 8;
 const BAKE_WORKGROUP_SIZE = 64;
 /** Bindings can't be empty, and have to hold at least one of the structs that they are lists of. */
 const SMALLEST_BUFFER = 64;
@@ -52,6 +53,8 @@ const IMAGE_PIXEL_BYTES = 4 * (1 + OLD_FRAMES) + 16;
 const TILE_MEMORY = 1e9;
 /** How many bytes of tiles to load per frame. More would make frames late. */
 const TILES_PER_FRAME = 16e6;
+/** Rays that are up to so many times wider or narrower can use both of two maps, or shapes. */
+const MIX_FACTOR = 2 ** (LEVEL_MIX / 2);
 
 /** A layout in GPU memory. None of this depends on which layers are visible. */
 interface Scene {
@@ -70,6 +73,10 @@ interface VisibleLayers {
   /** How much of each layer is covered from place to place, for distant views. */
   coverage: GPUTexture;
   coverageBytes: number;
+  /** Finer ones of what is near the camera. */
+  near: NearMaps;
+  /** The layers with a map, as indices into `Layout.loose`. */
+  mapped: number[];
   group: GPUBindGroup;
   /** Whether rays search any tiles. */
   hasTiles: boolean;
@@ -191,7 +198,12 @@ export class Raytracer {
     this.shapesLayout = createLayout([storage, storage, storage, storage]);
     this.sceneLayout = createLayout(
       ["uniform", storage, storage, storage, "uniform", storage, "uniform"],
-      [{ texture: { viewDimension: "2d-array" } }, { sampler: {} }],
+      [
+        ...[{ texture: { viewDimension: "2d-array" as const } }, { sampler: {} }],
+        ...[{ buffer: { type: "uniform" as const } }],
+        { texture: { viewDimension: "2d-array" } },
+        { texture: { viewDimension: "2d-array", sampleType: "uint" } },
+      ],
     );
     this.sorter = new Sorter(device);
     this.mapper = new CoverageMapper(device);
@@ -287,7 +299,7 @@ export class Raytracer {
     return {
       tiles: scene?.tiles.buffer.size ?? 0,
       loadedTiles: scene?.tiles.loadedCount ?? 0,
-      maps: visible?.coverageBytes ?? 0,
+      maps: visible ? visible.coverageBytes + visible.near.bytes : 0,
       cells: scene ? scene.rows.size + scene.cells.size : 0,
       libraries: libraries.reduce((sum, { size }) => sum + size, 0),
     };
@@ -357,21 +369,29 @@ export class Raytracer {
     const { scene, visible } = this;
     if (!scene || !visible?.hasTiles) return true;
     const { stored, tiles } = scene;
+    const { near } = visible;
     const { layout } = stored;
     const { library, loose } = layout;
     const { nmPerUnit, tech } = library;
-    const { position, right, up, forward } = this.eyeOf(camera, scene);
-    position.divideScalar(nmPerUnit);
-    const pixelWidth = (2 * up.length()) / this.canvas.height;
+    const eye = this.eyeOf(camera, scene);
+    const [siteX, siteY] = this.cornerOf(eye, tech);
+    const { site } = tech;
+    eye.position.divideScalar(nmPerUnit);
+    const pixelWidth = (2 * eye.up.length()) / this.canvas.height;
     const samples = isMoving ? 0 : this.sampleCount;
-    const depth = (visible.reach * Math.sqrt(1 + samples)) / pixelWidth;
+    const reach = visible.reach * Math.sqrt(1 + samples);
     const layers = loose.map(({ layer }) => tech.layers[layer]);
     const heights: [number, number] = [
       Math.min(...layers.map(({ bottom }) => bottom)) / nmPerUnit,
       Math.max(...layers.map(({ bottom, thickness }) => bottom + thickness)) / nmPerUnit,
     ];
-    const wanted = tilesInView({ position, right, up, forward }, depth, stored.tiles, heights);
-    return tiles.load(wanted, TILES_PER_FRAME);
+    const wanted = tilesInView(eye, reach / pixelWidth, stored.tiles, heights);
+    const blocks = near.find(eye, pixelWidth, MIX_FACTOR, heights);
+    const forBlocks = blocks.flatMap(({ parts }) => parts.map(({ tile }) => tile));
+    const hasTiles = tiles.load(wanted, TILES_PER_FRAME, forBlocks);
+    const hasBlocks = near.draw(blocks);
+    near.update([(siteX * site.width) / nmPerUnit, (siteY * site.height) / nmPerUnit]);
+    return hasTiles && hasBlocks;
   }
 
   private freeScene(): void {
@@ -385,6 +405,7 @@ export class Raytracer {
   private freeVisible(): void {
     this.visible?.buffers.forEach((buffer) => buffer.destroy());
     this.visible?.coverage.destroy();
+    this.visible?.near.destroy();
     this.visible = null;
   }
 
@@ -429,6 +450,13 @@ export class Raytracer {
       images: [createImage(views[0], views[1].view), createImage(views[1], views[0].view)],
     };
     this.restart();
+    // Larger images need more room for maps.
+    const { scene, visible } = this;
+    if (scene && visible && visible.near.across !== NearMaps.acrossFor(width, height)) {
+      visible.near.destroy();
+      visible.near = this.createNearMaps(scene, visible.mapped);
+      visible.group = this.createSceneGroup(scene, visible);
+    }
   }
 
   /**
@@ -448,8 +476,8 @@ export class Raytracer {
     this.draw(camera, isMoving, timer);
     screen.images[this.latest].isEmpty = false;
     if (!isMoving) this.sampleCount++;
-    const times = await timer?.read();
-    return times ? { trace: times[TRACE], shade: times[SHADE], show: times[SHOW] } : null;
+    const [times, maps] = await Promise.all([timer?.read(), this.visible?.near.takeTime() ?? 0]);
+    return times ? { maps, trace: times[TRACE], shade: times[SHADE], show: times[SHOW] } : null;
   }
 
   /** Draws a frame into the latest image. */
@@ -524,7 +552,7 @@ export class Raytracer {
    * Cells whose visible layers have changed are baked again.
    */
   private prepareVisible(scene: Scene, hidden: ReadonlySet<number>): VisibleLayers {
-    const { stored, rows, cells, tiles } = scene;
+    const { stored, tiles } = scene;
     const { layout, loose, maps } = stored;
     if (loose.length > MAX_LOOSE_LAYERS) throw new Error("The layout has too many layers");
     const library = this.upload(layout.library);
@@ -536,6 +564,11 @@ export class Raytracer {
       plan,
       mapped.map((index) => loose[index].map),
     );
+
+    const near = this.createNearMaps(scene, mapped);
+    // How far a map with squares of this width can be from where rays start to use it.
+    const reachOf = (squareBits: number) =>
+      mapped.length > 0 ? (2 ** squareBits / SQUARE_PIXELS) * MIX_FACTOR : Infinity;
 
     const { UNIFORM } = GPUBufferUsage;
     const hasCells = !library.used.isSubsetOf(hidden);
@@ -550,22 +583,40 @@ export class Raytracer {
       coverageData(plan, mapped, layout, hidden),
       UNIFORM,
     );
+    const parts = { buffers: [block, looseLayers, covered], coverage, near };
     return {
-      buffers: [block, looseLayers, covered],
-      coverage,
+      ...{ ...parts, mapped, group: this.createSceneGroup(scene, parts) },
       coverageBytes: mapped.length * this.mapper.sizeOf(plan),
-      group: this.createGroup(
-        this.sceneLayout,
-        [block, rows, cells, library.columns, looseLayers, tiles.buffer, covered],
-        [coverage.createView({ dimension: "2d-array" }), this.sampler],
-      ),
       hasTiles: layout.loose.some(({ layer }) => !hidden.has(layer)),
-      // The noise that mixes shapes and maps adds a little.
-      reach:
-        mapped.length > 0
-          ? (2 ** plan.squareBits / SQUARE_PIXELS) * 2 ** (LEVEL_MIX / 2)
-          : Infinity,
+      reach: reachOf(plan.squareBits),
     };
+  }
+
+  private createNearMaps({ stored, tiles }: Scene, mapped: number[]): NearMaps {
+    const { layout, maps } = stored;
+    return new NearMaps(
+      ...([this.device, tiles, stored.tiles] as const),
+      planNearMaps(layout.loose, mapped, maps ?? NO_MAPS),
+      mapped.map((place) => ({ place, layer: layout.loose[place] })),
+      NearMaps.acrossFor(this.canvas.width, this.canvas.height),
+    );
+  }
+
+  private createSceneGroup(
+    { stored, rows, cells, tiles }: Scene,
+    { buffers, coverage, near }: Pick<VisibleLayers, "buffers" | "coverage" | "near">,
+  ): GPUBindGroup {
+    const [block, looseLayers, covered] = buffers;
+    const { columns } = this.upload(stored.layout.library);
+    return this.createGroup(
+      this.sceneLayout,
+      [block, rows, cells, columns, looseLayers, tiles.buffer, covered],
+      [
+        ...[coverage.createView({ dimension: "2d-array" }), this.sampler],
+        ...[{ buffer: near.uniforms }, near.texture.createView({ dimension: "2d-array" })],
+        near.window.createView({ dimension: "2d-array" }),
+      ],
+    );
   }
 
   /** Copies a library to GPU memory the first time it is used. */
@@ -651,6 +702,11 @@ export class Raytracer {
     return { position, right, up, forward: backward.negate() };
   }
 
+  /** The site and row that the shader counts positions from. */
+  private cornerOf({ position }: Eye, { site }: Tech): [site: number, row: number] {
+    return [Math.floor(position.x / site.width), Math.floor(position.y / site.height)];
+  }
+
   /** Writes the shader's `Camera` struct, for a frame with the given number of rays before it. */
   private writeCamera(
     { stored }: Scene,
@@ -661,8 +717,7 @@ export class Raytracer {
     const { nmPerUnit, tech } = stored.layout.library;
     const { right, up, forward } = eye;
     const position = eye.position.clone();
-    const site = Math.floor(position.x / tech.site.width);
-    const row = Math.floor(position.y / tech.site.height);
+    const [site, row] = this.cornerOf(eye, tech);
     position.x -= site * tech.site.width;
     position.y -= row * tech.site.height;
     position.divideScalar(nmPerUnit);

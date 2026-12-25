@@ -1,11 +1,18 @@
 /** How long a frame took on the GPU, in ms. */
 export interface FrameTime {
+  /** Drawing maps near the camera, for the parts of the image that are new. */
+  maps: number;
   /** Finding out what each ray hits. */
   trace: number;
-  /** Turning that into colors. While the camera moves, this traces the extra rays at edges. */
+  /** Turning that into colors. While the camera moves, this also uses the frames before. */
   shade: number;
   /** Copying the image to the canvas. */
   show: number;
+}
+
+/** How long a frame took in total, in ms. */
+export function totalTimeOf({ maps, trace, shade, show }: FrameTime): number {
+  return maps + trace + shade + show;
 }
 
 /** How many frames to remember. */
@@ -60,6 +67,9 @@ export class FrameHistory {
     if (latest.length === 0) return null;
     const averageOf = (part: keyof FrameTime) =>
       latest.reduce((sum, time) => sum + time[part], 0) / latest.length;
-    return { trace: averageOf("trace"), shade: averageOf("shade"), show: averageOf("show") };
+    return {
+      ...{ maps: averageOf("maps"), trace: averageOf("trace") },
+      ...{ shade: averageOf("shade"), show: averageOf("show") },
+    };
   }
 }

@@ -44,6 +44,8 @@ To launch the app and look at it, use the `run-viewer` skill.
     ones the camera needs.
   - `coverage.ts` draws maps of how much of each layer is covered, for distant views.
     `macro-stamps.ts` adds the copies of macros to them. `coverage.wgsl.ts` has the shaders.
+  - `near-maps.ts` draws finer maps of what is near the camera, block by block, while it moves.
+    `near-maps.wgsl.ts` has the shaders. `areas.wgsl.ts` has the part that both kinds of maps share.
   - `raytracer.ts` uploads layouts and runs the passes. `raytracer.wgsl.ts` has the shaders.
   - `smooth-zoom.ts` spreads the steps of the mouse wheel over several frames.
   - `gpu-timer.ts` measures how long each pass takes, `frame-history.ts` remembers it for the latest
@@ -117,6 +119,9 @@ To launch the app and look at it, use the `run-viewer` skill.
   overlaps anything else, `splitRuns` takes the runs on that track apart.
 - **Boxes are cut along a grid of bins** and sorted by row and column. `intersectPieces` finds those in
   a bin.
+- **Boxes of a layer never overlap each other.** `LayerPacker` merges them, because cells next to each
+  other often draw the same ones. So areas can be added up, and rays have less to search. Only fill
+  stays apart. Boxes can still overlap wires.
 - **Rays step from bin to bin** in `intersectLooseLayer`. A map with one bit per bin and list tells
   them where there is nothing.
 - **Hidden layers cost nothing.** `Raytracer.hide` leaves them out of the list of loose layers, and
@@ -145,9 +150,23 @@ To launch the app and look at it, use the `run-viewer` skill.
 - **Distant cells are columns, not shapes.** `levelAt` picks a version of the cell whose columns are
   one to two pixels wide. `bakeMain` fills the columns once per PDK, by tracing the real shapes. They
   average the visible layers, so hiding one means baking again.
+- **Sharp images come before frames.** A map may only replace shapes if its squares are at most as wide
+  as a pixel. Where there is none, rays search the real shapes, even if that takes longer. Coarser maps
+  are only for places where the shapes aren't in GPU memory, or too far away to search.
 - **Distant wires and boxes are maps.** Each layer has one, with squares that hold which share of
-  them is covered, and coarser versions of it. `blendLayers` reads them instead of searching shapes,
-  once a pixel is wider than a third of a square. It treats layers as independent of each other.
+  them is covered, and coarser versions of it. `blendLayers` reads them instead of searching shapes.
+  It treats layers as independent of each other. The maps of the whole layout are used once a pixel is
+  wider than a third of a square.
+- **Maps near the camera have squares of half a pixel to one pixel.** `NearMaps` draws them in blocks
+  from the tiles in GPU memory, for about 4 ms per frame at most. A view needs about the same number of
+  blocks from any distance, so they share a fixed room. Blocks in view are never replaced.
+- **Rays notice walls in maps.** With squares that are finer than shapes, `blendLayers` goes through a
+  layer in steps, and takes a rise in coverage for a wall. For shapes smaller than squares, it uses
+  the average length of walls.
+- **While the camera rests, rays go back to the real shapes.** Only the first frame uses near maps.
+- **Rays of a workgroup choose together between shapes and maps.** The GPU traces them together, and
+  takes the time for both otherwise. Call `blendLayers` in one place only, for the same reason as
+  `intersectLoose`.
 - **Vias only have a map if they are taller than a square is wide,** like SG13G2's TopVia2, or if the
   metal above or below them is hidden. Without one, gaps open below TopVia2's wide straps, and vias
   whose metal is hidden vanish. In ASAP7, maps for all vias would double the memory without getting
@@ -156,8 +175,10 @@ To launch the app and look at it, use the `run-viewer` skill.
 - **Maps are a texture,** because all storage buffers are taken. It is compressed (BC4) if the GPU can.
   All maps together stay below `MAX_BYTES`, so large layouts get wider squares. The page's memory has
   the maps of all layers, and the GPU those of the visible ones.
-- **Coverage is exact.** `measure` counts overlapping shapes once. SRAM cells overlap a lot, and
-  counting them twice changes their colors. Only where a macro overlaps something outside of it, that
+- **Coverage is exact.** `measureSquares` counts overlapping shapes once. SRAM cells overlap a lot, and
+  counting them twice changes their colors. It measures 4 x 4 squares with one search, which is many
+  times faster than one by one. To check near maps, let them draw the same squares as the maps of the
+  whole layout: all values should be equal. Only where a macro overlaps something outside of it, that
   counts twice, because `MacroStamps` adds up the shares of each. This is also so inside of another
   macro. SG13G2's SRAMs have a few such places on Metal3.
 - **Compare columns with the real shapes after changing either.** Average many rays per pixel with

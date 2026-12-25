@@ -171,6 +171,17 @@ describe("TileCache", () => {
     expect(loaded()).toEqual([0, 4]);
     expect(cache.load([3], 1e6)).toBe(true);
     expect(loaded()).toEqual([0, 4, 5]);
+
+    // What a map needs to draw a place: the tile of the design, and the parts of copies in it.
+    expect(cache.partsIn([-100, 0, 100, 60])).toEqual([
+      { tile: 0, x: 0, y: 0, copy: [0, 0, 0], box: [0, 0, TILE_SIZE, TILE_SIZE] },
+    ]);
+    const turned = cache.partsIn([0, 950, 100, 960]);
+    expect(turned.map(({ tile }) => tile)).toEqual([0, 4]);
+    expect(Array.from(turned[1].copy)).toEqual([40, 900, 1]);
+    expect(turned[1].box).toEqual([0, 0, TILE_SIZE, 100]);
+    expect([cache.startOf(4), cache.startOf(1)]).toEqual([memory()[1 + 4], undefined]);
+
     // Where its tracks are, and how long its runs are.
     const start = memory()[1 + 4];
     expect([...numbers().subarray(start + 5, start + 8)]).toEqual([-7, 2, 5]);

@@ -1,3 +1,4 @@
+import { MISSING_BLOCK, NEAR_MAPS_LOOKUP, NEAR_PIXELS } from "./near-maps.wgsl";
 import { MAX_OFFSETS } from "@/pdk/tech";
 
 import { COLUMN_LEVELS, FINEST_COLUMNS, GROUP_SIZE } from "./cell-library";
@@ -15,6 +16,8 @@ export const LEVEL_MIX = 0.5;
 
 /** While the camera moves, images also use the rays of this many frames before. */
 export const OLD_FRAMES = 7;
+/** Rays are traced in groups of so many pixels in both directions. */
+export const WORKGROUP_SIZE = 8;
 
 /** The raytracer's shaders. `CellLibrary` and `Layout` describe the data they read. */
 export const RAYTRACER_WGSL = /* wgsl */ `
@@ -175,7 +178,7 @@ struct Coverage {
   // From the lowest bottom to the highest, as the texture's layers.
   @align(16) list: array<CoveredLayer, ${MAX_LOOSE_LAYERS}>,
 }
-
+${NEAR_MAPS_LOOKUP}
 // The shapes in the cells use these heights. Those of hidden layers are out of reach.
 struct Layer { bottom: f32, top: f32, color: u32 }
 struct Cell {
@@ -235,6 +238,9 @@ const TILTS = vec2f(0.7, 0.3);
 @group(2) @binding(6) var<uniform> coverage: Coverage;
 @group(2) @binding(7) var coverageMaps: texture_2d_array<f32>;
 @group(2) @binding(8) var smoothly: sampler;
+@group(2) @binding(9) var<uniform> nearMaps: NearMaps;
+@group(2) @binding(10) var nearTexture: texture_2d_array<f32>;
+@group(2) @binding(11) var nearWindow: texture_2d_array<u32>;
 
 ${BITS_OF}
 ${PHASE_OF}
@@ -1020,7 +1026,7 @@ fn widthAt(distance: f32) -> f32 {
 // The average of what a wide ray sees of the shapes outside the cells, and of the cells behind.
 // It blends the layers by how much of them is covered around the ray. That treats them as
 // independent of each other.
-fn blendLayers(ray: Ray, width: f32, noise: f32) -> Nearest {
+fn blendLayers(ray: Ray, width: f32, level: u32, noise: f32) -> Nearest {
   let isDown = ray.direction.z < 0;
   let entrance = select(2u, 1u, isDown);
   if (!isDown) {
@@ -1028,12 +1034,14 @@ fn blendLayers(ray: Ray, width: f32, noise: f32) -> Nearest {
     if (cell.surface != 0) { return cell; }
   }
 
-  // A ray's footprint gets longer the flatter it hits the ground.
+  // A ray's footprint gets longer the flatter it hits the ground. It is half as wide as a pixel,
+  // because images are averages of several rays per pixel.
   let steepness = abs(ray.direction.z) / length(ray.direction);
   let sideways = length(ray.direction.xy);
   let forward = select(vec2f(1, 0), ray.direction.xy / sideways, sideways > 1e-6);
-  let along = forward * width / steepness / coverage.size;
-  let across = vec2f(-forward.y, forward.x) * width / coverage.size;
+  let along = forward * width / 2 / steepness;
+  let across = vec2f(-forward.y, forward.x) * width / 2;
+  let square = select(coverage.square, nearMaps.finest * f32(1u << level), level < nearMaps.count);
 
   // How far the ray gets along x and y for each unit that it goes up or down.
   let slopes = abs(ray.direction.xy * ray.inverse.z);
@@ -1045,11 +1053,10 @@ fn blendLayers(ray: Ray, width: f32, noise: f32) -> Nearest {
   for (var i = 0u; i < coverage.count && open > 0.01; i++) {
     let index = select(i, coverage.count - 1 - i, isDown);
     let layer = coverage.list[index];
-    let corner = vec2f(cameraCorner() - layer.corner);
     let height = layer.top - layer.bottom;
     let enter = (select(layer.bottom, layer.top, isDown) - ray.origin.z) * ray.inverse.z;
     let leave = (select(layer.top, layer.bottom, isDown) - ray.origin.z) * ray.inverse.z;
-    let steps = clamp(ceil(height * length(slopes) / max(width, coverage.square)), 1, MAP_STEPS);
+    let steps = clamp(ceil(height * length(slopes) / max(width, square)), 1, MAP_STEPS);
     // The walls that the ray passes in a step where everything is covered.
     let walls = layer.walls * slopes * height / steps;
     let wallColor = (walls.x * litColor(layer.layer, sideFacing(ray.direction, 0))
@@ -1057,24 +1064,22 @@ fn blendLayers(ray: Ray, width: f32, noise: f32) -> Nearest {
       / max(walls.x + walls.y, 1e-9);
 
     let before = open;
-    let hasFace = (layer.coveredEnds & entrance) == 0;
-    if (steps > 1 && hasFace) {
-      let share = coveredShare(ray, enter, corner, index, along, across);
-      color += open * share * litColor(layer.layer, sideFacing(ray.direction, 2));
-      open *= 1 - share;
+    // The highest share on the ray's way so far.
+    var reached = coveredShare(ray, enter, index, level, along, across);
+    if ((layer.coveredEnds & entrance) == 0) {
+      color += open * reached * litColor(layer.layer, sideFacing(ray.direction, 2));
+      open *= 1 - reached;
     }
-    for (var step = 0.5; step < steps && open > 0.01; step += 1) {
-      let at = mix(enter, leave, step / steps);
-      let share = coveredShare(ray, at, corner, index, along, across);
-      // With a single step, it stands for the face that the ray enters through, too.
-      if (steps == 1 && hasFace) {
-        color += open * share * litColor(layer.layer, sideFacing(ray.direction, 2));
-        open *= 1 - share;
-      }
-      // The ray is between the shapes here, so all walls are in the rest of the square.
-      let hit = min(share * (walls.x + walls.y) / max(1 - share, 1e-3), 1);
+    for (var step = 1.0; step <= steps && open > 0.01; step += 1) {
+      let share = coveredShare(ray, mix(enter, leave, step / steps), index, level, along, across);
+      // The ray is between the shapes here, so the walls of small ones are in the rest of the square.
+      // If shapes are larger than squares, the ray goes through a wall where the share rises.
+      let small = share * (walls.x + walls.y) / max(1 - share, 1e-3);
+      let large = (share - reached) / max(1 - reached, 1e-3);
+      let hit = clamp(max(small, large), 0, 1);
       color += open * hit * wallColor;
       open *= 1 - hit;
+      reached = max(reached, share);
     }
     if (before >= 0.5 && open < 0.5) { distance = enter; }
     lowest = enter;
@@ -1092,50 +1097,91 @@ fn blendLayers(ray: Ray, width: f32, noise: f32) -> Nearest {
   return Nearest(distance, columnColor(pow(color, vec3f(1 / 2.2))));
 }
 
+// Which of the maps near the camera fits to a ray of this width. If none does, it is their number.
+fn nearLevelAt(width: f32, noise: f32) -> u32 {
+  let level = log2(width * f32(${NEAR_PIXELS}) / nearMaps.finest) + (noise - 0.5) * LEVEL_MIX;
+  return u32(clamp(level, 0, f32(nearMaps.count)));
+}
+
+// Whether one of the maps near the camera has everything that a ray passes.
+fn hasNearMap(ray: Ray, layers: Span, level: u32) -> bool {
+  return level < nearMaps.count
+    && nearSlot(level, ray.origin.xy + layers.near * ray.direction.xy) != ${MISSING_BLOCK}
+    && nearSlot(level, ray.origin.xy + layers.far * ray.direction.xy) != ${MISSING_BLOCK};
+}
+
 // The share of a layer that is covered around the point where a ray is at a distance. The ray's
-// footprint there is given by its two axes.
-fn coveredShare(ray: Ray, distance: f32, corner: vec2f, index: u32, along: vec2f,
+// footprint there is given by its two axes. If the wanted map near the camera isn't there yet, this
+// takes a coarser one.
+fn coveredShare(ray: Ray, distance: f32, index: u32, firstLevel: u32, along: vec2f,
                 across: vec2f) -> f32 {
-  let point = (ray.origin.xy + distance * ray.direction.xy + corner) / coverage.size;
-  if (any(point < vec2f(0)) || any(point > vec2f(1))) { return 0; }
-  return textureSampleGrad(coverageMaps, smoothly, point, index, along, across).x;
+  let point = ray.origin.xy + distance * ray.direction.xy;
+  for (var level = firstLevel; level < nearMaps.count; level++) {
+    let share = nearShare(level, point, index, along, across);
+    if (share >= 0) { return share; }
+  }
+  let place = (point + vec2f(cameraCorner() - coverage.list[index].corner)) / coverage.size;
+  if (any(place < vec2f(0)) || any(place > vec2f(1))) { return 0; }
+  return textureSampleGrad(coverageMaps, smoothly, place, index, along / coverage.size,
+                           across / coverage.size).x;
 }
 
 fn litColor(layer: u32, side: u32) -> vec3f {
   return shade((layer + 1) | (side << 8));
 }
 
+// Interleaved gradient noise: neighbors get very different values, and others in the next frame.
+fn noiseAt(place: vec2f) -> f32 {
+  let pattern = 52.9829189 * fract(dot(place, vec2f(0.06711056, 0.00583715)));
+  return fract(pattern + f32(camera.frame % 1024) * 0.618034);
+}
+
 // Follows a ray through a point of the image.
 fn trace(point: vec2f) -> Nearest {
-  // Interleaved gradient noise: neighboring pixels get very different values.
-  let pattern = 52.9829189 * fract(dot(floor(point), vec2f(0.06711056, 0.00583715)));
-  let noise = fract(pattern + f32(camera.frame % 1024) * 0.618034);
+  let noise = noiseAt(floor(point));
   let line = rayThrough(point);
+  var hasMaps = false;
+  var width = 0.0;
+  var level = 0u;
   if (coverage.count > 0) {
     let layers = clipToHeights(line, coverage.bottom, coverage.top, Span(0, 1e30));
-    // The noise mixes shapes and maps around the distance where they change.
-    let width = widthAt(layers.near);
-    let limit = coverage.square / SQUARE_PIXELS * exp2((noise - 0.5) * LEVEL_MIX);
-    if (layers.near <= layers.far && width > limit) { return blendLayers(line, width, noise); }
+    width = widthAt(layers.near);
+    level = nearLevelAt(width, noise);
+    // Noise mixes shapes and maps around the distance where they change. It is the same for all rays
+    // of a workgroup, because the GPU traces them together, and takes the time for both otherwise.
+    let mixing = exp2((noiseAt(floor(point / ${WORKGROUP_SIZE})) - 0.5) * LEVEL_MIX);
+    // While the camera rests, only the first rays use the maps near it. The next ones find shapes.
+    if (camera.samples == 0 && width > nearMaps.leastWidth * mixing) {
+      hasMaps = hasNearMap(line, layers, level);
+      // A finer one is as good, but a coarser one would be blurred.
+      if (!hasMaps && level > 0 && hasNearMap(line, layers, level - 1)) {
+        hasMaps = true;
+        level--;
+      }
+    }
+    hasMaps = layers.near <= layers.far
+      && (hasMaps || width > coverage.square / SQUARE_PIXELS * mixing);
   }
-  // Wires hide most of the cells, so look for them first.
-  isIncomplete = false;
-  let above = intersectOutside(line);
-  // Maps are always there. They may be blurred, but have no holes.
-  if (isIncomplete && coverage.count > 0) {
-    let layers = clipToHeights(line, coverage.bottom, coverage.top, Span(0, 1e30));
-    return blendLayers(line, widthAt(layers.near), noise);
+  if (!hasMaps) {
+    // Wires hide most of the cells, so look for them first.
+    isIncomplete = false;
+    let above = intersectOutside(line);
+    // Maps are always there. They may be blurred, but have no holes.
+    if (!isIncomplete || coverage.count == 0) {
+      let cell = intersectRows(line, noise, above.distance);
+      if (cell.surface != 0) { return cell; }
+      return above;
+    }
   }
-  let cell = intersectRows(line, noise, above.distance);
-  if (cell.surface != 0) { return cell; }
-  return above;
+  // Call this in one place only. Every call is compiled in again, which makes all rays slower.
+  return blendLayers(line, width, level, noise);
 }
 
 // ---- Pass 1: one ray per pixel. Stores the distance and the surface.
 
 @group(3) @binding(0) var output: texture_storage_2d<r32uint, write>;
 
-@compute @workgroup_size(8, 8)
+@compute @workgroup_size(${WORKGROUP_SIZE}, ${WORKGROUP_SIZE})
 fn traceMain(@builtin(global_invocation_id) id: vec3u) {
   if (any(id.xy >= textureDimensions(output))) { return; }
   let nearest = trace(vec2f(id.xy) + camera.offset);

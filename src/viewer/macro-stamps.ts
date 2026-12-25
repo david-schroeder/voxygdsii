@@ -151,7 +151,7 @@ export class MacroStamps {
     const listed = upload(tiles);
     const count = tiles.length / 4;
     if (source) {
-      const groups = Math.ceil(squaresPerTile / WORKGROUP_BLOCKS);
+      const groups = Math.ceil(squaresPerTile / BLOCK / WORKGROUP_BLOCKS);
       const step = mapper.run(encoder, "addTiles", {
         ...{ ...options, ...source },
         buffers: [
@@ -169,7 +169,7 @@ export class MacroStamps {
       for (const { places, width, height } of placesIn(stamp, window)) {
         // One square more, because copies can start anywhere in one.
         const groups = [width, height].map((v) =>
-          Math.ceil((Math.ceil(v / square) + 1) / WORKGROUP_BLOCKS),
+          Math.ceil((Math.ceil(v / square) + 1) / BLOCK / WORKGROUP_BLOCKS),
         );
         const step = mapper.run(encoder, "addCopies", {
           ...{ ...options, grid, shapes },

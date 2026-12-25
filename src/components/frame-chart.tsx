@@ -1,6 +1,6 @@
 import { useState, type PointerEvent } from "react";
 
-import { REMEMBERED_FRAMES, type FrameTime } from "@/viewer/frame-history";
+import { REMEMBERED_FRAMES, totalTimeOf, type FrameTime } from "@/viewer/frame-history";
 
 import { formatTime } from "./format";
 import styles from "./frame-chart.module.css";
@@ -17,7 +17,7 @@ const LIMIT = 1000 / 60;
 export function FrameChart({ frames }: Props) {
   /** Which frame the mouse points at, counted from the latest. */
   const [pointed, setPointed] = useState<number | null>(null);
-  const times = frames.map(({ trace, shade, show }) => trace + shade + show);
+  const times = frames.map(totalTimeOf);
   const slowest = Math.max(...times, 0);
   // Leaves room for the label above the limit.
   const top = Math.max(slowest, LIMIT * 1.25) * 1.05;

@@ -1,5 +1,6 @@
 import { useSyncExternalStore, type ReactNode } from "react";
 
+import { totalTimeOf } from "@/viewer/frame-history";
 import type { Layout } from "@/viewer/layout";
 import { COPY_NUMBERS } from "@/viewer/macros";
 import type { LooseMemory } from "@/viewer/memory";
@@ -45,7 +46,7 @@ function Sections({ viewport, view }: { viewport: Viewport; view: View }) {
 function Performance({ view, stats, gpuName }: { view: View; stats: Stats; gpuName: string }) {
   const { frameRate, frameTime, frames, samples, width, height } = stats;
   const { readTime, sortTime } = view;
-  const total = frameTime && frameTime.trace + frameTime.shade + frameTime.show;
+  const total = frameTime && totalTimeOf(frameTime);
   return (
     <section>
       <h2>Performance</h2>
@@ -59,6 +60,7 @@ function Performance({ view, stats, gpuName }: { view: View; stats: Stats; gpuNa
           <Parts
             format={formatTime}
             parts={[
+              ["Maps", frameTime.maps, "Draws detailed maps of what comes into view"],
               ["Tracing", frameTime.trace, "Finds out what each ray hits"],
               [
                 "Coloring",
