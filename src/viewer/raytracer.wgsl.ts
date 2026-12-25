@@ -24,6 +24,9 @@ export const UNPACK_HIT = /* wgsl */ `
 // Steps for each doubling of a distance, which can have up to 32 of those.
 const DISTANCE_STEPS = 2048.0;
 const IS_PACKED_COLOR = 0x8000u;
+// Marks what belongs to the net that is highlighted, and those parts of it that something covers.
+const IS_NET = 0x4000u;
+const IS_COVERED = 0x2000u;
 
 // How far away what a ray has hit is. The background is as far as possible.
 fn distanceOf(hit: u32) -> f32 {
@@ -61,6 +64,8 @@ struct Camera {
   image: u32,
   // How many of the frames before can be used, and all of their cameras.
   oldCount: u32,
+  // How bright everything is that isn't part of the highlighted net. It is 1 if there is none.
+  others: f32,
   @align(16) old: array<OldCamera, ${OLD_FRAMES}>,
 }
 struct OldCamera {
@@ -1222,6 +1227,8 @@ fn packHit(nearest: Nearest, pixel: vec2u) -> u32 {
 @group(3) @binding(0) var traced: texture_2d_array<u32>;
 
 const BACKGROUND = vec3f(14, 17, 22) / 255;
+// How bright the net is where something covers it.
+const COVERED_NET = 0.3;
 const TO_LIGHT = vec3f(0.267, -0.535, 0.802);
 
 // The light on a side of a box. It applies to colors as displayed.
@@ -1248,8 +1255,12 @@ fn shade(surface: u32) -> vec3f {
 
 // The same for what packHit has stored.
 fn shadeHit(hit: u32) -> vec3f {
-  if ((hit & IS_PACKED_COLOR) == 0) { return shade(hit & 0xffff); }
-  return pow(vec3f((vec3u(hit) >> vec3u(10, 5, 0)) & vec3u(31)) / 31, vec3f(2.2));
+  if ((hit & IS_PACKED_COLOR) != 0) {
+    return camera.others * pow(vec3f((vec3u(hit) >> vec3u(10, 5, 0)) & vec3u(31)) / 31, vec3f(2.2));
+  }
+  let color = shade(hit & 0x7ff);
+  if ((hit & IS_NET) != 0) { return color * select(1.0, COVERED_NET, (hit & IS_COVERED) != 0); }
+  return color * select(camera.others, 1.0, hit == 0);
 }
 
 @vertex

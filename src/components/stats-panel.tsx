@@ -76,12 +76,17 @@ function Selection({ viewport, view }: { viewport: Viewport; view: View }) {
           {size.map(formatExactLength).join(" × ")}
         </Fact>
         <Fact name="Height" hint="Where the layer is, from the silicon">
-          {layer.bottom} to {formatExactLength(layer.bottom + layer.thickness)}
+          {[layer.bottom, layer.bottom + layer.thickness].map(formatExactLength).join(" to ")}
         </Fact>
         <Fact name="Position" hint="Of the lower left corner in the file, along x and along y">
           {position.map(formatExactLength).join(", ")}
         </Fact>
-        {net !== null && <Fact name="Net">{net}</Fact>}
+        {net?.name && <Fact name="Net">{net.name}</Fact>}
+        {net?.size === "whole" && net.cellCount > 0 && (
+          <Fact name="Connected cells" hint="Standard cells that the net goes to">
+            {formatCount(net.cellCount)}
+          </Fact>
+        )}
         {cell !== null && <Fact name="Standard cell">{cell}</Fact>}
         {instance !== null && <Fact name="Instance">{instance}</Fact>}
         {blocks.length > 0 && (
@@ -90,6 +95,10 @@ function Selection({ viewport, view }: { viewport: Viewport; view: View }) {
           </Fact>
         )}
       </dl>
+      {net?.size === "power" && <p>This is power. Only the shape itself is highlighted.</p>}
+      {net?.size === "too large" && (
+        <p>The net is too large to follow. Only the shape itself is highlighted.</p>
+      )}
     </section>
   );
 }

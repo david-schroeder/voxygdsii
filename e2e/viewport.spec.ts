@@ -385,6 +385,63 @@ test("tells what a clicked shape is, and highlights it until it is deselected", 
   await expect(hint).toBeVisible();
 });
 
+test("highlights the whole net of a clicked shape", async ({ page }) => {
+  await warmUpGpu(page);
+  await captureFrames(page);
+  await page.goto("/");
+  await expect(fact(page, "Standard cells")).toBeVisible();
+  // A plate on ASAP7's M5 is connected to one of two on M4 below it.
+  const plates = [
+    named("clk", rect(50, 16_000, 16_000, 24_000, 24_000)),
+    rect(45, 18_000, 18_000, 19_000, 19_000),
+    named("clk", rect(40, 0, 0, 20_000, 40_000)),
+    named("data", rect(40, 21_000, 0, 40_000, 40_000)),
+  ];
+  const buffer = Buffer.from(gdsFile({ plates }));
+  await page.getByLabel("GDSII file").setInputFiles({ name: "net.gds", mimeType: "", buffer });
+  await expect(fact(page, "Shapes outside cells")).toHaveText("4");
+  await settle(page);
+  await page.evaluate(async () => {
+    window.savedFrame = await window.readFrame();
+  });
+  /** How many pixels are as before, and how many are much darker. */
+  const compare = () =>
+    page.evaluate(async () => {
+      const { data } = await window.readFrame();
+      const before = window.savedFrame.data;
+      const counts = { same: 0, darker: 0 };
+      for (let i = 0; i < data.length; i += 4) {
+        const [now, then] = [data, before].map((of) => of[i] + of[i + 1] + of[i + 2]);
+        // The background is as dark as that anyway.
+        if (then < 150) continue;
+        if (now === then) counts.same++;
+        else if (now < then / 2) counts.darker++;
+      }
+      return counts;
+    });
+  const selected = page.getByRole("region", { name: "Selected shape" });
+
+  await page.mouse.click(CENTER.x, CENTER.y);
+  await expect(fact(page, "Net", selected)).toHaveText("clk");
+  await settle(page);
+  const { same, darker } = await compare();
+  // The plate on M4 stays as it is, and the other one gets darker.
+  expect(same).toBeGreaterThan(5000);
+  expect(darker).toBeGreaterThan(5000);
+
+  // Without the layer of the other plate, there is only what is selected.
+  const m4 = page.getByRole("checkbox", { name: "M4", exact: true });
+  await m4.uncheck();
+  await expect(fact(page, "Net", selected)).toHaveText("clk");
+  await m4.check();
+  await settle(page);
+  expect(await compare()).toEqual({ same, darker });
+
+  await page.keyboard.press("Escape");
+  await settle(page);
+  expect(await differenceFromSaved(page)).toBe(0);
+});
+
 test("opens designs with millions of shapes, which several workers read", async ({ page }) => {
   await warmUpGpu(page);
   await captureFrames(page);

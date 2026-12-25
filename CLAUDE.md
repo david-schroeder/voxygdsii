@@ -47,11 +47,14 @@ To launch the app and look at it, use the `run-viewer` skill.
   - `near-maps.ts` draws finer maps of what is near the camera, block by block, while it moves.
     `near-maps.wgsl.ts` has the shaders. `areas.wgsl.ts` has the part that both kinds of maps share.
   - `map-blocks.ts` cuts the finest maps of the whole layout into the same blocks, in the page's memory.
-  - `clicks.ts` tells clicks from drags. `shape-finder.ts` finds the shape that was clicked, with
-    `tiled-shapes.ts` for what is outside the cells. `shape-names.ts` finds the names of its net and
-    instance. `store-for-test.ts` sorts layouts without a GPU, so that tests can use them.
+  - `clicks.ts` tells clicks from drags. `shape-finder.ts` finds the shape that was clicked, and
+    `net-finder.ts` everything that is connected to it. `placed-shapes.ts` finds the shapes at a place
+    for both, with `tiled-shapes.ts` for what is outside the cells. `shape-names.ts` finds the names of
+    nets and instances. `store-for-test.ts` sorts layouts without a GPU, so that tests can use them.
   - `highlight.ts` draws the selected shape over the image, and `outline.ts` finds its edges.
     `highlight.wgsl.ts` has the shaders.
+  - `net-pass.ts` draws the net of the selected shape into what the rays have hit. `net-pass.wgsl.ts`
+    has the shaders, and `projection.ts` the part that they share with those of `highlight.ts`.
   - `raytracer.ts` uploads layouts and runs the passes. `raytracer.wgsl.ts` has the shaders.
   - `smooth-zoom.ts` spreads the steps of the mouse wheel over several frames.
   - `gpu-timer.ts` measures how long each pass takes, `frame-history.ts` remembers it for the latest
@@ -211,10 +214,21 @@ To launch the app and look at it, use the `run-viewer` skill.
 - **Clicks search the page's memory, not the GPU.** That has all shapes, so it works from any distance,
   where the GPU only has maps. `ShapeFinder` has to find the same shapes as the shaders. To check that,
   compare it with what the rays of the second resting frame hit. The first one can use maps.
-- **Without a selection, highlights cost nothing.** They are drawn over the finished image, in the pass
-  that shows it. So selecting something doesn't trace any rays.
-- **Names are kept per shape in the file,** with a point in each. That is most of what they take. Boxes
-  and wires don't know their names, because loading merges and cuts them.
+- **Without a selection, highlights cost nothing.** The selected shape is drawn over the finished image,
+  in the pass that shows it. Only a net takes a new image and textures of its own.
+- **Nets are drawn into the hits of each frame**, between tracing and coloring. So they get smooth edges
+  like all else, and moving images can use them. Their boxes come from the page's memory, so nets are
+  sharp where rays only read maps. Hits have bits for what is part of the net, and for what of it is
+  covered. All else gets darker by `Camera.others`, which is 1 without a net.
+- **Nets are searched on each click**, and nothing is stored for them. Two layers touch if one starts
+  where the other ends in height. The search ends at transistors, because only metal and polysilicon
+  conduct. What is connected inside a standard cell is found once per kind of cell.
+- **Power isn't followed.** It goes nearly everywhere. A net is power if it gets to a rail of a standard
+  cell, so the lowest layers come first in the search. Without standard cells, power is just a net that
+  is too large (`MOST_BOXES`). To check the search, compare it with the names in a design from OpenROAD.
+- **Names are points in shapes of the file.** Boxes and wires don't know their names, because loading
+  merges and cuts them. Most nets only keep one, because the search finds the rest. Nets that are too
+  large for that keep one per stretch of each line.
 - **Every shape is a box.** Only rectangles are stored, in grid units. Heights belong to the layer.
 - **Draw on demand.** Call `requestRender()` after a visible change. It starts a new image. Don't add
   a permanent loop. The canvas has `aria-busy="false"` once the image is finished.

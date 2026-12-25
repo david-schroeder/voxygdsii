@@ -54,15 +54,14 @@ export class TiledShapes {
    * large as it was before it was cut.
    */
   wholeShape(layer: number, part: Box): Box[] {
-    const own = this.layers.get(layer);
-    if (!own) return [part];
-    const join = (box: Box) => this.join(own.grid, box);
+    const join = (box: Box) => this.join(layer, box);
     return connected(join(part), (box, visit) => this.find(layer, box, visit), join);
   }
 
-  /** Makes a box as large as it was before it was cut along bins and tiles. */
-  private join({ layer, binBits }: LayerGrid, part: Box): Box {
+  /** Makes a box from `find` as large as it was before it was cut along bins and tiles. */
+  join(layer: number, part: Box): Box {
     const box: Box = [...part];
+    const { binBits } = this.layers.get(layer)!.grid;
     for (const side of [0, 2, 1, 3]) {
       while (box[side] % 2 ** binBits === 0) {
         const end = this.endBeyond(layer, box, side);

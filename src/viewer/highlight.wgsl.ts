@@ -1,3 +1,4 @@
+import { PROJECTION } from "./projection";
 import { UNPACK_HIT } from "./raytracer.wgsl";
 
 /** How wide the lines around a shape are, and the dark seam next to them, in CSS pixels. */
@@ -6,25 +7,7 @@ const SEAM_WIDTH = 1.25;
 
 /** Draws the faces and edges of a shape over an image. */
 export const HIGHLIGHT_WGSL = /* wgsl */ `
-// Lengths are in grid units, except that whole numbers count in halves.
-struct View {
-  // From the image center to its right and upper edge, at distance 1.
-  right: vec3f,
-  width: f32,
-  up: vec3f,
-  height: f32,
-  forward: vec3f,
-  // Pixels of the image per CSS pixel.
-  scale: f32,
-  // The camera, with x and y from the corner below.
-  position: vec3f,
-  // Index of the shape's layer.
-  layer: u32,
-  // Close to the camera, in whole numbers. So positions near it are exact in any layout.
-  corner: vec2i,
-  // Which of the images has what the rays have hit.
-  image: u32,
-}
+${PROJECTION}
 @group(0) @binding(0) var<uniform> view: View;
 @group(0) @binding(1) var traced: texture_2d_array<u32>;
 ${UNPACK_HIT}
@@ -36,17 +19,11 @@ struct Part {
   @location(2) heights: vec2f,
 }
 
-// x and y in the image, both from -1 to 1 once they are divided by the distance, which is z.
-fn project(point: vec2i, height: f32) -> vec3f {
-  let ray = vec3f(vec2f(point - view.corner) / 2, height) - view.position;
-  return vec3f(dot(ray, view.right) / dot(view.right, view.right),
-               dot(ray, view.up) / dot(view.up, view.up), dot(ray, view.forward));
-}
-
+// If a net shines through, something in front of it is closer.
 fn distanceAt(pixel: vec2i) -> f32 {
   let size = vec2i(textureDimensions(traced));
   let hit = textureLoad(traced, clamp(pixel, vec2i(0), size - 1), view.image, 0).x;
-  return distanceOf(hit);
+  return select(distanceOf(hit), 0, (hit & IS_COVERED) != 0);
 }
 
 // ---- Faces are lighter where they can be seen.
@@ -62,7 +39,7 @@ fn faceCorner(@builtin(vertex_index) index: u32, part: Part) -> FacePoint {
   let isUpright = part.heights.x != part.heights.y;
   let point = vec2i(select(part.start.x, part.end.x, side.x),
                     select(part.start.y, part.end.y, select(side.y, side.x, isUpright)));
-  let place = project(point, select(part.heights.x, part.heights.y, side.y));
+  let place = project(pointAt(point, select(part.heights.x, part.heights.y, side.y)));
   // With any depth between 0 and 1, the GPU only cuts off what is behind the camera.
   return FacePoint(vec4f(place.xy, place.z / 2, place.z), place.z);
 }
@@ -75,7 +52,8 @@ fn faceMain(point: FacePoint) -> @location(0) vec4f {
   let hit = textureLoad(traced, vec2i(point.position.xy), view.image, 0).x;
   // From far away, rays hit an average of all layers.
   let isLayer = (hit & IS_PACKED_COLOR) != 0 || (hit & 0xff) == view.layer + 1;
-  if (hit == 0 || !isLayer || abs(distanceOf(hit) - point.distance) > margin) { discard; }
+  let isSeen = hit != 0 && isLayer && (hit & IS_COVERED) == 0;
+  if (!isSeen || abs(distanceOf(hit) - point.distance) > margin) { discard; }
   return vec4f(1, 1, 1, 0.35);
 }
 
@@ -91,8 +69,8 @@ struct LinePoint {
 
 @vertex
 fn lineCorner(@builtin(vertex_index) index: u32, part: Part) -> LinePoint {
-  let a = project(part.start, part.heights.x);
-  let b = project(part.end, part.heights.y);
+  let a = project(pointAt(part.start, part.heights.x));
+  let b = project(pointAt(part.end, part.heights.y));
   // Cut off what is outside of the image, because positions there can be too large. The planes are
   // a little outside of it, and in front of the camera.
   let planes = array(vec4f(0, 0, 1, -1e-3), vec4f(1, 0, 1.1, 0), vec4f(-1, 0, 1.1, 0),

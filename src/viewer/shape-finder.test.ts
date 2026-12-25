@@ -277,7 +277,7 @@ describe("in a design with repeated blocks", () => {
     const above = new Set(["M6", "M7"].map(layerOf));
     // The second one is turned to the left, so it reaches from its origin to the upper left.
     const found = finder.findOn(down(SPACING - 1536 * 50 - 60, 1536 * 50 + 60), above);
-    expect(found).toMatchObject({ blocks: ["block"], instance: "u_1", cell: null, net: null });
+    expect(found).toMatchObject({ blocks: ["block"], instance: "u_1", cell: null });
     const over = all.filter(({ owner, layer }) => owner.startsWith("top") && above.has(layer));
     const [x, y] = [0, 1].map((i) => (over[0].box[i] + over[0].box[i + 2]) / 2 + corner[i]);
     expect(finder.findOn(down(x, y), show)!.blocks).toEqual([]);
@@ -316,24 +316,24 @@ describe("names", () => {
     );
 
   test("come with those of the cells around them", () => {
-    expect(at(1000, 180)).toMatchObject({ net: "left/a", cell: null, instance: null });
-    expect(at(1000, 324)).toMatchObject({ net: "left/b" });
+    expect(at(1000, 180)).toMatchObject({ net: { name: "left/a" }, cell: null, instance: null });
+    expect(at(1000, 324)).toMatchObject({ net: { name: "left/b" } });
     const [x, y] = [50_000 * 216, 2 * 1080];
     // It is mirrored upside down.
-    expect(at(x + 1000, y - 180)).toMatchObject({ net: "right/a" });
-    expect(at(200, 3000)).toMatchObject({ net: "vdd", layer: layerOf("M7") });
+    expect(at(x + 1000, y - 180)).toMatchObject({ net: { name: "right/a" } });
+    expect(at(200, 3000)).toMatchObject({ net: { name: "vdd" }, layer: layerOf("M7") });
     const cell = at(x + 1296 + 324, y - 1620, hide("M2", "M3", "M7"));
-    expect(cell).toMatchObject({ cell: INVERTER, instance: "right/u_b", net: null });
+    expect(cell).toMatchObject({ cell: INVERTER, instance: "right/u_b" });
   });
 
   test("of vias are those of what they connect", () => {
     const hidden = hide("M3", "M7");
-    expect(at(136, 180, hidden)).toMatchObject({ layer: layerOf("V2"), net: "left/a" });
+    expect(at(136, 180, hidden)).toMatchObject({ layer: layerOf("V2"), net: { name: "left/a" } });
   });
 
   test("belong to all parts of a shape", () => {
     const bent = at(6450, 800)!;
-    expect(bent).toMatchObject({ layer: layerOf("M3"), net: "left/bent" });
+    expect(bent).toMatchObject({ layer: layerOf("M3"), net: { name: "left/bent" } });
     expect(bent.boxes).toHaveLength(2);
   });
 

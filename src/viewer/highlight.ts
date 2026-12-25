@@ -1,8 +1,7 @@
-import type { Vector3 } from "three";
-
 import type { Box } from "./drawings";
 import { HIGHLIGHT_WGSL } from "./highlight.wgsl";
 import { outlineOf } from "./outline";
+import { VIEW_BYTES, viewData, type EyeInUnits } from "./projection";
 
 /** What to highlight. Lengths are in grid units, from the corner of the first site. */
 export interface HighlightedShape {
@@ -14,17 +13,8 @@ export interface HighlightedShape {
   top: number;
 }
 
-/** What the camera sees, as in `Eye`, but in grid units. */
-interface EyeInUnits {
-  position: Vector3;
-  right: Vector3;
-  up: Vector3;
-  forward: Vector3;
-}
-
 /** Bytes per line or face: two points in halves of a grid unit, and two heights. */
 const PART_BYTES = 24;
-const VIEW_BYTES = 80;
 
 /** Draws a shape over the image, with lines around it. It costs nothing while there is none. */
 export class Highlight {
@@ -141,20 +131,18 @@ export class Highlight {
    */
   draw(
     pass: GPURenderPassEncoder,
-    { position, right, up, forward }: EyeInUnits,
-    [width, height]: [number, number],
+    eye: EyeInUnits,
+    size: [width: number, height: number],
     image: number,
     scale: number,
   ): void {
     const { parts, group } = this;
     if (!parts || !group) return;
-    const corner = [position.x, position.y].map((v) => Math.floor(v * 2));
-    const data = new Float32Array(VIEW_BYTES / 4);
-    const numbers = new Int32Array(data.buffer);
-    data.set([...right, width, ...up, height, ...forward, scale], 0);
-    data.set([position.x - corner[0] / 2, position.y - corner[1] / 2, position.z], 12);
-    numbers.set([this.layer, ...corner, image], 15);
-    this.device.queue.writeBuffer(this.view, 0, data);
+    this.device.queue.writeBuffer(
+      this.view,
+      0,
+      viewData(eye, size, { scale, layer: this.layer, image }),
+    );
     pass.setBindGroup(0, group);
     pass.setVertexBuffer(0, parts.buffer);
     pass.setPipeline(this.faces);

@@ -173,6 +173,7 @@ export function sortDesign(gds: GdsFile, tech: Tech): SortedDesign {
       return "placed" in block ? placeInside(named, block.placed) : named;
     }),
     origin,
+    tech,
     (name) => isClosed(name) || used.some((macro) => macro.name === name),
   );
 

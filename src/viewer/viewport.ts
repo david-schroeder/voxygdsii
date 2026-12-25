@@ -199,7 +199,7 @@ export class Viewport {
   select(shape: FoundShape | null): void {
     if (this.stopped || (!shape && !this.selection)) return;
     this.selection = shape;
-    this.raytracer.highlightShape(shape);
+    this.highlight();
     this.selectionListeners.forEach((listener) => listener());
   }
 
@@ -273,6 +273,7 @@ export class Viewport {
     if (this.pdk) this.hiddenLayers.set(this.pdk, hidden);
     this.raytracer.hide(hidden);
     if (this.selection && hidden.has(this.selection.layer)) this.select(null);
+    else if (this.selection) this.highlight();
     this.updateStats();
     this.requestRender();
     return { hidden };
@@ -361,6 +362,17 @@ export class Viewport {
     const line: SightLine = { origin: origin as Point, direction: direction.toArray() };
     this.select(finder.findOn(line, this.hiddenLayers.get(pdk) ?? new Set()));
   };
+
+  /** Highlights what is selected, with its net, except for hidden layers. */
+  private highlight(): void {
+    const { selection, pdk } = this;
+    const hidden = pdk && this.hiddenLayers.get(pdk);
+    const net = selection?.net?.size === "whole" ? [...selection.net.boxes] : [];
+    // Nothing gets darker for shapes that aren't connected to anything.
+    const visible = net.length > 1 ? net.filter(([layer]) => !hidden?.has(layer)) : [];
+    const layers = visible.map(([layer, boxes]) => ({ layer, boxes }));
+    if (this.raytracer.highlightShape(selection, layers)) this.requestFrame();
+  }
 
   private readonly onKeyDown = ({ key }: KeyboardEvent): void => {
     if (key === "Escape") this.select(null);

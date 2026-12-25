@@ -5,13 +5,16 @@ import type { Tech } from "@/pdk/tech";
 import { COLUMN_BYTES, LAYER_BYTES, type CellLibrary } from "./cell-library";
 import { coveredEnds, CoverageMapper, NO_MAPS, type CoveragePlan } from "./coverage";
 import type { DesignPlan } from "./design.worker";
+import type { Box } from "./drawings";
 import type { FrameTime } from "./frame-history";
 import { GpuTimer } from "./gpu-timer";
-import { Highlight, type HighlightedShape } from "./highlight";
+import { Highlight } from "./highlight";
 import type { Layout } from "./layout";
 import type { LooseLayer } from "./loose-layers";
 import type { GpuMemory } from "./memory";
 import { NearMaps, planNearMaps } from "./near-maps";
+import { NetPass } from "./net-pass";
+import type { EyeInUnits } from "./projection";
 import {
   LEVEL_MIX,
   MAX_LOOSE_LAYERS,
@@ -45,6 +48,8 @@ const MAP_SAMPLES = 8;
 const OUT_OF_REACH = 1e9;
 // What takes turns on the GPU to draw a frame.
 const [TRACE, SHADE, SHOW] = [0, 1, 2];
+/** How bright everything else is while a net is highlighted, as a linear color. */
+const OTHER_BRIGHTNESS = 0.08;
 /** Per pixel, for what the rays of the latest frames hit and for both images. */
 const IMAGE_PIXEL_BYTES = 4 * (1 + OLD_FRAMES) + 16;
 /**
@@ -101,11 +106,18 @@ interface UploadedLibrary {
   hidden: string | null;
 }
 
+/** What something covers on a layer, as an index into `Tech.layers`. */
+export interface LayerBoxes {
+  layer: number;
+  boxes: Box[];
+}
+
 /** What depends on the image size. */
 interface Screen {
   textures: GPUTexture[];
   /** What the rays of the latest frames hit. They take turns. */
   writeHits: GPUBindGroup[];
+  hitViews: GPUTextureView[];
   readHits: GPUBindGroup;
   /** They take turns, too, so that a new image can replace the older one step by step. */
   images: [Image, Image];
@@ -159,6 +171,7 @@ export class Raytracer {
   /** Null if the browser can't measure GPU time. */
   private readonly timer: GpuTimer | null;
   private readonly highlight: Highlight;
+  private readonly netPass: NetPass;
   /** The camera of the latest frame, and the index of what its rays have hit. */
   private latestFrame: { eye: Eye; image: number } | null = null;
   private readonly uploaded = new Map<CellLibrary, UploadedLibrary>();
@@ -272,6 +285,7 @@ export class Raytracer {
         },
       });
     this.hitsLayouts = { write: writeHits, read: readHits };
+    this.netPass = new NetPass(device, writeHits);
     this.showPipeline = device.createRenderPipeline({
       layout: "auto",
       vertex,
@@ -318,7 +332,7 @@ export class Raytracer {
    */
   get imageBytes(): number {
     const pixels = this.screen ? this.canvas.width * this.canvas.height : 0;
-    return pixels * IMAGE_PIXEL_BYTES + this.highlight.bytes;
+    return pixels * IMAGE_PIXEL_BYTES + this.highlight.bytes + this.netPass.bytes;
   }
 
   /** Forgets the images so far, because they don't show what there is now. */
@@ -441,9 +455,13 @@ export class Raytracer {
         usage: usage | GPUTextureUsage.TEXTURE_BINDING,
       });
     const hitCount = 1 + OLD_FRAMES;
-    const hits = createTexture("r32uint", GPUTextureUsage.STORAGE_BINDING, hitCount);
+    const { STORAGE_BINDING, RENDER_ATTACHMENT } = GPUTextureUsage;
+    const hits = createTexture("r32uint", STORAGE_BINDING | RENDER_ATTACHMENT, hitCount);
+    const hitViews = Array.from({ length: hitCount }, (_, baseArrayLayer) =>
+      hits.createView({ dimension: "2d", baseArrayLayer, arrayLayerCount: 1 }),
+    );
     const views = [0, 1].map(() => {
-      const texture = createTexture("rgba16float", GPUTextureUsage.RENDER_ATTACHMENT, 1);
+      const texture = createTexture("rgba16float", RENDER_ATTACHMENT, 1);
       return { texture, view: texture.createView() };
     });
     const createImage = ({ view }: { view: GPUTextureView }, other: GPUTextureView): Image => ({
@@ -455,12 +473,11 @@ export class Raytracer {
       ),
     });
     this.highlight.setHits(hits);
+    this.netPass.resize(width, height);
     this.screen = {
       textures: [hits, ...views.map(({ texture }) => texture)],
-      writeHits: Array.from({ length: hitCount }, (_, baseArrayLayer) => {
-        const view = hits.createView({ dimension: "2d", baseArrayLayer, arrayLayerCount: 1 });
-        return this.createGroup(this.hitsLayouts.write, [], [view]);
-      }),
+      hitViews,
+      writeHits: hitViews.map((view) => this.createGroup(this.hitsLayouts.write, [], [view])),
       readHits: this.createGroup(this.hitsLayouts.read, [], [hits.createView()]),
       images: [createImage(views[0], views[1].view), createImage(views[1], views[0].view)],
     };
@@ -529,18 +546,24 @@ export class Raytracer {
 
     const trace = encoder.beginComputePass({ timestampWrites: timer?.pass(TRACE) });
     trace.setPipeline(scene.tracePipeline);
-    setGroups(trace, screen.writeHits[hits]);
+    setGroups(trace, this.netPass.writeHits ?? screen.writeHits[hits]);
     trace.dispatchWorkgroups(
       Math.ceil(this.canvas.width / WORKGROUP_SIZE),
       Math.ceil(this.canvas.height / WORKGROUP_SIZE),
     );
     trace.end();
+    const hasNet = this.netPass.writeHits !== null;
+    // Both are measured as one.
+    this.netPass.draw(encoder, screen.hitViews[hits], this.inUnits(eye, scene), {
+      ...{ offset, scale: this.pixelScale },
+      timestampWrites: timer?.passes(SHADE, { isFirst: true, isLast: false }),
+    });
 
     const shade = encoder.beginRenderPass({
       colorAttachments: [
         { view: image.view, loadOp: sampleCount > 0 ? "load" : "clear", storeOp: "store" },
       ],
-      timestampWrites: timer?.pass(SHADE),
+      timestampWrites: timer?.passes(SHADE, { isFirst: !hasNet, isLast: true }),
     });
     shade.setPipeline(isMoving ? this.followPipeline : this.refinePipeline);
     setGroups(shade, screen.readHits);
@@ -572,30 +595,50 @@ export class Raytracer {
     show.setBindGroup(0, image.show);
     show.draw(3);
     if (scene && latestFrame) {
-      const { eye, image: hits } = latestFrame;
-      const position = eye.position.clone().divideScalar(scene.stored.layout.library.nmPerUnit);
-      const scale = canvas.width / (canvas.clientWidth || canvas.width);
-      this.highlight.draw(show, { ...eye, position }, [canvas.width, canvas.height], hits, scale);
+      const eye = this.inUnits(latestFrame.eye, scene);
+      const size: [number, number] = [canvas.width, canvas.height];
+      this.highlight.draw(show, eye, size, latestFrame.image, this.pixelScale);
     }
     show.end();
   }
 
-  /** Highlights a shape, or none, in the image that is there and in all that follow. */
-  highlightShape(shape: Pick<HighlightedShape, "layer" | "boxes"> | null): void {
-    if (!shape || !this.scene) {
-      this.highlight.set(null);
-    } else {
-      const { tech, nmPerUnit } = this.scene.stored.layout.library;
-      const { bottom, thickness } = tech.layers[shape.layer];
-      const [low, high] = [bottom, bottom + thickness].map((nm) => nm / nmPerUnit);
-      this.highlight.set({ ...shape, bottom: low, top: high });
+  /** Pixels of the image per CSS pixel. */
+  private get pixelScale(): number {
+    const { width, clientWidth } = this.canvas;
+    return width / (clientWidth || width);
+  }
+
+  private inUnits(eye: Eye, { stored }: Scene): EyeInUnits {
+    const position = eye.position.clone().divideScalar(stored.layout.library.nmPerUnit);
+    return { ...eye, position };
+  }
+
+  /**
+   * Highlights a shape, or none, in the image that is there and in all that follow. If there is also a
+   * net, everything else gets darker. That takes a new image, so frames have to follow. Returns whether
+   * they do.
+   */
+  highlightShape(shape: LayerBoxes | null, net: LayerBoxes[] = []): boolean {
+    const { scene } = this;
+    const withHeights = (own: LayerBoxes) => {
+      const { tech, nmPerUnit } = scene!.stored.layout.library;
+      const { bottom, thickness } = tech.layers[own.layer];
+      return { ...own, bottom: bottom / nmPerUnit, top: (bottom + thickness) / nmPerUnit };
+    };
+    this.highlight.set(shape && scene && withHeights(shape));
+    if (this.netPass.set(scene && net.map(withHeights))) {
+      // Rays of the frames before don't tell what belongs to the net.
+      this.sampleCount = 0;
+      this.oldFrames = [];
+      return true;
     }
     const image = this.screen?.images[this.latest];
     // Otherwise, there is a new one soon.
-    if (!this.latestFrame || !image || image.isEmpty) return;
+    if (!this.latestFrame || !image || image.isEmpty) return false;
     const encoder = this.device.createCommandEncoder();
     this.drawImage(encoder, image);
     this.device.queue.submit([encoder.finish()]);
+    return false;
   }
 
   /**
@@ -779,6 +822,7 @@ export class Raytracer {
     data.set([...up, site, ...forward, row], 8);
     data.set([...offset, (2 * up.length()) / this.canvas.height], 16);
     numbers.set([samples, frame, image, this.oldFrames.length], 19);
+    data[23] = this.netPass.writeHits ? OTHER_BRIGHTNESS : 1;
     for (const [i, old] of this.oldFrames.entries()) {
       const at = OLD_CAMERA_OFFSET / 4 + i * 16;
       const moved = eye.position.clone().sub(old.eye.position).divideScalar(nmPerUnit);
