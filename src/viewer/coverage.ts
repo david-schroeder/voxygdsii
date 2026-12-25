@@ -2,6 +2,15 @@ import type { Tech, TechLayer } from "@/pdk/tech";
 
 import type { CellLibrary } from "./cell-library";
 import { BLOCK, COVERAGE_WGSL, WORKGROUP_BLOCKS } from "./coverage.wgsl";
+import {
+  blockFormatOf,
+  blockGridOf,
+  blockParts,
+  keepBlocks,
+  ROW_BYTES,
+  type MapBlocks,
+} from "./map-blocks";
+import { BLOCK_SIDE } from "./near-maps.wgsl";
 import { TILE_BITS, type Extent, type LayerGrid, type TileArea } from "./loose-layers";
 import { MacroStamps } from "./macro-stamps";
 import type { Macro } from "./macros";
@@ -13,8 +22,6 @@ const MAX_BYTES = 256e6;
 const LEVELS = 6;
 /** Maps are a multiple of this wide and high, so that even the coarsest has whole blocks. */
 const SIZE_STEP = BLOCK * 2 ** (LEVELS - 1);
-/** Rows of texture data have to start at multiples of this many bytes. */
-const ROW_BYTES = 256;
 /** Size of the shader's struct `Sizes`. */
 const SIZES_BYTES = 160;
 
@@ -126,8 +133,12 @@ interface MapLevel {
   height: number;
 }
 
-/** A map in the page's memory, from the finest version to the coarsest. */
-export type StoredMap = MapLevel[];
+/** A map in the page's memory. */
+export interface StoredMap {
+  finest: MapBlocks;
+  /** Each version has squares that are twice as wide as in the one before. */
+  coarser: MapLevel[];
+}
 
 /** A map that is being drawn. */
 export interface Drawing {
@@ -259,60 +270,95 @@ export class CoverageMapper {
     const { STORAGE, COPY_SRC, COPY_DST, MAP_READ } = GPUBufferUsage;
     const encoder = device.createCommandEncoder();
     const levels = Array.from({ length: LEVELS }, (_, level) => this.levelOf(plan, level));
-    const total = levels.reduce((sum, { bytesPerRow, lines }) => sum + bytesPerRow * lines, 0);
+    const parts = blockParts(plan);
+    const format = blockFormatOf(this.bytesPerSquare < 1);
+    const blockBytes = format.rows * format.bytesPerRow;
+    const total = levels
+      .slice(1)
+      .reduce(
+        (sum, { bytesPerRow, lines }) => sum + bytesPerRow * lines,
+        parts.length * blockBytes,
+      );
     const copy = this.createBuffer(total, MAP_READ | COPY_DST);
     const temporary = [drawing.coarser, drawing.data, copy];
+    // Buffers can't be cut into blocks, but textures can.
+    const whole = device.createTexture({
+      ...{ size: [plan.width, plan.height], format: this.format },
+      usage: GPUTextureUsage.COPY_DST | GPUTextureUsage.COPY_SRC,
+    });
+    const [{ bytesPerRow }] = levels;
+    const source = { buffer: drawing.data, bytesPerRow };
+    encoder.copyBufferToTexture(source, { texture: whole }, [plan.width, plan.height]);
+    const squaresPerRow = BLOCK_SIDE / format.rows;
+    for (const [i, { from, to, size }] of parts.entries()) {
+      const offset =
+        i * blockBytes +
+        (to[1] / squaresPerRow) * format.bytesPerRow +
+        (to[0] * format.rowBytes) / BLOCK_SIDE;
+      encoder.copyTextureToBuffer(
+        { texture: whole, origin: from },
+        { buffer: copy, offset, bytesPerRow: format.bytesPerRow },
+        size,
+      );
+    }
     let finer = drawing.coarser;
-    let at = 0;
-    for (const [level, { columns, rows, bytesPerRow, lines }] of levels.entries()) {
-      let { data } = drawing;
-      if (level > 0) {
-        const sizes = this.createSizes(plan, level, []);
-        const coarser = this.createBuffer(columns * rows * 8, STORAGE);
-        data = this.createBuffer(bytesPerRow * lines, STORAGE | COPY_SRC);
-        temporary.push(sizes, coarser, data);
-        const pass = encoder.beginComputePass();
-        pass.setPipeline(this.pipelines.halve);
-        pass.setBindGroup(
-          0,
-          this.createGroup(this.pipelines.halve, [
-            [0, sizes],
-            [5, finer],
-            [6, coarser],
-            [7, data],
-          ]),
-        );
-        const groups = [columns, rows].map((blocks) => Math.ceil(blocks / WORKGROUP_BLOCKS));
-        pass.dispatchWorkgroups(groups[0], groups[1]);
-        pass.end();
-        finer = coarser;
-      }
+    let at = parts.length * blockBytes;
+    for (const [i, { columns, rows, bytesPerRow, lines }] of levels.slice(1).entries()) {
+      const sizes = this.createSizes(plan, i + 1, []);
+      const coarser = this.createBuffer(columns * rows * 8, STORAGE);
+      const data = this.createBuffer(bytesPerRow * lines, STORAGE | COPY_SRC);
+      temporary.push(sizes, coarser, data);
+      const pass = encoder.beginComputePass();
+      pass.setPipeline(this.pipelines.halve);
+      pass.setBindGroup(
+        0,
+        this.createGroup(this.pipelines.halve, [
+          [0, sizes],
+          [5, finer],
+          [6, coarser],
+          [7, data],
+        ]),
+      );
+      const groups = [columns, rows].map((blocks) => Math.ceil(blocks / WORKGROUP_BLOCKS));
+      pass.dispatchWorkgroups(groups[0], groups[1]);
+      pass.end();
+      finer = coarser;
       encoder.copyBufferToBuffer(data, 0, copy, at, bytesPerRow * lines);
       at += bytesPerRow * lines;
     }
     device.queue.submit([encoder.finish()]);
+    whole.destroy();
     await copy.mapAsync(GPUMapMode.READ);
-    const all = new Uint8Array(copy.getMappedRange()).slice();
+    const all = new Uint8Array(copy.getMappedRange());
+    const finest = keepBlocks(blockGridOf(plan), format, all);
+    at = parts.length * blockBytes;
+    const others = all.slice(at);
     temporary.forEach((buffer) => buffer.destroy());
 
     at = 0;
-    return levels.map(({ columns, rows, bytesPerRow, lines }) => {
-      const data = all.subarray(at, (at += bytesPerRow * lines));
-      return { data, bytesPerRow, width: columns * BLOCK, height: rows * BLOCK };
-    });
+    return {
+      finest,
+      coarser: levels.slice(1).map(({ columns, rows, bytesPerRow, lines }) => {
+        const data = others.subarray(at, (at += bytesPerRow * lines));
+        return { data, bytesPerRow, width: columns * BLOCK, height: rows * BLOCK };
+      }),
+    };
   }
 
-  /** Creates a texture with one layer for each map. */
+  /**
+   * Creates a texture with one layer for each map. It leaves out the finest version, which takes three
+   * quarters of the memory. `NearMaps` has what the camera needs of it.
+   */
   createTexture({ width, height }: CoveragePlan, maps: StoredMap[]): GPUTexture {
     const texture = this.device.createTexture({
       label: "coverage",
-      size: [width, height, Math.max(maps.length, 1)],
+      size: [width / 2, height / 2, Math.max(maps.length, 1)],
       format: this.format,
-      mipLevelCount: LEVELS,
+      mipLevelCount: LEVELS - 1,
       usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
     });
-    for (const [index, levels] of maps.entries()) {
-      for (const [mipLevel, { data, bytesPerRow, width, height }] of levels.entries()) {
+    for (const [index, { coarser }] of maps.entries()) {
+      for (const [mipLevel, { data, bytesPerRow, width, height }] of coarser.entries()) {
         this.device.queue.writeTexture(
           { texture, mipLevel, origin: [0, 0, index] },
           data,
@@ -324,9 +370,9 @@ export class CoverageMapper {
     return texture;
   }
 
-  /** Size of a single layer's map in GPU memory, in bytes. */
+  /** Size of a single layer's map in the texture, in bytes. */
   sizeOf({ width, height }: CoveragePlan): number {
-    return mapBytes(width, height, this.bytesPerSquare);
+    return mapBytes(width / 2, height / 2, this.bytesPerSquare);
   }
 
   /** Size of a version of a map, in blocks, and how its data is arranged. */

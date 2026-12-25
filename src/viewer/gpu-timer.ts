@@ -52,6 +52,19 @@ class FrameTimer {
     };
   }
 
+  /** The same for several passes in a row, which are measured as one. */
+  passes(
+    index: number,
+    { isFirst, isLast }: { isFirst: boolean; isLast: boolean },
+  ): GPUComputePassTimestampWrites | undefined {
+    if (!isFirst && !isLast) return undefined;
+    return {
+      querySet: this.queries,
+      ...(isFirst ? { beginningOfPassWriteIndex: index * 2 } : {}),
+      ...(isLast ? { endOfPassWriteIndex: index * 2 + 1 } : {}),
+    };
+  }
+
   /** Call this after the last pass. */
   finish(encoder: GPUCommandEncoder): void {
     encoder.resolveQuerySet(this.queries, 0, this.queries.count, this.resolved, 0);

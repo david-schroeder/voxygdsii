@@ -1097,7 +1097,7 @@ fn blendLayers(ray: Ray, width: f32, level: u32, noise: f32) -> Nearest {
   return Nearest(distance, columnColor(pow(color, vec3f(1 / 2.2))));
 }
 
-// Which of the maps near the camera fits to a ray of this width. If none does, it is their number.
+// Which of the maps near the camera fits to a pixel of this width. If none does, it is their number.
 fn nearLevelAt(width: f32, noise: f32) -> u32 {
   let level = log2(width * f32(${NEAR_PIXELS}) / nearMaps.finest) + (noise - 0.5) * LEVEL_MIX;
   return u32(clamp(level, 0, f32(nearMaps.count)));
@@ -1146,11 +1146,13 @@ fn trace(point: vec2f) -> Nearest {
   if (coverage.count > 0) {
     let layers = clipToHeights(line, coverage.bottom, coverage.top, Span(0, 1e30));
     width = widthAt(layers.near);
-    level = nearLevelAt(width, noise);
+    // Not by the width of this ray, because only those maps are there for sure.
+    level = nearLevelAt(layers.near * camera.pixelWidth, noise);
+    // While the camera rests, the finest maps of the whole layout are there even farther away.
+    if (camera.samples > 0) { level = min(level, nearMaps.count - 1); }
     // Noise mixes shapes and maps around the distance where they change. It is the same for all rays
     // of a workgroup, because the GPU traces them together, and takes the time for both otherwise.
     let mixing = exp2((noiseAt(floor(point / ${WORKGROUP_SIZE})) - 0.5) * LEVEL_MIX);
-    // While the camera rests, only the first rays use the maps near it. The next ones find shapes.
     if (camera.samples == 0 && width > nearMaps.leastWidth * mixing) {
       hasMaps = hasNearMap(line, layers, level);
       // A finer one is as good, but a coarser one would be blurred.

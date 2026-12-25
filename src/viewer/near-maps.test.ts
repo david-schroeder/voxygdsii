@@ -17,7 +17,7 @@ test("squares get finer from those of the whole layout down to those that narrow
   ];
   // Fins are narrower, but have no tracks.
   expect(planNearMaps(loose, [0, 1, 2], plan(9))).toEqual({
-    ...{ squareBits: 5, levels: 4 },
+    ...{ squareBits: 5, levels: 5 },
   });
   // Only layers that have a map count.
   expect(planNearMaps(loose, [0, 1], plan(9)).squareBits).toBe(6);
@@ -25,7 +25,7 @@ test("squares get finer from those of the whole layout down to those that narrow
   expect(planNearMaps(loose, [], plan(9)).levels).toBe(0);
   // In a small layout, the maps of all of it can be as fine.
   expect(planNearMaps(loose, [1], plan(6))).toEqual({
-    ...{ squareBits: 6, levels: 0 },
+    ...{ squareBits: 6, levels: 1 },
   });
 });
 

@@ -46,7 +46,8 @@ export function pageMemoryOf({ layout, cells, rows, loose, macros }: StoredLayou
 
 /** Takes the tiles of the design and those of each macro. */
 function looseMemoryOf(all: StoredTiles[], map: StoredLayer["map"]): LooseMemory {
-  const memory = { wires: 0, boxes: 0, search: 0, map: totalOf(map.map(({ data }) => data)) };
+  const memory = { wires: 0, boxes: 0, search: 0, map: 0 };
+  memory.map = totalOf([map.finest, ...map.coarser].map(({ data }) => data));
   for (const { wires, boxes } of all.flatMap((tiles) => [...tiles.values()])) {
     memory.wires += wires?.wires.byteLength ?? 0;
     memory.boxes += boxes?.pieces.byteLength ?? 0;

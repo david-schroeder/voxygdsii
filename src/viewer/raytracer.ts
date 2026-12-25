@@ -163,6 +163,8 @@ export class Raytracer {
   private latest: 0 | 1 = 0;
   /** Counts the frames while the camera moves. */
   private frameCount = 0;
+  /** How long the GPU took for the latest frame that is done, in ms, without drawing maps. */
+  private latestTime = Infinity;
   /** The latest of them, from the newest on. */
   private oldFrames: OldFrame[] = [];
   private scene: Scene | null = null;
@@ -386,10 +388,12 @@ export class Raytracer {
       Math.max(...layers.map(({ bottom, thickness }) => bottom + thickness)) / nmPerUnit,
     ];
     const wanted = tilesInView(eye, reach / pixelWidth, stored.tiles, heights);
-    const blocks = near.find(eye, pixelWidth, MIX_FACTOR, heights);
+    const { maps } = stored;
+    const sharp = maps ? 2 ** maps.squareBits / SQUARE_PIXELS / pixelWidth : Infinity;
+    const blocks = near.find(eye, pixelWidth, MIX_FACTOR, heights, sharp, isMoving);
     const forBlocks = blocks.flatMap(({ parts }) => parts.map(({ tile }) => tile));
     const hasTiles = tiles.load(wanted, TILES_PER_FRAME, forBlocks);
-    const hasBlocks = near.draw(blocks);
+    const hasBlocks = near.add(blocks, this.latestTime);
     near.update([(siteX * site.width) / nmPerUnit, (siteY * site.height) / nmPerUnit]);
     return hasTiles && hasBlocks;
   }
@@ -477,7 +481,9 @@ export class Raytracer {
     screen.images[this.latest].isEmpty = false;
     if (!isMoving) this.sampleCount++;
     const [times, maps] = await Promise.all([timer?.read(), this.visible?.near.takeTime() ?? 0]);
-    return times ? { maps, trace: times[TRACE], shade: times[SHADE], show: times[SHOW] } : null;
+    if (!times) return null;
+    this.latestTime = times.reduce((sum, time) => sum + time, 0);
+    return { maps, trace: times[TRACE], shade: times[SHADE], show: times[SHOW] };
   }
 
   /** Draws a frame into the latest image. */
@@ -597,7 +603,7 @@ export class Raytracer {
     return new NearMaps(
       ...([this.device, tiles, stored.tiles] as const),
       planNearMaps(layout.loose, mapped, maps ?? NO_MAPS),
-      mapped.map((place) => ({ place, layer: layout.loose[place] })),
+      mapped.map((place) => ({ place, layer: layout.loose[place], map: stored.loose[place].map })),
       NearMaps.acrossFor(this.canvas.width, this.canvas.height),
     );
   }

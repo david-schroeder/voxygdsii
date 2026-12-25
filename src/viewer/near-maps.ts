@@ -1,4 +1,4 @@
-import type { CoveragePlan } from "./coverage";
+import type { CoveragePlan, StoredMap } from "./coverage";
 import { TILE_SIZE, type LayerGrid, type LooseLayer, type TileArea } from "./loose-layers";
 import type { Box } from "./drawings";
 import {
@@ -15,24 +15,32 @@ import {
 import { BLOCK, WORKGROUP_BLOCKS } from "./coverage.wgsl";
 import { GpuTimer } from "./gpu-timer";
 import { edgesOf, trackNumbers } from "./sorter";
+import { blockAt, blockFormatOf, type BlockFormat } from "./map-blocks";
 import type { TileCache, TilePart } from "./tile-cache";
 import { squaresInView, type Eye, type Heights } from "./tiles-in-view";
 
-/** The most blocks to draw per frame. */
-const MOST_BLOCKS = 64;
-/** Drawing blocks may take about so long per frame, in ms. */
-const TIME_PER_FRAME = 4;
+/** The most blocks to draw or copy per frame. */
+const MOST_BLOCKS = 256;
+/** Copying blocks from the page's memory may take about so long per frame, in ms. */
+const COPY_TIME = 4;
+/** They are copied ahead, once the camera is so many times as far away as where it needs them. */
+const COPY_AHEAD = 4;
+/** How many of them the GPU draws at once, before it copies them to the texture. */
+const BLOCKS_PER_PASS = 32;
+/** A frame may take about so long with the blocks it draws, in ms. That leaves some room at 60 Hz. */
+const FRAME_TIME = 13;
+/** Drawing blocks may take at least and at most so long per frame, in ms. */
+const LEAST_TIME = 4;
+const MOST_TIME = 9;
 /** How long a block takes until that is known, in ms. */
 const EXPECTED_TIME = 0.1;
 /**
  * There is room for one block per so many pixels of the image, and for some more. Views from a flat
  * angle need the most, which is about three quarters of that.
  */
-const PIXELS_PER_BLOCK = 950 * NEAR_PIXELS ** 2;
+const PIXELS_PER_BLOCK = 1100 * NEAR_PIXELS ** 2;
 /** The least number of blocks side by side in the texture. */
 const LEAST_ACROSS = 8;
-/** Rows of texture data have to start at multiples of this many bytes. */
-const ROW_BYTES = 256;
 
 /** The finest squares are 2 ** -5 times as wide as the smallest bins of metal. That is 8 nm in ASAP7. */
 const SQUARES_PER_BIN = 5;
@@ -50,13 +58,13 @@ const NEAR_NUMBERS = NEAR_HEADER + NEAR_LEVELS * NEAR_LEVEL_NUMBERS;
 export interface NearPlan {
   /** The finest squares are 2 ** squareBits grid units wide. */
   squareBits: number;
-  /** Each of the others is twice as wide as the one before. */
+  /** Each of the others is twice as wide as the one before. The last ones are those of the whole layout. */
   levels: number;
 }
 
 /**
- * Plans maps that are finer than those of the whole layout. `mapped` are the layers that have one, as
- * indices into `loose`.
+ * Plans maps from those of the whole layout down to finer ones. `mapped` are the layers that have one,
+ * as indices into `loose`.
  */
 export function planNearMaps(
   loose: LayerGrid[],
@@ -68,8 +76,8 @@ export function planNearMaps(
   const metal = layers.filter(({ tracks }) => tracks);
   const bits = (metal.length > 0 ? metal : layers).map(({ binBits }) => binBits);
   const finest = Math.min(...bits) - SQUARES_PER_BIN;
-  const levels = Math.min(Math.max(coarser - finest, 0), NEAR_LEVELS);
-  return { squareBits: coarser - levels, levels };
+  const finer = Math.min(Math.max(coarser - finest, 0), NEAR_LEVELS - 1);
+  return { squareBits: coarser - finer, levels: finer + 1 };
 }
 
 /** A block that rays need. */
@@ -80,11 +88,23 @@ interface WantedBlock {
   x: number;
   y: number;
   parts: TilePart[];
+  /** Rays don't need it yet. */
+  isAhead: boolean;
+}
+
+/** A layer with a map. */
+export interface MappedLayer {
+  /** Where it is in `Layout.loose`. */
+  place: number;
+  layer: LooseLayer;
+  /** The map of the whole layout. */
+  map: StoredMap;
 }
 
 /**
- * Maps of how much of each square is covered, like those of the whole layout, but with finer squares
- * and only where the camera needs them. The GPU draws them in blocks from the tiles in its memory.
+ * Maps of how much of each square is covered, but only where the camera needs them. The GPU draws them
+ * in blocks from the tiles in its memory. Those with the widest squares are copied from the maps of the
+ * whole layout instead, which are in the page's memory.
  *
  * However far away the camera is, it sees about the same number of blocks, because the squares are
  * always one to three pixels wide. So all widths of squares share the room for a fixed number.
@@ -103,8 +123,7 @@ export class NearMaps {
   private readonly drawn: GPUBuffer;
   private parts: GPUBuffer;
   private readonly timer: GpuTimer | null;
-  private readonly bytesPerRow: number;
-  private readonly rows: number;
+  private readonly format: BlockFormat;
   /** Where each block is in the texture, by its key. The ones that rays needed last are at the end. */
   private readonly slots = new Map<number, number>();
   private readonly freeSlots: number[];
@@ -122,7 +141,7 @@ export class NearMaps {
     private readonly tiles: TileCache,
     private readonly area: TileArea,
     readonly plan: NearPlan,
-    loose: { place: number; layer: LooseLayer }[],
+    private readonly loose: MappedLayer[],
     readonly across: number,
   ) {
     const layerCount = loose.length;
@@ -143,10 +162,7 @@ export class NearMaps {
     });
     this.freeSlots = Array.from({ length: across * across }, (_, i) => i).reverse();
     this.corners = Array.from({ length: plan.levels }, () => [0, 0]);
-    // Compressed textures come in rows of blocks, and others in rows of squares.
-    this.rows = isCompressed ? BLOCK_SIDE / BLOCK : BLOCK_SIDE;
-    const rowBytes = isCompressed ? (BLOCK_SIDE / BLOCK) * 8 : BLOCK_SIDE;
-    this.bytesPerRow = Math.ceil(rowBytes / ROW_BYTES) * ROW_BYTES;
+    this.format = blockFormatOf(isCompressed);
 
     const { UNIFORM, STORAGE, COPY_SRC, COPY_DST } = GPUBufferUsage;
     const create = (label: string, size: number, usage: number) =>
@@ -159,7 +175,8 @@ export class NearMaps {
     );
     this.blocks = create("blocks to draw", MOST_BLOCKS * BLOCK_NUMBERS * 4, STORAGE | COPY_DST);
     this.parts = this.createParts(256);
-    const drawnBytes = MOST_BLOCKS * Math.max(layerCount, 1) * this.rows * this.bytesPerRow;
+    const drawnBytes =
+      BLOCKS_PER_PASS * Math.max(layerCount, 1) * this.format.rows * this.format.bytesPerRow;
     this.drawn = create("drawn blocks", drawnBytes, STORAGE | COPY_SRC);
     device.queue.writeBuffer(this.layers, 0, this.describe(loose));
 
@@ -188,15 +205,26 @@ export class NearMaps {
   }
 
   /**
-   * Finds blocks that rays need which aren't drawn yet, the closest first, and as many as can be drawn
-   * at once. `position` is in grid units, and `pixelWidth` the width of a pixel at a depth of 1. Around
-   * the distances where the width of the squares changes, rays use both, up to a factor of `mix`.
+   * Finds blocks that rays need which aren't drawn yet, and as many as can be drawn at once. `position`
+   * is in grid units, and `pixelWidth` the width of a pixel at a depth of 1. Around the distances where
+   * the width of the squares changes, rays use both, up to a factor of `mix`. Up to a depth of `sharp`,
+   * rays find the shapes without a block, so those behind it come first. While the camera rests, rays
+   * also need what is copied ahead. They average many samples per pixel, which finer squares improve.
    */
-  find(eye: Eye, pixelWidth: number, mix: number, heights: Heights): WantedBlock[] {
+  find(
+    eye: Eye,
+    pixelWidth: number,
+    mix: number,
+    heights: Heights,
+    sharp: number,
+    isMoving: boolean,
+  ): WantedBlock[] {
     const { plan, area, slots, corners } = this;
     const missing: (WantedBlock & { depth: number })[] = [];
-    let present = 0;
-    for (let level = 0; level < plan.levels; level++) {
+    // How many are there already, and how many of them rays need.
+    let [present, needed] = [0, 0];
+    // From the ones that rays need least to those that they need most. So the last ones stay longest.
+    for (let level = plan.levels - 1; level >= 0; level--) {
       const square = 2 ** (plan.squareBits + level);
       const size = square * BLOCK_SQUARES;
       const [narrowest, widest] = [square / NEAR_PIXELS, (2 * square) / NEAR_PIXELS];
@@ -205,9 +233,16 @@ export class NearMaps {
       const columns = Math.ceil((area.x + area.columns) * scale) - x;
       const rows = Math.ceil((area.y + area.rows) * scale) - y;
       const range: [number, number] = [narrowest / mix / pixelWidth, (widest * mix) / pixelWidth];
+      // While the camera rests, rays only use the last one, wherever they don't look for shapes.
+      const farthest = range[1];
+      if (this.isStored(level)) {
+        range[0] = Math.min(range[0], sharp / mix);
+        range[1] *= COPY_AHEAD;
+      }
       const seen = squaresInView(eye, range, { x, y, columns, rows }, size, heights);
       let [x0, y0, x1, y1] = [Infinity, Infinity, -Infinity, -Infinity];
-      for (const { number, depth } of seen) {
+      for (const { number, depth } of seen.reverse()) {
+        const isAhead = isMoving && depth > farthest;
         const [column, row] = [x + (number % columns), y + Math.floor(number / columns)];
         [x0, y0] = [Math.min(x0, column), Math.min(y0, row)];
         [x1, y1] = [Math.max(x1, column), Math.max(y1, row)];
@@ -217,8 +252,9 @@ export class NearMaps {
           slots.delete(key);
           slots.set(key, slot);
           present++;
+          if (!isAhead) needed++;
         } else if (!this.empty.has(key)) {
-          missing.push({ ...{ key, level, x: column, y: row, parts: [], depth } });
+          missing.push({ ...{ key, level, x: column, y: row, parts: [], isAhead, depth } });
         }
       }
       if (seen.length > 0) {
@@ -228,36 +264,93 @@ export class NearMaps {
         ];
       }
     }
-    missing.sort((a, b) => a.depth - b.depth);
-    // Only as many as fit in without dropping one that is needed, too.
-    const room = Math.min(this.across ** 2 - present, MOST_BLOCKS);
+    // Those that rays need most have the lowest number.
+    const rankOf = ({ isAhead, depth }: { isAhead: boolean; depth: number }) =>
+      isAhead ? 2 : depth > sharp ? 0 : 1;
+    missing.sort((a, b) => rankOf(a) - rankOf(b) || a.depth - b.depth);
+    // Only as many as fit in without dropping one that is needed as well.
+    const total = this.across ** 2;
     const wanted: WantedBlock[] = [];
     this.hasMore = false;
     for (const block of missing) {
-      if (wanted.length === room) {
-        this.hasMore = room === MOST_BLOCKS;
+      if (wanted.length === total - (block.isAhead ? present : needed)) break;
+      if (wanted.length === MOST_BLOCKS) {
+        this.hasMore = !block.isAhead;
         break;
       }
-      block.parts = this.tiles.partsIn(this.boxOf(block));
-      if (block.parts.length === 0) this.empty.add(block.key);
-      else wanted.push(block);
+      if (!this.isStored(block.level)) {
+        block.parts = this.tiles.partsIn(this.boxOf(block));
+        if (block.parts.length === 0) {
+          this.empty.add(block.key);
+          continue;
+        }
+      }
+      wanted.push(block);
     }
     return wanted;
   }
 
   /**
-   * Draws the first of these blocks whose tiles are loaded. Returns whether that is all that can be
+   * Adds the first of these blocks: those from the page's memory, and those whose tiles are loaded.
+   * `otherTime` is how long the rest of a frame takes, in ms. Returns whether that is all that can be
    * done for now.
    */
-  draw(wanted: WantedBlock[]): boolean {
+  add(wanted: WantedBlock[], otherTime: number): boolean {
+    if (this.layerCount === 0) return true;
+    const stored = wanted.filter(({ level }) => this.isStored(level));
+    const hasStored = this.copy(stored);
+    const hasDrawn = this.draw(
+      wanted.filter(({ level }) => !this.isStored(level)),
+      otherTime,
+    );
+    return hasStored && hasDrawn && !this.hasMore;
+  }
+
+  /** Whether the maps of the whole layout have squares of this width. */
+  private isStored(level: number): boolean {
+    return level === this.plan.levels - 1;
+  }
+
+  /** Copies blocks from the page's memory. Returns whether that was all that rays need. */
+  private copy(wanted: WantedBlock[]): boolean {
+    const { device, texture, loose, format, across } = this;
+    const { rows, rowBytes } = format;
+    const layerBytes = rows * rowBytes;
+    const start = performance.now();
+    for (const { key, x, y, isAhead } of wanted) {
+      if (performance.now() - start > COPY_TIME) return isAhead;
+      const layers = loose.map(({ map }) => blockAt(map.finest, format, x, y));
+      if (layers.every((data) => data === null)) {
+        this.empty.add(key);
+        continue;
+      }
+      const all = new Uint8Array(layerBytes * loose.length);
+      for (const [index, data] of layers.entries()) {
+        if (data) all.set(data, index * layerBytes);
+      }
+      const slot = this.takeSlot();
+      this.slots.set(key, slot);
+      const [column, row] = [slot % across, Math.floor(slot / across)];
+      device.queue.writeTexture(
+        { texture, origin: [column * BLOCK_SIDE, row * BLOCK_SIDE, 0] },
+        all,
+        { bytesPerRow: rowBytes, rowsPerImage: rows },
+        [BLOCK_SIDE, BLOCK_SIDE, loose.length],
+      );
+    }
+    return true;
+  }
+
+  /** Draws the first of these blocks whose tiles are loaded. Returns whether that was all of those. */
+  private draw(wanted: WantedBlock[], otherTime: number): boolean {
     const { device, tiles, layerCount } = this;
-    if (layerCount === 0) return true;
     const ready = wanted.filter(({ parts }) =>
       parts.every(({ tile }) => tiles.startOf(tile) !== undefined),
     );
-    const most = Math.floor(TIME_PER_FRAME / this.timePerBlock);
+    const time = Math.min(Math.max(FRAME_TIME - otherTime, LEAST_TIME), MOST_TIME);
+    const most = Math.floor(time / this.timePerBlock);
     const chosen = ready.slice(0, Math.max(most, 1));
-    if (chosen.length === 0) return wanted.length === 0 || !this.hasMore;
+    if (chosen.length === 0) return true;
 
     const partCount = chosen.reduce((sum, { parts }) => sum + parts.length, 0);
     if (this.parts.size < partCount * PART_NUMBERS * 4) {
@@ -282,31 +375,41 @@ export class NearMaps {
 
     const timer = this.timer?.start() ?? null;
     const encoder = device.createCommandEncoder();
-    const pass = encoder.beginComputePass({ timestampWrites: timer?.pass(0) });
-    const buffers = [this.layers, tiles.buffer, this.blocks, this.parts, this.drawn];
-    pass.setPipeline(this.pipeline);
-    pass.setBindGroup(
-      0,
-      device.createBindGroup({
-        layout: this.pipeline.getBindGroupLayout(0),
-        entries: buffers.map((buffer, binding) => ({ binding, resource: { buffer } })),
-      }),
-    );
     const groups = Math.ceil(BLOCK_SIDE / BLOCK / WORKGROUP_BLOCKS);
-    pass.dispatchWorkgroups(groups, groups, chosen.length * layerCount);
-    pass.end();
-    for (const [i, { key }] of chosen.entries()) {
-      const slot = this.takeSlot();
-      this.slots.set(key, slot);
-      const [column, row] = [slot % this.across, Math.floor(slot / this.across)];
-      encoder.copyBufferToTexture(
-        {
-          ...{ buffer: this.drawn, bytesPerRow: this.bytesPerRow, rowsPerImage: this.rows },
-          offset: i * layerCount * this.rows * this.bytesPerRow,
-        },
-        { texture: this.texture, origin: [column * BLOCK_SIDE, row * BLOCK_SIDE, 0] },
-        [BLOCK_SIDE, BLOCK_SIDE, layerCount],
+    for (let first = 0; first < chosen.length; first += BLOCKS_PER_PASS) {
+      const some = chosen.slice(first, first + BLOCKS_PER_PASS);
+      const ends = { isFirst: first === 0, isLast: first + some.length === chosen.length };
+      const pass = encoder.beginComputePass({ timestampWrites: timer?.passes(0, ends) });
+      const blocks = { buffer: this.blocks, offset: first * BLOCK_NUMBERS * 4 };
+      const others = [this.parts, this.drawn].map((buffer) => ({ buffer }));
+      const resources = [{ buffer: this.layers }, { buffer: tiles.buffer }, blocks, ...others];
+      pass.setPipeline(this.pipeline);
+      pass.setBindGroup(
+        0,
+        device.createBindGroup({
+          layout: this.pipeline.getBindGroupLayout(0),
+          entries: resources.map((resource, binding) => ({ binding, resource })),
+        }),
       );
+      pass.dispatchWorkgroups(groups, groups, some.length * layerCount);
+      pass.end();
+      for (const [i, { key }] of some.entries()) {
+        const slot = this.takeSlot();
+        this.slots.set(key, slot);
+        const [column, row] = [slot % this.across, Math.floor(slot / this.across)];
+        encoder.copyBufferToTexture(
+          {
+            ...{
+              buffer: this.drawn,
+              bytesPerRow: this.format.bytesPerRow,
+              rowsPerImage: this.format.rows,
+            },
+            offset: i * layerCount * this.format.rows * this.format.bytesPerRow,
+          },
+          { texture: this.texture, origin: [column * BLOCK_SIDE, row * BLOCK_SIDE, 0] },
+          [BLOCK_SIDE, BLOCK_SIDE, layerCount],
+        );
+      }
     }
     timer?.finish(encoder);
     device.queue.submit([encoder.finish()]);
@@ -315,7 +418,7 @@ export class NearMaps {
       this.timePerBlock = (this.timePerBlock + times[0] / chosen.length) / 2;
       return times[0];
     });
-    return chosen.length === wanted.length && !this.hasMore;
+    return chosen.length === ready.length;
   }
 
   /** Tells the shader where the blocks are. `corner` is where x and y of rays start, in grid units. */
@@ -389,10 +492,10 @@ export class NearMaps {
   }
 
   /** The WGSL struct `Layers`. */
-  private describe(loose: { place: number; layer: LooseLayer }[]): Int32Array<ArrayBuffer> {
+  private describe(loose: MappedLayer[]): Int32Array<ArrayBuffer> {
     const numbers = new Int32Array(LAYERS_HEADER + MAX_MAPPED_LAYERS * LAYER_NUMBERS);
-    const stride = this.bytesPerRow / 4;
-    numbers.set([loose.length, stride, stride * this.rows]);
+    const stride = this.format.bytesPerRow / 4;
+    numbers.set([loose.length, stride, stride * this.format.rows]);
     for (const [i, { place, layer }] of loose.entries()) {
       const at = LAYERS_HEADER + i * LAYER_NUMBERS;
       numbers.set([place, layer.binBits], at);

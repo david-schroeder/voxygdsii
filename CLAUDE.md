@@ -46,6 +46,7 @@ To launch the app and look at it, use the `run-viewer` skill.
     `macro-stamps.ts` adds the copies of macros to them. `coverage.wgsl.ts` has the shaders.
   - `near-maps.ts` draws finer maps of what is near the camera, block by block, while it moves.
     `near-maps.wgsl.ts` has the shaders. `areas.wgsl.ts` has the part that both kinds of maps share.
+  - `map-blocks.ts` cuts the finest maps of the whole layout into the same blocks, in the page's memory.
   - `raytracer.ts` uploads layouts and runs the passes. `raytracer.wgsl.ts` has the shaders.
   - `smooth-zoom.ts` spreads the steps of the mouse wheel over several frames.
   - `gpu-timer.ts` measures how long each pass takes, `frame-history.ts` remembers it for the latest
@@ -158,12 +159,19 @@ To launch the app and look at it, use the `run-viewer` skill.
   It treats layers as independent of each other. The maps of the whole layout are used once a pixel is
   wider than a third of a square.
 - **Maps near the camera have squares of half a pixel to one pixel.** `NearMaps` draws them in blocks
-  from the tiles in GPU memory, for about 4 ms per frame at most. A view needs about the same number of
-  blocks from any distance, so they share a fixed room. Blocks in view are never replaced.
+  from the tiles in GPU memory, in the time that tracing leaves free in a frame. Blocks come first
+  where rays can't find the shapes instead, because images are blurred there without them. A view needs
+  about the same number of blocks from any distance, so they share a fixed room. Blocks in view are
+  never replaced.
+- **The finest maps of the whole layout aren't a texture.** They would take three quarters of the
+  memory for maps. `NearMaps` copies the blocks that the camera needs from the page's memory, and some
+  more ahead. The texture only has the coarser versions.
 - **Rays notice walls in maps.** With squares that are finer than shapes, `blendLayers` goes through a
   layer in steps, and takes a rise in coverage for a wall. For shapes smaller than squares, it uses
   the average length of walls.
-- **While the camera rests, rays go back to the real shapes.** Only the first frame uses near maps.
+- **While the camera rests, rays go back to the real shapes.** Only the first frame uses near maps
+  where there are shapes. Farther away, rays pick maps by the width of a pixel, not by their own width,
+  because only those blocks are there for sure. So images don't depend on where the camera was before.
 - **Rays of a workgroup choose together between shapes and maps.** The GPU traces them together, and
   takes the time for both otherwise. Call `blendLayers` in one place only, for the same reason as
   `intersectLoose`.
@@ -173,12 +181,12 @@ To launch the app and look at it, use the `run-viewer` skill.
   colors closer to the real ones. Only the walls count where metal covers an end. A layer is a via if
   its tracks are those `of` another one.
 - **Maps are a texture,** because all storage buffers are taken. It is compressed (BC4) if the GPU can.
-  All maps together stay below `MAX_BYTES`, so large layouts get wider squares. The page's memory has
-  the maps of all layers, and the GPU those of the visible ones.
+  All maps together stay below `MAX_BYTES` in the page's memory, so large layouts get wider squares. It
+  has the maps of all layers, and the GPU those of the visible ones.
 - **Coverage is exact.** `measureSquares` counts overlapping shapes once. SRAM cells overlap a lot, and
   counting them twice changes their colors. It measures 4 x 4 squares with one search, which is many
   times faster than one by one. To check near maps, let them draw the same squares as the maps of the
-  whole layout: all values should be equal. Only where a macro overlaps something outside of it, that
+  whole layout, instead of copying those: all bytes should be equal. Only where a macro overlaps something outside of it, that
   counts twice, because `MacroStamps` adds up the shares of each. This is also so inside of another
   macro. SG13G2's SRAMs have a few such places on Metal3.
 - **Compare columns with the real shapes after changing either.** Average many rays per pixel with
