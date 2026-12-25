@@ -1,10 +1,10 @@
 import { layerKey, type GdsFile } from "@/gds/parse";
-import { RecordList } from "@/gds/record-list";
 import { placeCells, placeInside, topCells, turn, type PlacedCell } from "@/gds/walk";
 import type { Tech } from "@/pdk/tech";
 
 import { isStandardCell, packCells, type CellInfo, type CellLibrary } from "./cell-library";
-import { findChangedCopies } from "./changed-copies";
+import { ChangeFinder, type Block, type CheckedMacro } from "./changed-copies";
+import { CopyList } from "./copy-list";
 import { extentOfAll, turnBox, type Drawing } from "./drawings";
 import { LayoutBuilder, type Layout } from "./layout";
 import {
@@ -60,18 +60,13 @@ export interface SortedDesign {
 /** A macro that is sorted by layer. Positions in its jobs count from its corner. */
 export type SortedMacro = Omit<Macro, "layers"> & { jobs: LayerJob[] };
 
-/** What is placed in a design or in a macro. */
-interface Contents {
-  /** All cells but the standard cells and macros. */
-  loose: PlacedCell[];
-  standardCells: PlacedCell[];
+/** The design or a macro, while it is being sorted. */
+interface OpenBlock extends Block {
+  /** How much of what isn't in other macros can't be placed. */
+  skipped: number;
 }
 
-/** A macro while it is being sorted. */
-interface OpenMacro extends SortedMacro, Contents {
-  /** Where its copies are. */
-  placed: PlacedCell[];
-}
+type OpenMacro = OpenBlock & CheckedMacro;
 
 interface Point {
   x: number;
@@ -129,35 +124,33 @@ export function sortDesign(gds: GdsFile, tech: Tech): SortedDesign {
   if (top === undefined) throw new Error("The file has no cells");
 
   const drawnAs = layersByKey(tech);
-  const chosen = new Set(chooseMacros(gds, top, isClosed, new Set(drawnAs.keys())));
-  const { placed, skipped } = placeCells(gds, top, (name) => isClosed(name) || chosen.has(name));
-  const outside = contentsOf(
-    placed.filter(({ name }) => !chosen.has(name)),
-    isClosed,
-  );
-  const builder = new LayoutBuilder(library);
-  builder.skipped.tops = otherTops.length;
-  builder.skipped.other = skipped;
-  const inside = [...chosen].map((name) => {
-    const { placed: own, skipped } = placeCells(gds, name, isClosed);
-    const copies = placed.filter((cell) => cell.name === name);
-    builder.skipped.other += skipped * countPlaces(copies);
-    return { name, placed: copies, ...contentsOf(own, isClosed) };
-  });
+  const finder = new ChangeFinder(gds);
+  // Those inside of others come first, so everything in a block is known when it is its turn.
+  const macros: OpenMacro[] = [];
+  for (const name of chooseMacros(gds, top, isClosed, new Set(drawnAs.keys()))) {
+    const block = openBlock(gds, name, isClosed, macros);
+    takeChanged(block, macros, finder);
+    const cell = gds.cells.get(name)!;
+    const macro = { ...block, name, cell, ...sortMacro(gds, library, drawnAs, block, macros) };
+    macros.push(macro);
+    finder.add(macro);
+  }
 
+  const design = openBlock(gds, top, isClosed, macros);
+  const builder = new LayoutBuilder(library);
   // Standard cells are in the rows of the design, wherever they are.
-  const standardCells = [
-    ...outside.standardCells,
-    ...inside.flatMap((macro) => placeInside(macro.standardCells, macro.placed)),
-  ];
+  const standardCells = standardCellsIn(design, macros);
   const origin = addStandardCells(builder, library, standardCells);
-  const macros = inside.map((macro): OpenMacro => {
-    const { jobs, extent } = sortMacro(gds, library, drawnAs, macro);
-    const copies = copiesOf(macro.placed, jobs[0].origin, origin);
-    return { ...macro, jobs, extent, copies };
-  });
-  const loose = [...outside.loose, ...takeChanged(gds, macros, outside, origin)];
-  const used = macros.filter(({ copies }) => copies.length > 0);
+  takeChanged(design, macros, finder);
+  const placed = design.copies.placesOf(macros);
+  const used = macros
+    .map((macro, i) => {
+      const copies = copiesOf(placed[i], macro.jobs[0].origin, origin);
+      return { ...macro, placed: placed[i], copies };
+    })
+    .filter(({ copies }) => copies.length > 0)
+    // Outer macros often hide those inside of them, so rays should search them first.
+    .reverse();
   for (const { jobs, copies } of used) {
     // Cells that aren't in line with the rows are missing, so they don't hide anything.
     if (!areInLine(library, copies)) for (const job of jobs) job.cells = null;
@@ -165,19 +158,21 @@ export function sortDesign(gds: GdsFile, tech: Tech): SortedDesign {
 
   const jobs = layerJobs(gds, library, {
     ...{ origin, cells: builder.placedCells, standardCells, macros: used },
-    drawings: drawingsByLayer(loose, drawnAs),
-    loose,
+    drawings: drawingsByLayer(design.loose, drawnAs),
+    loose: design.loose,
   });
   chooseBins([...jobs, ...used.flatMap(({ jobs }) => jobs)]);
 
-  const { missing } = builder.skipped;
-  const countMissing = (cells: PlacedCell[], copies: number) => {
-    for (const { name, cell, count } of cells) {
-      if (!cell) missing.set(name, (missing.get(name) ?? 0) + count * copies);
+  const { skipped } = builder;
+  skipped.tops = otherTops.length;
+  const countSkipped = (block: Pick<OpenBlock, "loose" | "skipped">, copies: number) => {
+    skipped.other += block.skipped * copies;
+    for (const { name, cell, count } of block.loose) {
+      if (!cell) skipped.missing.set(name, (skipped.missing.get(name) ?? 0) + count * copies);
     }
   };
-  countMissing(loose, 1);
-  for (const { loose, placed } of used) countMissing(loose, countPlaces(placed));
+  countSkipped(design, 1);
+  for (const macro of used) countSkipped(macro, countPlaces(macro.placed));
 
   const finish: SortedDesign["finish"] = (layers, inMacros) => {
     const found = new Map<number, { grid: LayerGrid; stats: ShapeStats[] }>();
@@ -215,11 +210,35 @@ export function sortDesign(gds: GdsFile, tech: Tech): SortedDesign {
   };
 }
 
-function contentsOf(placed: PlacedCell[], isStandardCell: (name: string) => boolean): Contents {
+/** Finds what is in the design or in a macro. `macros` has all macros that can be inside of it. */
+function openBlock(
+  gds: GdsFile,
+  name: string,
+  isStandardCell: (name: string) => boolean,
+  macros: OpenMacro[],
+): OpenBlock {
+  const indices = new Map(macros.map(({ name }, i) => [name, i]));
+  const isClosed = (inner: string) => isStandardCell(inner) || indices.has(inner);
+  const { placed, skipped } = placeCells(gds, name, isClosed);
+  const copies = new CopyList();
+  for (const cell of placed) {
+    const macro = indices.get(cell.name);
+    if (macro !== undefined) copies.add(macro, cell, macros[macro].copies);
+  }
   return {
-    loose: placed.filter(({ name }) => !isStandardCell(name)),
+    loose: placed.filter(({ name }) => !isStandardCell(name) && !indices.has(name)),
     standardCells: placed.filter(({ name }) => isStandardCell(name)),
+    ...{ copies, skipped },
   };
+}
+
+/** All standard cells in a block, with those in its macros. */
+function standardCellsIn({ standardCells, copies }: Block, macros: OpenMacro[]): PlacedCell[] {
+  const placed = copies.placesOf(macros);
+  return [
+    ...standardCells,
+    ...macros.flatMap((macro, i) => placeInside(macro.standardCells, placed[i])),
+  ];
 }
 
 function countPlaces(placed: PlacedCell[]): number {
@@ -231,14 +250,19 @@ function sortMacro(
   gds: GdsFile,
   library: CellLibrary,
   drawnAs: LayersByKey,
-  { loose, standardCells }: Contents,
+  block: OpenBlock,
+  macros: OpenMacro[],
 ): { jobs: LayerJob[]; extent: Extent } {
+  const { loose, copies } = block;
   const drawings = drawingsByLayer(loose, drawnAs);
   const [x, y] = extentOfAll([...drawings.values()].flat());
   const builder = new LayoutBuilder(library);
+  const standardCells = standardCellsIn(block, macros);
   const origin = addStandardCells(builder, library, standardCells, { x, y });
+  const placed = copies.placesOf(macros);
   const jobs = layerJobs(gds, library, {
-    ...{ origin, cells: builder.placedCells, loose, standardCells, drawings, macros: [] },
+    ...{ origin, cells: builder.placedCells, loose, standardCells, drawings },
+    macros: macros.map((macro, i) => ({ ...macro, placed: placed[i] })),
   });
   return { jobs, extent: jobs.map(extentOf).reduce(unionOf) };
 }
@@ -261,42 +285,20 @@ function copiesOf(placed: PlacedCell[], corner: Point, origin: Point): Int32Arra
 }
 
 /**
- * Removes the copies from macros that differ from the others because of what is around them. Returns
- * the cells in these copies, which have to be drawn on their own.
+ * Turns copies of macros into a part of the block that they are in, if something else in the block
+ * changes them. If the block is a macro as well, that is still stored only once for all its copies.
  */
-function takeChanged(
-  gds: GdsFile,
-  macros: OpenMacro[],
-  outside: Contents,
-  origin: Point,
-): PlacedCell[] {
-  const changed = findChangedCopies(gds, macros, outside.loose, outside.standardCells, origin);
-  if (changed.size === 0) return [];
-  let next = 0;
-  return macros.flatMap((macro) => {
-    const first = next;
-    next += macro.copies.length / COPY_NUMBERS;
-    macro.copies = macro.copies.filter(
-      (_, i) => !changed.has(first + Math.floor(i / COPY_NUMBERS)),
-    );
-    let copy = first;
-    const [same, others] = [new Array<PlacedCell>(), new Array<PlacedCell>()];
-    for (const cell of macro.placed) {
-      const lists = [new RecordList(), new RecordList()];
-      for (const list of cell.places) {
-        for (let i = 0; i < list.length; i += 2) {
-          lists[changed.has(copy++) ? 1 : 0].append([list[i], list[i + 1]]);
-        }
-      }
-      for (const [i, list] of lists.entries()) {
-        const places = [...list.chunks()];
-        const count = places.reduce((sum, { length }) => sum + length / 2, 0);
-        if (count > 0) [same, others][i].push({ ...cell, count, places });
-      }
-    }
-    macro.placed = same;
-    return placeInside(macro.loose, others);
-  });
+function takeChanged(block: OpenBlock, macros: OpenMacro[], finder: ChangeFinder): void {
+  const changed = finder.find(block);
+  if (changed.size === 0) return;
+  const { chosen, others } = block.copies.split(changed);
+  for (const [i, placed] of chosen.placesOf(macros).entries()) {
+    const { loose, standardCells, skipped } = macros[i];
+    block.loose = block.loose.concat(placeInside(loose, placed));
+    block.standardCells = block.standardCells.concat(placeInside(standardCells, placed));
+    block.skipped += skipped * countPlaces(placed);
+  }
+  block.copies = others;
 }
 
 /** Whether the rows of all copies of a macro are in line with those of the design. */
@@ -409,12 +411,17 @@ function drawingsByLayer(cells: PlacedCell[], drawnAs: LayersByKey): Map<number,
   return drawings;
 }
 
-interface JobSource extends Contents {
+/** A macro, and where it is placed in a block. */
+type PlacedMacro = Pick<OpenMacro, "loose" | "extent" | "jobs"> & { placed: PlacedCell[] };
+
+interface JobSource extends Pick<Block, "loose"> {
+  /** All in the block, with those in its macros. */
+  standardCells: PlacedCell[];
   drawings: Map<number, Drawing[]>;
   origin: Point;
   /** The standard cells, as in `Layout.cells`. */
   cells: Int32Array;
-  macros: OpenMacro[];
+  macros: PlacedMacro[];
 }
 
 /** Makes a job for each layer. How wide its bins are isn't known yet. */
@@ -445,7 +452,7 @@ function layerJobs(
 /** The cells in those copies of a macro that are close to some shapes. */
 function cellsNear(
   gds: GdsFile,
-  { loose, placed, extent, jobs: [{ origin, library }] }: OpenMacro,
+  { loose, placed, extent, jobs: [{ origin, library }] }: PlacedMacro,
   near: ShapeMap,
 ): PlacedCell[] {
   const rules = library.tech.layers.flatMap(({ keepInside, cutBy }) => [keepInside, cutBy]);

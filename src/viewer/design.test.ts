@@ -212,8 +212,8 @@ describe("readDesign", () => {
       return design([...placed, cell(0, 80_190)], others, { part, ...blocks });
     };
     /** Which area each layer covers after cutting it, with all copies. */
-    const areasOf = (isRepeated: boolean, ...others: [number[][]?, typeof places?]) => {
-      const { jobs, macros } = sortDesign(designOf(isRepeated, ...others), tech);
+    const areasIn = (gds: GdsFile) => {
+      const { jobs, macros } = sortDesign(gds, tech);
       const areas: Record<string, number> = {};
       const add = (jobs: LayerJob[], copies: number) => {
         for (const job of jobs) {
@@ -234,6 +234,8 @@ describe("readDesign", () => {
       macros.forEach(({ jobs, copies }) => add(jobs, copies.length / COPY_NUMBERS));
       return { areas, copies: macros.map(({ copies }) => copies.length / COPY_NUMBERS) };
     };
+    const areasOf = (isRepeated: boolean, ...others: [number[][]?, typeof places?]) =>
+      areasIn(designOf(isRepeated, ...others));
 
     test("are stored once, and count as often as they are placed", () => {
       const strap = [rect(50, 0, 0, 24, 9000)];
@@ -284,6 +286,68 @@ describe("readDesign", () => {
       const { areas, copies } = areasOf(true, [], at);
       expect(copies).toEqual([6]);
       expect(areas).toEqual(areasOf(false, [], at).areas);
+    });
+
+    describe("inside of other cells that repeat", () => {
+      const via = [rect(55, 0, 0, 24, 24)];
+      const vias = reference("via", 0, 0, { grid: [200, 100, nm(144), nm(144)] });
+      /**
+       * Six banks, each with two blocks below 200 x 100 vias, and four more blocks. `isRepeated` is
+       * false if every bank and block has a cell of its own.
+       */
+      const banks = (isRepeated: boolean, own: number[][] = [], others: number[][] = []) => {
+        const cells: Record<string, number[][]> = { part, via };
+        const placed = Array.from({ length: 6 }, (_, i) => {
+          const nameOf = (name: string) => (isRepeated ? name : `${name}${i}`);
+          const inside = [{}, { angle: 180 }].map((options, k) => {
+            const name = isRepeated ? "block" : nameOf(`block${k}_`);
+            cells[name] = block;
+            return cell(k * 24_300, 0, options, name);
+          });
+          cells[nameOf("bank")] = [...inside, vias, ...own];
+          const [x, y] = [(i % 3) * 54_000, Math.floor(i / 3) * 21_600];
+          return cell(x, y, orientations[i % 4], nameOf("bank"));
+        });
+        for (let i = 0; i < 4; i++) {
+          const name = isRepeated ? "block" : `other${i}`;
+          cells[name] = block;
+          placed.push(cell(i * 27_000, 54_000, orientations[i], name));
+        }
+        return design([...placed, cell(0, 80_190)], others, cells);
+      };
+      const cut = (x: number) => rect(10, x, 10, x + 100, 70);
+
+      test("are stored once, too", () => {
+        const [apart, copies] = [false, true].map((is) => readDesign(banks(is), tech).layout);
+        expect(apart.macros).toHaveLength(0);
+        const found = copies.macros.map(({ name, copies }) => [name, copies.length / COPY_NUMBERS]);
+        expect(found).toEqual([
+          ["bank", 6],
+          ["block", 16],
+        ]);
+        // The bank only has what isn't in the blocks.
+        const [bank] = copies.macros;
+        expect(bank.layers.map(({ layer }) => tech.layers[layer].name)).toEqual(["V5"]);
+        for (const key of ["min", "max", "looseCount", "hiddenCount", "skipped"] as const) {
+          expect(copies[key], key).toEqual(apart[key]);
+        }
+        expect(copies.cellCount).toBe(apart.cellCount);
+        expect(copies.hiddenCount).toBe(16);
+      });
+
+      test.each([
+        ["nothing", [], [], [6, 16]],
+        // The other block of each bank stays a copy, and the cut one is stored once for all banks.
+        ["the outer cell", [cut(300)], [], [6, 10]],
+        // Only one block of one bank is different.
+        ["the design", [], [cut(300)], [6, 15]],
+        ["both", [cut(300)], [cut(600)], [5, 10]],
+      ])("look like flat shapes if %s cuts them", (_, own, others, copies) => {
+        const [flat, nested] = [false, true].map((is) => areasIn(banks(is, own, others)));
+        expect(flat.copies).toEqual([]);
+        expect(nested.copies).toEqual(copies);
+        expect(nested.areas).toEqual(flat.areas);
+      });
     });
   });
 

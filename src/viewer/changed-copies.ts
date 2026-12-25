@@ -1,24 +1,30 @@
 import { clipRects } from "@/gds/clip";
-import type { GdsFile } from "@/gds/parse";
+import type { GdsCell, GdsFile } from "@/gds/parse";
 import type { PlacedCell } from "@/gds/walk";
 import type { LayerRule } from "@/pdk/tech";
 
 import { BoxMap } from "./box-map";
 import { rectsOf } from "./clip-layer";
+import type { CopyList } from "./copy-list";
 import type { Box } from "./drawings";
-import { boxInCopy, boxOfCopy, COPY_NUMBERS, CopyMap, type Macro } from "./macros";
+import { boxInCopy, boxOfCopy, type Macro } from "./macros";
 import { MaskFinder, ShapeMap } from "./masks";
 import type { LayerJob } from "./pack-layer";
 
-/** What has to be known about a macro to find out whether something outside changes it. */
-export interface CheckedMacro extends Pick<Macro, "extent" | "copies"> {
-  /** Its shapes, with the masks inside of it. */
-  jobs: LayerJob[];
-  /** Where it is placed in the design. */
-  placed: PlacedCell[];
-  /** What is placed in it, apart from standard cells, and the standard cells. */
+/** The design or a macro. Positions count from the origin of its cell. */
+export interface Block {
+  /** What isn't in other macros, apart from standard cells. */
   loose: PlacedCell[];
+  /** The standard cells that aren't in other macros. */
   standardCells: PlacedCell[];
+  /** The macros in it. */
+  copies: CopyList;
+}
+
+export interface CheckedMacro extends Block, Pick<Macro, "name" | "extent"> {
+  cell: GdsCell | null;
+  /** Its own shapes, with everything in it that shapes them. */
+  jobs: LayerJob[];
 }
 
 /** Parts of a macro that would change if a shape with this rule overlapped them. */
@@ -29,109 +35,163 @@ interface Target {
   parts: BoxMap;
 }
 
-/**
- * Finds copies of macros that have to look different from the others, because shapes outside of them
- * cut their layers or keep more of them. `loose` and `standardCells` have what isn't in macros, and
- * `origin` is the corner of the first site. Returns the numbers of the copies in a `CopyMap`.
- */
-export function findChangedCopies(
-  gds: GdsFile,
-  macros: CheckedMacro[],
-  loose: PlacedCell[],
-  standardCells: PlacedCell[],
-  origin: { x: number; y: number },
-): Set<number> {
-  const changed = new Set<number>();
-  const targets = macros.map(({ jobs }) => jobs.flatMap(targetsOf));
-  const rules = new Map(targets.flat().map(({ key, rule }) => [key, rule]));
-  if (rules.size === 0) return changed;
-
-  const { map, boxes, macroOf, placeOf } = new CopyMap(macros);
-  const isChangedBy = (copy: number, key: string, box: Box) => {
-    const inCopy = boxInCopy(box, macros[macroOf[copy]].copies, placeOf[copy]);
-    return targets[macroOf[copy]].some(
-      (target) => target.key === key && target.parts.hasAny(inCopy),
-    );
-  };
-
-  const near = new ShapeMap(
-    macros.flatMap(({ placed, extent, jobs }) => {
-      const rects = [moveRects(Int32Array.from(extent), jobs[0].origin, 1)];
-      return placed.map(({ places, ...orientation }) => ({
-        ...{ rects, outlines: [], isFill: false, orientation, places },
-      }));
-    }),
-  );
-  const masksOf = (finder: MaskFinder, rule: LayerRule, origin: Point) => {
-    const { drawings, growX } = finder.find(rule);
-    return moveRects(rectsOf(drawings, growX), origin, -1);
-  };
-  const outside = new MaskFinder(gds, loose, standardCells, near);
-  for (const [key, rule] of rules) {
-    const rects = masksOf(outside, rule, origin);
-    for (let i = 0; i < rects.length; i += 4) {
-      const box = [...rects.subarray(i, i + 4)] as Box;
-      map.find(box, (copy) => {
-        if (!changed.has(copy) && isChangedBy(copy, key, box)) changed.add(copy);
-      });
-    }
-  }
-
-  // Macros next to each other can change each other, too. In most designs, many pairs of them are
-  // in the same position to each other, so that only few have to be looked at.
-  const finders = macros.map(
-    (macro) => new MaskFinder(gds, macro.loose, macro.standardCells, null),
-  );
-  const masks = new Map<string, Int32Array>();
-  const masksIn = (macro: number, { key, rule }: Target) => {
-    const name = `${macro}/${key}`;
-    const rects = masks.get(name) ?? masksOf(finders[macro], rule, macros[macro].jobs[0].origin);
-    masks.set(name, rects);
-    return rects;
-  };
-  const known = new Map<string, boolean>();
-  const isChangedByCopy = (copy: number, other: number) => {
-    const [own, next] = [copy, other].map((i) => {
-      const { copies } = macros[macroOf[i]];
-      return copies.subarray(placeOf[i], placeOf[i] + COPY_NUMBERS);
-    });
-    const pair = [
-      ...[macroOf[copy], own[2], macroOf[other], next[2], next[0] - own[0], next[1] - own[1]],
-    ].join();
-    let isChanged = known.get(pair);
-    if (isChanged === undefined) {
-      isChanged = targets[macroOf[copy]].some((target) => {
-        const rects = masksIn(macroOf[other], target);
-        for (let i = 0; i < rects.length; i += 4) {
-          const box = boxOfCopy(rects.subarray(i, i + 4), next, 0);
-          if (isChangedBy(copy, target.key, box)) return true;
-        }
-        return false;
-      });
-      known.set(pair, isChanged);
-    }
-    return isChanged;
-  };
-  const reach = Math.max(...[...rules.values()].map(({ growX = 0 }) => growX / gds.nmPerUnit));
-  for (let copy = 0; copy < macroOf.length; copy++) {
-    if (changed.has(copy) || targets[macroOf[copy]].length === 0) continue;
-    const [x0, y0, x1, y1] = boxes.subarray(copy * 4, copy * 4 + 4);
-    const isChanged = map.find(
-      [x0 - reach, y0 - reach, x1 + reach, y1 + reach],
-      (other) => other !== copy && isChangedByCopy(copy, other),
-    );
-    if (isChanged) changed.add(copy);
-  }
-  return changed;
+/** What is known about a macro. Positions count from the origin of its cell. */
+interface Known {
+  /** Around its own shapes. */
+  extent: Box;
+  targets: Target[];
+  finder: MaskFinder;
+  /** What it does to the shapes of others, by the key of the rule. */
+  masks: Map<string, Boxes>;
 }
 
-interface Point {
-  x: number;
-  y: number;
+interface Boxes {
+  rects: Int32Array;
+  map: BoxMap;
+}
+
+/**
+ * Finds copies of macros that have to look different from the others, because shapes outside of them
+ * cut their layers or keep more of them.
+ */
+export class ChangeFinder {
+  private readonly known: Known[] = [];
+  /** Whether a copy changes another one, by what they are and how they are placed to each other. */
+  private readonly pairs = new Map<string, boolean>();
+
+  constructor(private readonly gds: GdsFile) {}
+
+  /** Adds a macro. They have to come in the order of their index in the lists of copies. */
+  add({ jobs, extent, loose, standardCells }: CheckedMacro): void {
+    const { x, y } = jobs[0].origin;
+    this.known.push({
+      extent: [extent[0] + x, extent[1] + y, extent[2] + x, extent[3] + y],
+      targets: jobs.flatMap(targetsOf),
+      finder: new MaskFinder(this.gds, loose, standardCells, null),
+      masks: new Map(),
+    });
+  }
+
+  /**
+   * Returns the numbers of the copies in a block that something in it changes. What copies in the
+   * same group do to each other has to be known already.
+   */
+  find({ loose, standardCells, copies }: Block): Set<number> {
+    const { known } = this;
+    const changed = new Set<number>();
+    const boxes = new Int32Array(copies.count * 4);
+    const used = new Set<number>();
+    for (let copy = 0; copy < copies.count; copy++) {
+      const macro = copies.macroOf(copy);
+      used.add(macro);
+      boxes.set(boxOfCopy(known[macro].extent, copies.at(copy), 0), copy * 4);
+    }
+    const targets = [...used].flatMap((macro) => known[macro].targets);
+    const rules = new Map(targets.map(({ key, rule }) => [key, rule]));
+    if (rules.size === 0) return changed;
+
+    const map = new BoxMap(boxes);
+    const near = new ShapeMap([
+      {
+        ...{ rects: [boxes], outlines: [], isFill: false },
+        ...{ orientation: { mirrored: false, quarterTurns: 0 }, places: [new Int32Array(2)] },
+      },
+    ]);
+    const outside = new MaskFinder(this.gds, loose, standardCells, near);
+    for (const [key, rule] of rules) {
+      const { drawings, growX } = outside.find(rule);
+      const rects = rectsOf(drawings, growX);
+      for (let i = 0; i < rects.length; i += 4) {
+        const box = boxAt(rects, i);
+        map.find(box, (copy) => {
+          if (!changed.has(copy) && this.isChangedBy(copies, copy, key, box)) changed.add(copy);
+        });
+      }
+    }
+
+    // Masks can reach out of the shapes of their macro, so they have boxes of their own.
+    const reaches = [...rules].map(([key, rule]) => {
+      const around = new Map([...used].map((macro) => [macro, this.reachOf(macro, key, rule)]));
+      const own = new Int32Array(copies.count * 4);
+      for (let copy = 0; copy < copies.count; copy++) {
+        own.set(boxOfCopy(around.get(copies.macroOf(copy))!, copies.at(copy), 0), copy * 4);
+      }
+      return new BoxMap(own);
+    });
+    for (let copy = 0; copy < copies.count; copy++) {
+      if (changed.has(copy)) continue;
+      const group = copies.groupOf(copy);
+      const box = boxAt(boxes, copy * 4);
+      const isChanged = reaches.some((reach) =>
+        reach.find(
+          box,
+          (other) => copies.groupOf(other) !== group && this.isChangedByCopy(copies, copy, other),
+        ),
+      );
+      if (isChanged) changed.add(copy);
+    }
+    return changed;
+  }
+
+  private isChangedBy(copies: CopyList, copy: number, key: string, box: Box): boolean {
+    const inCopy = boxInCopy(box, copies.at(copy), 0);
+    return this.known[copies.macroOf(copy)].targets.some(
+      (target) => target.key === key && target.parts.hasAny(inCopy),
+    );
+  }
+
+  /**
+   * In most designs, many pairs of macros are in the same position to each other, so only few of them
+   * have to be looked at.
+   */
+  private isChangedByCopy(copies: CopyList, copy: number, other: number): boolean {
+    const [own, next] = [copies.at(copy), copies.at(other)];
+    const pair = [own[3], own[2], next[3], next[2], next[0] - own[0], next[1] - own[1]].join();
+    let isChanged = this.pairs.get(pair);
+    if (isChanged === undefined) {
+      const { extent, targets } = this.known[own[3]];
+      const inOther = boxInCopy(boxOfCopy(extent, own, 0), next, 0);
+      isChanged = targets.some(({ key, rule }) => {
+        const { rects, map } = this.masksOf(next[3], key, rule);
+        return map.find(inOther, (index) =>
+          this.isChangedBy(copies, copy, key, boxOfCopy(boxAt(rects, index * 4), next, 0)),
+        );
+      });
+      this.pairs.set(pair, isChanged);
+    }
+    return isChanged;
+  }
+
+  private masksOf(macro: number, key: string, rule: LayerRule): Boxes {
+    const { masks, finder } = this.known[macro];
+    let boxes = masks.get(key);
+    if (!boxes) {
+      const { drawings, growX } = finder.find(rule);
+      const rects = rectsOf(drawings, growX);
+      boxes = { rects, map: new BoxMap(rects) };
+      masks.set(key, boxes);
+    }
+    return boxes;
+  }
+
+  /** The box around what a macro does to the shapes of others. It is empty if that is nothing. */
+  private reachOf(macro: number, key: string, rule: LayerRule): Box {
+    const { rects } = this.masksOf(macro, key, rule);
+    const box: Box = rects.length > 0 ? boxAt(rects, 0) : [0, 0, 0, 0];
+    for (let i = 4; i < rects.length; i += 4) {
+      for (const k of [0, 1]) box[k] = Math.min(box[k], rects[i + k]);
+      for (const k of [2, 3]) box[k] = Math.max(box[k], rects[i + k]);
+    }
+    return box;
+  }
+}
+
+function boxAt(rects: Int32Array, i: number): Box {
+  return [rects[i], rects[i + 1], rects[i + 2], rects[i + 3]];
 }
 
 /** Finds what the rules of a layer have an effect on. */
-function targetsOf({ library, layer, drawings, keepInside, cutBy, origin }: LayerJob): Target[] {
+function targetsOf({ library, layer, drawings, keepInside, cutBy }: LayerJob): Target[] {
   const rules = library.tech.layers[layer];
   if (!keepInside && !cutBy) return [];
   const own = rectsOf(drawings);
@@ -140,7 +200,7 @@ function targetsOf({ library, layer, drawings, keepInside, cutBy, origin }: Laye
   );
   const targetFor = (rule: LayerRule, parts: Int32Array): Target => {
     const key = [...rule.gds, rule.growX ?? 0].join();
-    return { rule, key, parts: new BoxMap(moveRects(parts, origin, -1)) };
+    return { rule, key, parts: new BoxMap(parts) };
   };
   const targets: Target[] = [];
   // What is left of the shapes could be cut, and what was dropped could be kept.
@@ -153,11 +213,6 @@ function targetsOf({ library, layer, drawings, keepInside, cutBy, origin }: Laye
     targets.push(targetFor(rules.keepInside, joinLists(dropped.chunks())));
   }
   return targets;
-}
-
-/** Moves boxes by an offset, or back with the sign -1. */
-function moveRects(rects: Int32Array, { x, y }: Point, sign: 1 | -1): Int32Array {
-  return rects.map((v, i) => v + sign * (i % 2 === 0 ? x : y));
 }
 
 function joinLists(lists: Iterable<Int32Array>): Int32Array {

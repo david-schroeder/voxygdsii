@@ -341,69 +341,78 @@ test("opens designs with millions of shapes, which several workers read", async 
   expect((await settledCell(page)).area).toBeGreaterThan(10_000);
 });
 
-test("draws copies of a large cell like shapes of their own", async ({ page }) => {
-  await warmUpGpu(page);
-  await captureFrames(page);
-  await page.goto("/");
-  await expect(fact(page, "Standard cells")).toBeVisible();
-  // Wires of M4 with steps in their length, and plates of M3 and M5 that aren't symmetric.
-  const wires = Array.from({ length: 24 }, (_, i) =>
-    rect(40, 0, i * 192, 2000 + i * 90, i * 192 + 96),
-  );
-  const plates = [rect(30, 0, 0, 1500, 800), rect(50, 3000, 2500, 3600, 4500)];
-  const part = [...wires, ...plates];
-  const block = reference("part", 0, 0, { grid: [20, 20, 5000, 5000] });
-  const orientations = [false, true].flatMap((mirrored) =>
-    [0, 90, 180, 270].map((angle) => ({ mirrored, angle })),
-  );
-  /** Twelve blocks, with a wire over all of them. */
-  const design = (nameOf: (index: number) => string) => {
-    const names = Array.from({ length: 12 }, (_, i) => nameOf(i));
-    const top = names.map((name, i) => {
-      const place = [(i % 4) * 110_000, Math.floor(i / 4) * 110_000];
-      return reference(name, place[0], place[1], orientations[i % 8]);
-    });
-    const blocks = Object.fromEntries(names.map((name) => [name, [block]]));
-    const strap = rect(70, -110_000, 60_000, 440_000, 64_000);
-    return Buffer.from(gdsFile({ part, ...blocks, top: [...top, strap] }, 0.25));
-  };
-  const show = async (name: string, buffer: Buffer) => {
-    await page.getByLabel("GDSII file").setInputFiles({ name, mimeType: "", buffer });
-    await expect(page.getByLabel("Layout").locator("option:checked")).toHaveText(name);
-    await expect(fact(page, "Shapes outside cells")).toHaveText("124,801");
-    await settle(page);
-  };
-  const repeated = page.getByRole("term").filter({ hasText: "Repeated blocks" });
-  const look = async (name: string, buffer: Buffer) => {
-    await show(name, buffer);
-    const frames = [await page.evaluate(async () => [...(await window.readFrame()).data])];
-    await page.mouse.move(CENTER.x + 60, CENTER.y - 40);
-    // Both closer, where rays see the shapes, and far away, where they see the maps.
-    for (const distance of [-2500, 4500]) {
-      await page.mouse.wheel(0, distance);
+for (const isNested of [false, true]) {
+  const title = isNested ? "large cells inside of others" : "a large cell";
+  test(`draws copies of ${title} like shapes of their own`, async ({ page }) => {
+    await warmUpGpu(page);
+    await captureFrames(page);
+    await page.goto("/");
+    await expect(fact(page, "Standard cells")).toBeVisible();
+    // Wires of M4 with steps in their length, and plates of M3 and M5 that aren't symmetric.
+    const wires = Array.from({ length: 24 }, (_, i) =>
+      rect(40, 0, i * 192, 2000 + i * 90, i * 192 + 96),
+    );
+    const plates = [rect(30, 0, 0, 1500, 800), rect(50, 3000, 2500, 3600, 4500)];
+    const part = [...wires, ...plates];
+    const block = [reference("part", 0, 0, { grid: [20, 20, 5000, 5000] })];
+    const dot = [rect(60, 0, 0, 500, 256)];
+    const dots = reference("dot", 0, 0, { grid: [100, 100, 1000, 1000] });
+    const orientations = [false, true].flatMap((mirrored) =>
+      [0, 90, 180, 270].map((angle) => ({ mirrored, angle })),
+    );
+    /**
+     * Twelve blocks, with a wire over some of them. If `isNested`, there are twelve more that are in
+     * other cells, which also have dots of M6. Without `isRepeated`, all have names of their own.
+     */
+    const design = (isRepeated: boolean) => {
+      const columns = isNested ? 8 : 4;
+      const cells: Record<string, number[][]> = { part, dot };
+      const top = Array.from({ length: isNested ? 24 : 12 }, (_, i) => {
+        const [inner, outer] = ["block", "bank"].map((name) => (isRepeated ? name : name + i));
+        cells[inner] = block;
+        // A quarter turn inside of cells that are turned themselves.
+        if (i >= 12) cells[outer] = [reference(inner, 100_000, 0, { angle: 90 }), dots];
+        const place = [(i % columns) * 110_000, Math.floor(i / columns) * 110_000];
+        return reference(i < 12 ? inner : outer, place[0], place[1], orientations[i % 8]);
+      });
+      const strap = rect(70, -110_000, 60_000, 440_000, 64_000);
+      return Buffer.from(gdsFile({ ...cells, top: [...top, strap] }, 0.25));
+    };
+    const show = async (name: string, buffer: Buffer) => {
+      await page.getByLabel("GDSII file").setInputFiles({ name, mimeType: "", buffer });
+      await expect(page.getByLabel("Layout").locator("option:checked")).toHaveText(name);
+      const count = isNested ? "369,601" : "124,801";
+      await expect(fact(page, "Shapes outside cells")).toHaveText(count);
       await settle(page);
-      frames.push(await page.evaluate(async () => [...(await window.readFrame()).data]));
+    };
+    const repeated = page.getByRole("term").filter({ hasText: "Repeated blocks" });
+    const look = async (name: string, buffer: Buffer) => {
+      await show(name, buffer);
+      const frames = [await page.evaluate(async () => [...(await window.readFrame()).data])];
+      await page.mouse.move(CENTER.x + 60, CENTER.y - 40);
+      // Both closer, where rays see the shapes, and far away, where they see the maps.
+      for (const distance of [-2500, 4500]) {
+        await page.mouse.wheel(0, distance);
+        await settle(page);
+        frames.push(await page.evaluate(async () => [...(await window.readFrame()).data]));
+      }
+      return frames;
+    };
+    // With names of their own, the blocks aren't copies of each other.
+    const apart = await look("apart.gds", design(false));
+    await expect(repeated).toHaveCount(0);
+    const copies = await look("copies.gds", design(true));
+    await expect(fact(page, "Repeated blocks")).toHaveText(
+      isNested ? "36 copies of 2" : "12 copies of 1",
+    );
+    for (const [i, frame] of copies.entries()) {
+      const off = frame.filter((value, at) => Math.abs(value - apart[i][at]) > 8).length;
+      const drawn = frame.filter((value, at) => Math.abs(value - frame[at % 4]) > 20).length;
+      expect(drawn / frame.length).toBeGreaterThan(0.02);
+      expect(off / frame.length).toBeLessThan(0.001);
     }
-    return frames;
-  };
-  // With names of their own, the blocks aren't copies of each other.
-  const apart = await look(
-    "apart.gds",
-    design((i) => `block${i}`),
-  );
-  await expect(repeated).toHaveCount(0);
-  const copies = await look(
-    "copies.gds",
-    design(() => "block"),
-  );
-  await expect(fact(page, "Repeated blocks")).toHaveText("12 copies of 1");
-  for (const [i, frame] of copies.entries()) {
-    const off = frame.filter((value, at) => Math.abs(value - apart[i][at]) > 8).length;
-    const drawn = frame.filter((value, at) => Math.abs(value - frame[at % 4]) > 20).length;
-    expect(drawn / frame.length).toBeGreaterThan(0.02);
-    expect(off / frame.length).toBeLessThan(0.001);
-  }
-});
+  });
+}
 
 test("loads the shapes of a large design only where the camera is close", async ({ page }) => {
   await warmUpGpu(page);

@@ -31,9 +31,9 @@ To launch the app and look at it, use the `run-viewer` skill.
   - `drawings.ts` has helpers for what a cell draws at all its places.
   - `masks.ts` finds what keeps or cuts a layer outside the standard cells, like gates cut S/D epi.
     `clip-layer.ts` applies that before the layer is packed.
-  - `macros.ts` chooses large cells that repeat, like SRAMs, and finds their copies.
-    `changed-copies.ts` finds copies that look different, because something outside cuts them.
-    `box-map.ts` finds boxes by where they are.
+  - `macros.ts` chooses large cells that repeat, like SRAMs, and finds their copies. `copy-list.ts`
+    lists the copies in a design or in another macro. `changed-copies.ts` finds copies that look
+    different, because something outside cuts them. `box-map.ts` finds boxes by where they are.
   - `layout.ts` packs placed cells, in any order. It also makes rows of random cells.
   - `loose-layers.ts` cuts wires and boxes into square tiles, and packs them into batches for the GPU.
   - `cell-cover.ts` finds shapes that cells hide, like the lowest power rails.
@@ -83,8 +83,11 @@ To launch the app and look at it, use the `run-viewer` skill.
   costs time, even an empty one.
 - **Large cells that repeat are macros, and stored once.** `chooseMacros` picks those that save the
   most shapes, at any level of the file. A macro is like a small design with its own corner, tiles and
-  tracks. There is only one level: everything in it is flattened, also cells that are macros elsewhere.
-  Its standard cells are in the rows of the design.
+  tracks. Its standard cells are in the rows of the design.
+- **Macros can be inside of others, but only while loading.** A macro has the shapes that aren't in
+  macros inside of it, and the design lists the copies at any depth. So the GPU knows nothing about
+  levels: a ray that hits a block with SRAMs finds the block and the SRAM as two copies in one list.
+  `sortDesign` goes from the inner macros to the outer ones, and then to the design.
 - **Rays search the design first, and then the copies that they hit.** `intersectOutside` finds those in
   a grid of squares, turns the ray instead of the shapes, and searches the macro's tiles with the same
   code. `Frame` has which tiles that are. Positions stay exact, because copies are moved and turned as
@@ -92,7 +95,8 @@ To launch the app and look at it, use the `run-viewer` skill.
   everything up to a third slower.
 - **Layouts without macros have pipelines without them** (`HAS_MACROS`), so that they cost nothing.
 - **Copies that differ are stored flat.** Where a mask from outside, or from another macro, changes a
-  copy, `findChangedCopies` takes that copy out of the macro.
+  copy, `ChangeFinder` finds it, and `takeChanged` makes it a part of the block that the mask is in. In
+  a macro, that happens once for all of its copies.
 - **Images are the same with and without macros.** To check that, compare a design with one where every
   copy has a cell with a name of its own. Rays that just touch an edge can differ, in a few pixels per
   million. So can the shapes that cells hide: a macro only drops those that all copies hide.
@@ -154,7 +158,8 @@ To launch the app and look at it, use the `run-viewer` skill.
   the maps of all layers, and the GPU those of the visible ones.
 - **Coverage is exact.** `measure` counts overlapping shapes once. SRAM cells overlap a lot, and
   counting them twice changes their colors. Only where a macro overlaps something outside of it, that
-  counts twice, because `MacroStamps` adds up the shares of each.
+  counts twice, because `MacroStamps` adds up the shares of each. This is also so inside of another
+  macro. SG13G2's SRAMs have a few such places on Metal3.
 - **Compare columns with the real shapes after changing either.** Average many rays per pixel with
   and without columns. From above, the colors should match within about 4 of 255 at any angle. The
   same goes for maps.

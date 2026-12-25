@@ -45,7 +45,18 @@ describe("chooseMacros", () => {
     const plates = reference("bit", 0, 30_000, { grid: [200, 100, 200, 200] });
     const other = { ...one, big: [copies("sram", 1), plates] };
     const top = [copies("big", 12), copies("block", 12, 90_000)];
-    expect(choose({ ...other, top })).toEqual(["big", "block"]);
+    expect(choose({ ...other, top })).toEqual(["block", "big"]);
+  });
+
+  test("drops a macro if those inside of it leave too little", () => {
+    const plates = (rows: number) => reference("bit", 0, 30_000, { grid: [100, rows, 200, 200] });
+    const chooseFrom = (rows: number) => {
+      const outer = [reference("block", 0, 0), plates(rows)];
+      return choose({ block, outer, top: [copies("outer", 12), copies("block", 10, 90_000)] });
+    };
+    // The outer cell saves the most at first, and then the block in it does as well.
+    expect(chooseFrom(100)).toEqual(["block", "outer"]);
+    expect(chooseFrom(95)).toEqual(["block"]);
   });
 
   test("leaves out what isn't worth it", () => {

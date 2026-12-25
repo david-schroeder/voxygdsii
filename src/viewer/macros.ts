@@ -8,6 +8,9 @@ import { TILE_SIZE, type Extent, type LayerGrid, type TileArea } from "./loose-l
 /**
  * A large cell that a design places several times, like an SRAM. Its shapes are stored once, in
  * tiles of its own. Positions in it count from its own corner, which is to the lower left of all.
+ *
+ * What it has inside can be macros, too. It doesn't have the shapes of those, and doesn't know about
+ * them: the design lists all copies of each macro, wherever they are.
  */
 export interface Macro {
   /** Its name in the file. */
@@ -45,10 +48,9 @@ export function unpackOrientation(bits: number): Orientation {
 }
 
 /**
- * Chooses the cells to store as macros: those that save the most shapes, at whichever level of the
- * file they are. There is only one level of macros: a cell with a macro in it can't be another one,
- * and what a macro has inside is flattened, even if that is a macro somewhere else. `isClosed`
- * returns true for standard cells, and `keys` are the layers that count.
+ * Chooses the cells to store as macros: those that save the most shapes, at any level of the file. A
+ * macro can be inside another one, which then only has what is left. `isClosed` returns true for
+ * standard cells, and `keys` are the layers that count. Macros come after those inside of them.
  */
 export function chooseMacros(
   gds: GdsFile,
@@ -56,73 +58,93 @@ export function chooseMacros(
   isClosed: (name: string) => boolean,
   keys: ReadonlySet<number>,
 ): string[] {
-  const { cells, names } = gds;
-  const sizes = new Map<string, number>();
-  /** Outer cells come after those inside them. */
-  const order: string[] = [];
-  // Counts what a cell draws outside the standard cells, with the cells in it.
-  const sizeOf = (name: string): number => {
-    const known = sizes.get(name);
-    if (known !== undefined) return known;
-    sizes.set(name, 0);
-    const cell = cells.get(name);
-    if (!cell || isClosed(name)) return 0;
-    let size = 0;
-    for (const [key, { count }] of cell.shapes) if (keys.has(key)) size += count;
-    for (const [inner, copies] of copiesIn(cell)) size += copies * sizeOf(names[inner]);
-    sizes.set(name, size);
-    order.push(name);
-    return size;
+  /** What is in each cell. Outer cells come after those inside them. */
+  const contents = new Map<string, { count: number; inside: [name: string, copies: number][] }>();
+  const started = new Set<string>();
+  const visit = (name: string) => {
+    const cell = gds.cells.get(name);
+    if (started.has(name) || !cell || isClosed(name)) return;
+    started.add(name);
+    const inside = [...copiesIn(cell)].map(([i, n]): [string, number] => [gds.names[i], n]);
+    for (const [inner] of inside) visit(inner);
+    let count = 0;
+    for (const [key, shapes] of cell.shapes) if (keys.has(key)) count += shapes.count;
+    contents.set(name, { count, inside });
   };
-  sizeOf(top);
+  visit(top);
 
   const chosen = new Set<string>();
-  /** Cells that have a chosen one inside, and all that can't be chosen. */
-  const outer = new Set<string>();
   const excluded = new Set([top]);
-  const isNarrow = (name: string) => {
-    const drawings = placeCells(gds, name, isClosed).placed.flatMap(({ cell, places, ...rest }) =>
-      [...(cell?.shapes ?? [])]
-        .filter(([key]) => keys.has(key) && !isClosed(rest.name))
-        .map(([, { rects, outlines }]) => ({
-          ...{ rects: [...rects.chunks()], outlines: [...outlines.chunks()] },
-          ...{ isFill: false, orientation: rest, places },
-        })),
-    );
-    const [x0, y0, x1, y1] = extentOfAll(drawings);
-    return Math.min(x1 - x0, y1 - y0) < LEAST_SIZE;
-  };
   for (;;) {
-    // Counts copies that aren't inside of a chosen cell.
-    const counts = new Map([[top, 1]]);
-    for (const name of order.toReversed()) {
-      const count = counts.get(name);
-      if (!count || chosen.has(name)) continue;
-      for (const [inner, copies] of copiesIn(cells.get(name)!)) {
-        counts.set(names[inner], (counts.get(names[inner]) ?? 0) + count * copies);
-      }
-    }
-    let best = { name: "", saved: LEAST_SAVED };
-    for (const name of order) {
+    const { sizes, copies } = countStored(contents, top, chosen);
+    // How many shapes there are less because a cell is a macro, or would be if it was one.
+    const savedBy = (name: string) => {
       const size = sizes.get(name)!;
-      if (size < LEAST_SHAPES || chosen.has(name) || excluded.has(name)) continue;
-      const saved = ((counts.get(name) ?? 0) - 1) * size;
-      if (saved >= best.saved) best = { name, saved };
-    }
-    if (!best.name) return [...chosen];
-    if (isNarrow(best.name)) {
-      excluded.add(best.name);
+      return size < LEAST_SHAPES ? 0 : ((copies.get(name) ?? 0) - 1) * size;
+    };
+    // Other macros inside of it can leave too little in one.
+    const useless = [...chosen].find((name) => savedBy(name) < LEAST_SAVED);
+    if (useless !== undefined) {
+      chosen.delete(useless);
+      excluded.add(useless);
       continue;
     }
-    chosen.add(best.name);
-    for (const name of order) {
-      const inside = [...copiesIn(cells.get(name)!).keys()].map((inner) => names[inner]);
-      if (inside.some((inner) => chosen.has(inner) || outer.has(inner))) {
-        outer.add(name);
-        excluded.add(name);
-      }
+    let best = { name: "", saved: LEAST_SAVED };
+    for (const name of contents.keys()) {
+      if (chosen.has(name) || excluded.has(name)) continue;
+      const saved = savedBy(name);
+      if (saved >= best.saved) best = { name, saved };
     }
+    if (!best.name) return [...contents.keys()].filter((name) => chosen.has(name));
+    const isClosedOrChosen = (name: string) => isClosed(name) || chosen.has(name);
+    if (isNarrow(gds, best.name, isClosedOrChosen, keys)) excluded.add(best.name);
+    else chosen.add(best.name);
   }
+}
+
+/**
+ * Counts how many shapes each cell has, without those in macros inside of it, and how often it would
+ * be stored if it wasn't a macro.
+ */
+function countStored(
+  contents: Map<string, { count: number; inside: [name: string, copies: number][] }>,
+  top: string,
+  macros: ReadonlySet<string>,
+): { sizes: Map<string, number>; copies: Map<string, number> } {
+  const sizes = new Map<string, number>();
+  for (const [name, { count, inside }] of contents) {
+    const inner = inside.map(([other, n]) => (macros.has(other) ? 0 : n * (sizes.get(other) ?? 0)));
+    sizes.set(
+      name,
+      inner.reduce((sum, size) => sum + size, count),
+    );
+  }
+  const copies = new Map([[top, 1]]);
+  for (const [name, { inside }] of [...contents].reverse()) {
+    const stored = macros.has(name) ? 1 : (copies.get(name) ?? 0);
+    for (const [other, n] of inside) copies.set(other, (copies.get(other) ?? 0) + stored * n);
+  }
+  return { sizes, copies };
+}
+
+/** Whether everything that a cell draws is on a strip that is narrower than LEAST_SIZE. */
+function isNarrow(
+  gds: GdsFile,
+  top: string,
+  isClosed: (name: string) => boolean,
+  keys: ReadonlySet<number>,
+): boolean {
+  const { placed } = placeCells(gds, top, (name) => name !== top && isClosed(name));
+  const drawings = placed.flatMap(({ name, cell, places, ...orientation }) =>
+    [...(cell?.shapes ?? [])]
+      .filter(([key]) => keys.has(key) && (name === top || !isClosed(name)))
+      .map(([, { rects, outlines }]) => ({
+        ...{ rects: [...rects.chunks()], outlines: [...outlines.chunks()] },
+        ...{ isFill: false, orientation, places },
+      })),
+  );
+  const [x0, y0, x1, y1] = extentOfAll(drawings);
+  return Math.min(x1 - x0, y1 - y0) < LEAST_SIZE;
 }
 
 /** The box around a macro's box at one of its copies, from the corner of the first site. */

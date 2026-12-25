@@ -168,7 +168,7 @@ export function topCells({ cells, names }: GdsFile): string[] {
 }
 
 /** The orientation of a cell inside another one that is turned itself. */
-function combine(outer: Orientation, inner: Orientation): Orientation {
+export function combine(outer: Orientation, inner: Orientation): Orientation {
   // Turning before mirroring is the same as turning the other way after it.
   const turns = outer.mirrored ? -inner.quarterTurns : inner.quarterTurns;
   return {
