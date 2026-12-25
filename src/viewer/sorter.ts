@@ -65,6 +65,8 @@ export interface SortedBatch {
   onGpu: SortedShapes<GPUBuffer>;
   /** As in `ShapeBatch`. */
   tiles: GPUBuffer;
+  /** The buffer with the tiles can be larger than that. */
+  tileCount: number;
   inPage: SortedShapes<Uint32Array>;
   /** Frees the GPU's lists. */
   free: () => void;
@@ -195,7 +197,7 @@ export class Sorter {
       },
     };
     job.dispose();
-    return { onGpu, tiles: forTiles, inPage, free };
+    return { onGpu, tiles: forTiles, tileCount, inPage, free };
   }
 
   /** Sorts shapes by track and start, merges those that touch, and marks them on the maps. */

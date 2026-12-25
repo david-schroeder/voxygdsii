@@ -84,6 +84,8 @@ To launch the app and look at it, use the `run-viewer` skill.
   buffers for all shapes of a design.
 - **The GPU sorts one batch at a time**, because that takes several times the memory of its shapes.
   Every tile is in one batch per layer. Its map is drawn right after sorting it.
+- **Buffers can be larger than what is in them,** because bindings have a smallest size. Don't take the
+  number of tiles or shapes from it.
 - **Wires are (start, end) pairs** within a tile, sorted along their track, and they never overlap.
   `intersectTrack` finds them by binary search. Vias are short wires on the tracks of the metal above.
   A track on the edge between two tiles is in both.

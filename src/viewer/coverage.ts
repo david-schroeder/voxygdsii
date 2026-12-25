@@ -203,7 +203,7 @@ export class CoverageMapper {
     );
     const blocks = 2 ** (TILE_BITS - plan.squareBits) / BLOCK;
     const groups = Math.ceil(blocks / WORKGROUP_BLOCKS);
-    pass.dispatchWorkgroups(groups, groups, shapes.tiles.size / 8);
+    pass.dispatchWorkgroups(groups, groups, shapes.tileCount);
     pass.end();
     device.queue.submit([encoder.finish()]);
     // Work that was submitted still finishes.
