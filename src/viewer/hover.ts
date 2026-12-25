@@ -65,16 +65,18 @@ export class Hover {
   };
 
   private readonly press = (event: KeyboardEvent): void => {
-    const { key, type, ctrlKey, altKey } = event;
-    if (key !== "Control" && key !== "Alt") return;
+    const { key, code, type, ctrlKey, altKey } = event;
+    // On Linux, Alt is called Meta if Shift was pressed before.
+    const isAlt = key === "Alt" || (key === "Meta" && code.startsWith("Alt"));
+    if (key !== "Control" && !isAlt) return;
     // Otherwise, releasing Alt opens the browser's menu.
-    if (key === "Alt" && this.place) event.preventDefault();
+    if (isAlt && this.place) event.preventDefault();
     // Browsers don't agree on whether the other two include the key itself.
     const isDown = type === "keydown";
     this.take(
       targetOf({
         ctrlKey: key === "Control" ? isDown : ctrlKey,
-        altKey: key === "Alt" ? isDown : altKey,
+        altKey: isAlt ? isDown : altKey,
       }),
     );
   };

@@ -13,10 +13,10 @@ export interface HighlightedShape {
   top: number;
 }
 
-/** Bytes per line or face: two points in halves of a grid unit, and two heights. */
-const PART_BYTES = 24;
+/** Bytes per line or face: two points in halves of a grid unit, two heights, and the layer. */
+const PART_BYTES = 28;
 
-/** Draws a shape over the image, with lines around it. It costs nothing while there is none. */
+/** Draws shapes over the image, with lines around them. It costs nothing while there are none. */
 export class Highlight {
   /** For the faces, the seams and the lines. */
   private readonly pipelines: LatePipelines;
@@ -25,7 +25,6 @@ export class Highlight {
   private group: GPUBindGroup | null = null;
   /** The faces come first, and then the edges. */
   private parts: { buffer: GPUBuffer; faceCount: number; edgeCount: number } | null = null;
-  private layer = 0;
 
   constructor(
     private readonly device: GPUDevice,
@@ -57,6 +56,7 @@ export class Highlight {
                 { shaderLocation: 0, offset: 0, format: "sint32x2" },
                 { shaderLocation: 1, offset: 8, format: "sint32x2" },
                 { shaderLocation: 2, offset: 16, format: "float32x2" },
+                { shaderLocation: 3, offset: 24, format: "uint32" },
               ],
             },
           ],
@@ -86,33 +86,23 @@ export class Highlight {
     return this.pipelines.prepare();
   }
 
-  /** Chooses the shape, or none. */
-  set(shape: HighlightedShape | null): void {
+  /** Chooses the shapes, or none. */
+  set(shapes: HighlightedShape[]): void {
     this.parts?.buffer.destroy();
     this.parts = null;
-    if (!shape) return;
-    const { boxes, bottom, top, layer } = shape;
-    const { edges, corners } = outlineOf(boxes);
-    const faces = [
-      ...boxes.flatMap((box) => [
-        [...box, bottom, bottom],
-        [...box, top, top],
-      ]),
-      ...edges.map((edge) => [...edge, bottom, top]),
-    ];
-    const lines = [
-      ...edges.flatMap((edge) => [
-        [...edge, bottom, bottom],
-        [...edge, top, top],
-      ]),
-      ...corners.map(([x, y]) => [x, y, x, y, bottom, top]),
+    if (shapes.length === 0) return;
+    const parts = shapes.map(partsOf);
+    const [faces, lines] = [
+      parts.flatMap(({ faces }) => faces),
+      parts.flatMap(({ lines }) => lines),
     ];
     const data = new Int32Array(((faces.length + lines.length) * PART_BYTES) / 4);
     const heights = new Float32Array(data.buffer);
     [...faces, ...lines].forEach((numbers, i) => {
       const at = (i * PART_BYTES) / 4;
       for (let k = 0; k < 4; k++) data[at + k] = Math.round(numbers[k] * 2);
-      heights.set(numbers.slice(4), at + 4);
+      heights.set(numbers.slice(4, 6), at + 4);
+      data[at + 6] = numbers[6];
     });
     const buffer = this.device.createBuffer({
       ...{ label: "highlight", size: data.byteLength },
@@ -120,7 +110,6 @@ export class Highlight {
     });
     this.device.queue.writeBuffer(buffer, 0, data);
     this.parts = { buffer, faceCount: faces.length, edgeCount: lines.length };
-    this.layer = layer;
   }
 
   /** Takes the images with what rays have hit, whenever there are new ones. */
@@ -133,7 +122,7 @@ export class Highlight {
   }
 
   /**
-   * Draws the shape over an image with this size in pixels. `image` is the index of what the rays have
+   * Draws the shapes over an image with this size in pixels. `image` is the index of what the rays have
    * hit, and `scale` tells how many pixels there are per CSS pixel.
    */
   draw(
@@ -145,11 +134,7 @@ export class Highlight {
   ): void {
     const { parts, group } = this;
     if (!parts || !group) return;
-    this.device.queue.writeBuffer(
-      this.view,
-      0,
-      viewData(eye, size, { scale, layer: this.layer, image }),
-    );
+    this.device.queue.writeBuffer(this.view, 0, viewData(eye, size, { scale, image }));
     pass.setBindGroup(0, group);
     pass.setVertexBuffer(0, parts.buffer);
     const [faces, ...edges] = this.pipelines.all;
@@ -160,4 +145,24 @@ export class Highlight {
       pass.draw(4, parts.edgeCount, 0, parts.faceCount);
     }
   }
+}
+
+/** The faces and edges of a shape: two points, their heights, and the layer. */
+function partsOf({ boxes, bottom, top, layer }: HighlightedShape) {
+  const { edges, corners } = outlineOf(boxes);
+  const faces = [
+    ...boxes.flatMap((box) => [
+      [...box, bottom, bottom, layer],
+      [...box, top, top, layer],
+    ]),
+    ...edges.map((edge) => [...edge, bottom, top, layer]),
+  ];
+  const lines = [
+    ...edges.flatMap((edge) => [
+      [...edge, bottom, bottom, layer],
+      [...edge, top, top, layer],
+    ]),
+    ...corners.map(([x, y]) => [x, y, x, y, bottom, top, layer]),
+  ];
+  return { faces, lines };
 }

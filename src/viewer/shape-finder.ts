@@ -101,9 +101,9 @@ export class ShapeFinder {
     return this.inCells.markRails();
   }
 
-  /** What rays need to know about a net from `FoundNet.number`. */
-  marksOf(net: number): NetMarks | null {
-    return this.nets.large?.marksOf(net) ?? null;
+  /** What rays need to know about nets from `FoundNet.number`. Null if there are none. */
+  marksOf(nets: number[]): NetMarks | null {
+    return (nets.length > 0 && this.nets.large?.marksOf(nets)) || null;
   }
 
   /** Describes a shape again, once names or large nets are known. */
@@ -281,10 +281,19 @@ export function groupOf({ layer, boxes, net, wholeCell }: FoundShape): Map<numbe
 
 /** Whether the same is highlighted with both shapes. */
 export function isSameGroup(a: FoundShape, b: FoundShape): boolean {
+  if (a === b) return true;
   if (a.wholeCell || b.wholeCell) return a.wholeCell?.index === b.wholeCell?.index;
   if (a.net?.number || b.net?.number) return a.net?.number === b.net?.number;
-  if (a.net?.size === "whole") return a.net === b.net;
+  if (a.net?.size === "whole" && b.net?.size === "whole") return isSameNet(a.net, b.net);
   return a.layer === b.layer && a.net?.size === b.net?.size && `${a.boxes}` === `${b.boxes}`;
+}
+
+/** Whether two nets that were followed to their ends are the same, even if that started elsewhere. */
+function isSameNet(a: FoundNet, b: FoundNet): boolean {
+  if (a === b) return true;
+  // Shapes that overlap on the same layer are always connected.
+  const [[layer, [box]]] = b.boxes;
+  return a.boxes.get(layer)?.some((own) => overlaps(own, box)) ?? false;
 }
 
 /** Where a line enters and leaves a box. It misses the box if the first is larger. */

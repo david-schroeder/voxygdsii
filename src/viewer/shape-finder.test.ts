@@ -365,9 +365,11 @@ describe("names", () => {
 
   test("tells what is highlighted together", () => {
     const [a, b] = [at(1000, 180)!, at(1000, 324)!];
-    expect(isSameGroup(a, at(3000, 180)!)).toBe(false);
-    expect(isSameGroup(at(1000, 180)!, at(3000, 180)!)).toBe(true);
     expect(isSameGroup(a, b)).toBe(false);
+    // The latest net was another one, so this one is searched again, from another place.
+    const again = at(3500, 180)!;
+    expect(again.net).not.toBe(a.net);
+    expect(isSameGroup(a, again)).toBe(true);
     // The via and the metal above it are on the same net.
     const wire = at(136, 1000, hide("M7"))!;
     expect(wire.layer).toBe(layerOf("M3"));

@@ -15,7 +15,6 @@ import {
   type OnProgress,
   type PartialDesign,
 } from "./load-design";
-import type { NetMarks } from "./large-nets";
 import { loadCellLibrary } from "./load-library";
 import { pageMemoryInUse, pageMemoryOf, type GpuMemory, type PageMemory } from "./memory";
 import { Previews } from "./previews";
@@ -169,14 +168,25 @@ export class Viewport {
   /** Finds the shapes of the layout that is shown. */
   private finder: ShapeFinder | null = null;
   /** The shape that was clicked last. */
-  private selection: FoundShape | null = null;
+  /** The latest one is last. No two of them have the same net or cell. */
+  private selection: readonly FoundShape[] = [];
   private readonly selectionListeners = new Set<() => void>();
   /** What a click would select now, while a key for that is held down. */
   private hovered: FoundShape | null = null;
+  /** What a click has just removed from the selection, while the mouse still points at it. */
+  private removed: FoundShape | null = null;
   /** Whether the camera has moved since that was found. */
   private isHoverOld = false;
-  /** The shape whose net or cell is highlighted, and which layers were hidden then. */
-  private lit: { shape: FoundShape; hidden: ReadonlySet<number> } | null = null;
+  /** The shapes whose nets or cells are highlighted, and which layers were hidden then. */
+  private lit: { shapes: readonly FoundShape[]; hidden: ReadonlySet<number> } = {
+    shapes: [],
+    hidden: NONE,
+  };
+  /** The large nets among them that rays highlight, or will once there are maps of them. */
+  private litNets: { numbers: number[]; hidden: ReadonlySet<number> } = {
+    numbers: [],
+    hidden: NONE,
+  };
   private largeNetTimer: ReturnType<typeof setTimeout> | undefined;
   /** Creates a viewport that fills `container`. It stays empty until `show` is called. */
   static async create(
@@ -225,7 +235,7 @@ export class Viewport {
     this.controls.addEventListener("change", this.requestFrame);
     this.zoom = new SmoothZoom(container, this.canvas, this.requestFrame);
     this.hover = new Hover(this.canvas, this.findHovered);
-    this.clicks = new Clicks(this.canvas, (aim) => this.select(this.findAt(aim)));
+    this.clicks = new Clicks(this.canvas, this.selectAt);
     window.addEventListener("keydown", this.onKeyDown);
 
     this.stats = this.collectStats();
@@ -246,19 +256,19 @@ export class Viewport {
     return () => this.listeners.delete(listener);
   };
 
-  /** What is selected. The same object until something else is. */
-  readonly getSelection = (): FoundShape | null => this.selection;
+  /** What is selected, with the latest one last. The same list until something else is. */
+  readonly getSelection = (): readonly FoundShape[] => this.selection;
 
-  /** Calls `listener` when another shape is selected, or none. Returns a function that ends this. */
+  /** Calls `listener` when something else is selected, or nothing. Returns a function that ends this. */
   readonly onSelection = (listener: () => void): (() => void) => {
     this.selectionListeners.add(listener);
     return () => this.selectionListeners.delete(listener);
   };
 
-  /** Highlights a shape with its net or cell, or none. */
-  select(shape: FoundShape | null): void {
-    if (this.stopped || (!shape && !this.selection)) return;
-    this.selection = shape;
+  /** Highlights shapes with their nets or cells instead of those before. Without any, nothing is. */
+  select(shapes: readonly FoundShape[]): void {
+    if (this.stopped || (shapes.length === 0 && this.selection.length === 0)) return;
+    this.selection = shapes;
     this.highlight();
     this.outline();
     this.selectionListeners.forEach((listener) => listener());
@@ -319,7 +329,8 @@ export class Viewport {
     const isNew = this.shownRequest !== request;
     if (isNew) {
       this.hovered = null;
-      this.select(null);
+      this.removed = null;
+      this.select([]);
       this.highlight();
       this.finder = null;
     }
@@ -398,7 +409,8 @@ export class Viewport {
     this.raytracer.hide(hidden);
     // A cell is still there without the shape that was clicked.
     const { selection } = this;
-    if (selection && !selection.wholeCell && hidden.has(selection.layer)) this.select(null);
+    const left = selection.filter(({ wholeCell, layer }) => wholeCell || !hidden.has(layer));
+    if (left.length < selection.length) this.select(left);
     this.highlight();
     this.outline();
     this.updateStats();
@@ -536,15 +548,33 @@ export class Viewport {
   /** Now there can be more to tell and to highlight. */
   private updateFound(finder: ShapeFinder, isNew: "names" | "nets"): void {
     if (this.hovered) this.hovered = finder.update(this.hovered, isNew);
-    if (this.selection) this.select(finder.update(this.selection, isNew));
-    else this.highlight();
+    if (this.selection.length === 0) return this.highlight();
+    const updated = this.selection.map((shape) => finder.update(shape, isNew));
+    // Several shapes can turn out to be on the same large net.
+    this.select(
+      updated.filter((shape, i) => !updated.slice(0, i).some((other) => isSameGroup(shape, other))),
+    );
   }
 
+  /** Selects what the user sees there. Or adds it to the selection, or removes it if it was selected. */
+  private readonly selectAt = (aim: Aim, isMore: boolean): void => {
+    const found = this.findAt(aim);
+    if (!isMore) return this.select(found ? [found] : []);
+    if (!found) return;
+    const others = this.selection.filter((shape) => !isSameGroup(shape, found));
+    if (others.length === this.selection.length) return this.select([...others, found]);
+    // It would still be highlighted otherwise, as if nothing had happened.
+    this.removed = found;
+    this.hovered = null;
+    this.select(others);
+  };
   /** Highlights what the mouse points at, if a key for that is held down. */
   private readonly findHovered = (): void => {
-    const { hover, hovered } = this;
+    const { hover, hovered, removed } = this;
     if (this.stopped || hover.isPressed) return;
-    const found = hover.aim && this.findAt(hover.aim);
+    let found = hover.aim && this.findAt(hover.aim);
+    if (found && removed && isSameGroup(found, removed)) found = null;
+    else this.removed = null;
     if (found && hovered ? isSameGroup(found, hovered) : found === hovered) return;
     this.hovered = found;
     this.highlight();
@@ -571,42 +601,63 @@ export class Viewport {
     return finder.findOn(line, this.hiddenOf(pdk), target);
   }
 
-  /** Outlines the shape that is selected, but not while the mouse points at another net or cell. */
+  /** Outlines the shapes that are selected. */
   private outline(): void {
     const { selection, lit } = this;
-    const isLit = selection && lit && isSameGroup(selection, lit.shape);
-    this.raytracer.outline(isLit && !lit.hidden.has(selection.layer) ? selection : null);
+    this.raytracer.outline(selection.filter(({ layer }) => !lit.hidden.has(layer)));
   }
   /**
-   * Highlights the net or cell that a click would select, or else the one that is selected. Does nothing
-   * if it already is.
+   * Highlights the nets and cells that are selected, and the one that a click would select. Does nothing
+   * if they already are.
    */
   private highlight(): void {
-    const { pdk, lit } = this;
-    const shape = this.hovered ?? this.selection;
+    const { pdk, selection, hovered, lit } = this;
+    const isMore = hovered && !selection.some((shape) => isSameGroup(shape, hovered));
+    const shapes = isMore ? [...selection, hovered] : selection;
     const hidden = pdk ? this.hiddenOf(pdk) : NONE;
-    if (shape && lit ? lit.hidden === hidden && isSameGroup(shape, lit.shape) : shape === lit) {
-      return;
-    }
-    this.lit = shape && { shape, hidden };
-    if (this.selection) this.outline();
+    const isSame =
+      shapes.length === lit.shapes.length &&
+      shapes.every((shape, i) => isSameGroup(shape, lit.shapes[i]));
+    if (isSame && hidden === lit.hidden) return;
+    this.lit = { shapes, hidden };
     clearTimeout(this.largeNetTimer);
-    const marks = shape?.net?.number ? this.finder!.marksOf(shape.net.number) : null;
-    // With other layers hidden, only some maps can be missing.
-    if (marks && this.raytracer.shownNet === marks.net) return this.highlightNet(marks);
-    this.highlightNet(null);
-    const group = shape ? [...groupOf(shape)].filter(([layer]) => !hidden.has(layer)) : [];
-    const layers = group.map(([layer, boxes]) => ({ layer, boxes }));
-    if (this.raytracer.highlightBoxes(layers)) this.requestFrame();
-    if (marks) {
-      this.largeNetTimer = setTimeout(() => this.highlightNet(marks), LARGE_NET_DELAY);
+    const numbersOf = (some: readonly FoundShape[]) =>
+      some.flatMap(({ net }) => net?.number || []).sort((a, b) => a - b);
+    const all = numbersOf(shapes);
+    const { shownNets } = this.raytracer;
+    const selected = numbersOf(selection);
+    const first = all.filter((number) => selected.includes(number) || shownNets.includes(number));
+    this.highlightNets(first);
+    this.highlightBoxes();
+    if (first.length < all.length) {
+      this.largeNetTimer = setTimeout(() => this.highlightNets(all), LARGE_NET_DELAY);
     }
   }
 
-  /** Highlights a large net, or none, once there are maps of it. */
-  private highlightNet(marks: NetMarks | null): void {
-    this.raytracer.highlightNet(marks).then(
-      (hasChanged) => hasChanged && this.requestFrame(),
+  /** Highlights all that isn't too large for it, and of large nets the shape until rays find the rest. */
+  private highlightBoxes(): void {
+    const { shapes, hidden } = this.lit;
+    const { shownNets } = this.raytracer;
+    const layers = shapes
+      .filter(({ net }) => !net?.number || !shownNets.includes(net.number))
+      .flatMap((shape) => [...groupOf(shape)])
+      .filter(([layer]) => !hidden.has(layer))
+      .map(([layer, boxes]) => ({ layer, boxes }));
+    if (this.raytracer.highlightBoxes(layers)) this.requestFrame();
+  }
+
+  /** Highlights large nets, or none, once there are maps of them. */
+  private highlightNets(numbers: number[]): void {
+    const { hidden } = this.lit;
+    // Asking again would start over with the maps.
+    if (`${numbers}` === `${this.litNets.numbers}` && hidden === this.litNets.hidden) return;
+    this.litNets = { numbers, hidden };
+    this.raytracer.highlightNet(this.finder?.marksOf(numbers) ?? null).then(
+      (hasChanged) => {
+        if (!hasChanged || this.stopped) return;
+        this.highlightBoxes();
+        this.requestFrame();
+      },
       (error: unknown) => {
         // Closing the viewport interrupts whatever the GPU is doing.
         if (!this.stopped) throw error;
@@ -615,7 +666,7 @@ export class Viewport {
   }
 
   private readonly onKeyDown = ({ key }: KeyboardEvent): void => {
-    if (key === "Escape") this.select(null);
+    if (key === "Escape") this.select([]);
   };
 
   private readonly requestFrame = (): void => {

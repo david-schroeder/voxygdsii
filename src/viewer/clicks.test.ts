@@ -9,8 +9,10 @@ test("tells clicks from drags, other buttons and pinching", () => {
     addEventListener: (type: string, listener: () => void) => listeners.set(type, listener),
     removeEventListener: (type: string) => listeners.delete(type),
   };
-  const found: Aim[] = [];
-  const clicks = new Clicks(canvas as unknown as HTMLElement, (aim) => found.push(aim));
+  const found: (Aim & { isMore: boolean })[] = [];
+  const clicks = new Clicks(canvas as unknown as HTMLElement, (aim, isMore) =>
+    found.push({ ...aim, isMore }),
+  );
   const send = (type: string, clientX: number, clientY: number, options = {}) =>
     listeners.get(type)!({
       clientX,
@@ -18,6 +20,7 @@ test("tells clicks from drags, other buttons and pinching", () => {
       button: 0,
       isPrimary: true,
       ctrlKey: true,
+      shiftKey: false,
       ...options,
     });
 
@@ -25,15 +28,20 @@ test("tells clicks from drags, other buttons and pinching", () => {
   send("pointermove", 12, 21);
   send("pointerup", 12, 21);
   // What was highlighted when the button was pressed.
-  expect(found.splice(0)).toEqual([{ x: 10, y: 20, target: "net" }]);
+  expect(found.splice(0)).toEqual([{ x: 10, y: 20, target: "net", isMore: false }]);
 
   send("pointerdown", 10, 20, { ctrlKey: false, altKey: true });
   send("pointerup", 10, 20, { ctrlKey: false });
-  expect(found.splice(0)).toEqual([{ x: 10, y: 20, target: "cell" }]);
-  // Without a key, clicks don't select anything.
-  send("pointerdown", 10, 20, { ctrlKey: false });
+  expect(found.splice(0)).toEqual([{ x: 10, y: 20, target: "cell", isMore: false }]);
+  // Shift keeps what was selected before.
+  send("pointerdown", 10, 20, { shiftKey: true });
   send("pointerup", 10, 20);
-
+  expect(found.splice(0)).toEqual([{ x: 10, y: 20, target: "net", isMore: true }]);
+  // Without one of the other keys, clicks don't select anything.
+  for (const shiftKey of [false, true]) {
+    send("pointerdown", 10, 20, { ctrlKey: false, shiftKey });
+    send("pointerup", 10, 20);
+  }
   // Coming back to the start doesn't make a drag a click.
   send("pointerdown", 10, 20);
   send("pointermove", 40, 20);

@@ -117,6 +117,12 @@ async function select(page: Page, key: "Control" | "Alt", x = CENTER.x, y = CENT
   await page.keyboard.up(key);
 }
 
+/** Selects one more, or deselects it if it was selected. */
+async function selectMore(page: Page, ...where: [key: "Control" | "Alt", x?: number, y?: number]) {
+  await page.keyboard.down("Shift");
+  await select(page, ...where);
+  await page.keyboard.up("Shift");
+}
 async function drag(page: Page, button: "left" | "right", dx: number, dy: number) {
   await page.mouse.move(CENTER.x, CENTER.y);
   await page.mouse.down({ button });
@@ -476,6 +482,41 @@ test("highlights the whole net of a clicked shape", async ({ page }) => {
   expect(darker).toBeGreaterThan(pointedAt.darker * 0.95);
   expect(same).toBeLessThan(pointedAt.same);
 
+  // It stays as it is while the mouse points at the other plate, so that both are bright.
+  const other = [CENTER.x + 290, CENTER.y + 194] as const;
+  const areBothBright = () =>
+    // Some of the outline is dark.
+    expect
+      .poll(async () => (await compareWithSaved(page)).darker)
+      .toBeLessThan(darker - pointedAt.darker * 0.95);
+  await page.mouse.move(...other);
+  await page.keyboard.down("Control");
+  await areBothBright();
+  await settle(page);
+  expect((await compareWithSaved(page)).same).toBeGreaterThan(same + pointedAt.darker * 0.95);
+  await expect(fact(page, "Net", selected)).toHaveText("clk");
+  await page.keyboard.up("Control");
+  await expect.poll(async () => (await compareWithSaved(page)).darker).toBe(darker);
+  await settle(page);
+  expect(await compareWithSaved(page)).toEqual({ same, darker });
+
+  // With Shift, a click selects both, and another one deselects one of them. That gets dark at once,
+  // although the mouse still points at it.
+  await selectMore(page, "Control", ...other);
+  await expect(selected.getByRole("listitem")).toHaveCount(2);
+  await expect(selected.getByRole("listitem").last()).toContainText("clk");
+  await areBothBright();
+  await page.keyboard.down("Shift");
+  await page.keyboard.down("Control");
+  await page.mouse.click(...other);
+  await expect(selected.getByRole("listitem")).toHaveCount(0);
+  await expect.poll(async () => (await compareWithSaved(page)).darker).toBe(darker);
+  await page.keyboard.up("Control");
+  await page.keyboard.up("Shift");
+  await expect.poll(async () => (await compareWithSaved(page)).darker).toBe(darker);
+  await settle(page);
+  expect(await compareWithSaved(page)).toEqual({ same, darker });
+
   // Without the layer of the other plate, there is only what is selected.
   const m4 = page.getByRole("checkbox", { name: "M4", exact: true });
   await m4.uncheck();
@@ -550,7 +591,28 @@ test("finds standard cells below other shapes", async ({ page }) => {
   await page.getByRole("checkbox", { name: layer, exact: true }).uncheck();
   await expect(known("Standard cell")).toHaveText(inverter);
   await page.getByRole("checkbox", { name: layer, exact: true }).check();
-  await page.keyboard.press("Escape");
+
+  // More cells and a net can be selected together.
+  const items = selected.getByRole("listitem");
+  await selectMore(page, "Alt");
+  await expect(items).toHaveText([new RegExp(`^${name} `), /^u_\d+ /]);
+  await expect(known("Instance")).toHaveText(name);
+  await selectMore(page, "Control");
+  await expect(items).toHaveCount(3);
+  await expect(items.first()).toContainText("clk");
+  await expect(known("Layer")).toHaveText("M4");
+  // The plate covers nearly everything, and it is bright now.
+  await expect.poll(async () => (await compareWithSaved(page)).darker).toBeLessThan(20_000);
+
+  // They can be deselected in the panel, or with another click.
+  await selected.getByRole("button", { name: "Deselect clk" }).click();
+  await expect(items).toHaveCount(2);
+  await expect.poll(async () => (await compareWithSaved(page)).darker).toBeGreaterThan(50_000);
+  await selectMore(page, "Alt");
+  await expect(items).toHaveCount(0);
+  await expect(known("Instance")).not.toHaveText(name);
+  await selectMore(page, "Alt");
+  await selected.getByRole("button", { name: "Deselect all" }).click();
   await settle(page);
   expect(await differenceFromSaved(page)).toBeLessThan(0.0001);
 });
@@ -603,7 +665,19 @@ test("highlights a whole supply, which is too large to follow, near and far", as
     const { same, darker } = await compareWithSaved(page, 6);
     expect(same).toBeGreaterThan(area);
 
-    // The other supply is what was darker before.
+    // Pointing at the other supply highlights both.
+    await page.mouse.move(CENTER.x + other[0], CENTER.y + other[1]);
+    await page.keyboard.down("Control");
+    await expect
+      .poll(async () => (await compareWithSaved(page, 6)).same)
+      .toBeGreaterThan(same + darker * 0.8);
+    await expect(fact(page, "Net", selected)).toHaveText("VDD");
+    await page.keyboard.up("Control");
+    await expect
+      .poll(async () => (await compareWithSaved(page, 6)).darker)
+      .toBeGreaterThan(darker * 0.95);
+
+    // It is what was darker before.
     await select(page, "Control", CENTER.x + other[0], CENTER.y + other[1]);
     await expect(fact(page, "Net", selected)).toHaveText("VSS");
     await expect

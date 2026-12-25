@@ -236,18 +236,26 @@ test("follows rails through rows of cells", () => {
   expect(numbersAt(M1, 540, 700)).toEqual([0]);
 
   // The shader finds the cells of each rail in lists behind those of the rows.
-  const railAt = (net: number, edge: number) => {
-    const { rows } = nets.marksOf(net);
+  const railAt = (net: number | number[], edge: number) => {
+    const { rows } = nets.marksOf([net].flat());
     const first = stored.rows.length + edge;
     return [...rows.subarray(rows[first], rows[first + 1])];
   };
   for (const net of [vss, vdd]) {
-    expect(nets.marksOf(net).net).toBe(net);
-    expect([...nets.marksOf(net).rows.subarray(0, ROWS + 1)]).toEqual([...stored.rows]);
+    expect(nets.marksOf([net]).nets).toEqual([net]);
+    expect([...nets.marksOf([net]).rows.subarray(0, ROWS + 1)]).toEqual([...stored.rows]);
   }
   // Both edges of rows 0 and 1, and the gap in the middle of a row.
   expect([0, 1, 2, 3].map((edge) => railAt(vss, edge))).toEqual([[0, 100], [], [], [100, 200]]);
   expect([0, 1, 2, 3].map((edge) => railAt(vdd, edge))).toEqual([[], [0, 50], [100, 150], []]);
+  // Both nets together.
+  const both = [0, 1, 2, 3].map((edge) => railAt([vss, vdd], edge));
+  expect(both).toEqual([
+    [0, 100],
+    [0, 50],
+    [100, 150],
+    [100, 200],
+  ]);
 
   // One bit tells which shapes in the cell belong to its lower rail, and another for the upper one.
   const marked = inCells.markRails();
@@ -293,12 +301,14 @@ test("starts at labels where there are no standard cells", () => {
 
   // The same number in the block's shapes stands for the first net in two copies, and for the second
   // in the other one.
-  const [first, second] = [1, 2].map((net) => [...nets.marksOf(net).masks]);
+  const [first, second] = [1, 2].map((net) => [...nets.marksOf([net]).masks]);
   const [mask] = second.filter((mask) => mask > 0);
   expect(mask & 1).toBe(0);
   expect(first).toEqual([expect.any(Number), mask, mask, 0]);
   expect(first[0]).toBeGreaterThan(1);
   expect(second).toEqual([0, 0, 0, mask]);
+  const both = first.map((mask, i) => mask | second[i]);
+  expect([...nets.marksOf([1, 2]).masks]).toEqual(both);
 });
 
 test("takes runs apart where the net changes", () => {

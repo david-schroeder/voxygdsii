@@ -5,7 +5,7 @@ import { UNPACK_HIT } from "./raytracer.wgsl";
 const LINE_WIDTH = 1.5;
 const SEAM_WIDTH = 1.25;
 
-/** Draws the faces and edges of a shape over an image. */
+/** Draws the faces and edges of shapes over an image. */
 export const HIGHLIGHT_WGSL = /* wgsl */ `
 ${PROJECTION}
 @group(0) @binding(0) var<uniform> view: View;
@@ -17,8 +17,8 @@ struct Part {
   @location(0) start: vec2i,
   @location(1) end: vec2i,
   @location(2) heights: vec2f,
+  @location(3) layer: u32,
 }
-
 // If a net shines through, something in front of it is closer.
 fn distanceAt(pixel: vec2i) -> f32 {
   let size = vec2i(textureDimensions(traced));
@@ -31,6 +31,7 @@ fn distanceAt(pixel: vec2i) -> f32 {
 struct FacePoint {
   @builtin(position) position: vec4f,
   @location(0) distance: f32,
+  @location(1) @interpolate(flat) layer: u32,
 }
 
 @vertex
@@ -41,7 +42,7 @@ fn faceCorner(@builtin(vertex_index) index: u32, part: Part) -> FacePoint {
                     select(part.start.y, part.end.y, select(side.y, side.x, isUpright)));
   let place = project(pointAt(point, select(part.heights.x, part.heights.y, side.y)));
   // With any depth between 0 and 1, the GPU only cuts off what is behind the camera.
-  return FacePoint(vec4f(place.xy, place.z / 2, place.z), place.z);
+  return FacePoint(vec4f(place.xy, place.z / 2, place.z), place.z, part.layer);
 }
 
 const DISTANCE_MARGIN = 0.002;
@@ -51,7 +52,7 @@ fn faceMain(point: FacePoint) -> @location(0) vec4f {
   let margin = point.distance * DISTANCE_MARGIN + fwidth(point.distance);
   let hit = textureLoad(traced, vec2i(point.position.xy), view.image, 0).x;
   // From far away, rays hit an average of all layers.
-  let isLayer = (hit & IS_PACKED_COLOR) != 0 || (hit & 0xff) == view.layer + 1;
+  let isLayer = (hit & IS_PACKED_COLOR) != 0 || (hit & 0xff) == point.layer + 1;
   let isSeen = hit != 0 && isLayer && (hit & IS_COVERED) == 0;
   if (!isSeen || abs(distanceOf(hit) - point.distance) > margin) { discard; }
   return vec4f(1, 1, 1, 0.35);

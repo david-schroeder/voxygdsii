@@ -64,7 +64,7 @@ const [TRACE, SHADE, SHOW] = [0, 1, 2];
 const OTHER_BRIGHTNESS = 0.08;
 /** So many frames can wait for the GPU, so that it always has something to do. */
 const MOST_WAITING = 2;
-/** How many large nets keep their maps. There are often two supplies, and the mouse goes back and forth. */
+/** How many large nets, or groups of them, keep their maps. The mouse often goes back and forth. */
 const MOST_NETS_WITH_MAPS = 2;
 /** Per pixel, for what the rays of the latest frames hit and for both images. */
 const IMAGE_PIXEL_BYTES = 4 * (1 + OLD_FRAMES) + 16;
@@ -95,7 +95,7 @@ interface Scene extends PlacedCells {
   tracePipeline: GPUComputePipeline;
 }
 
-/** A large net that is highlighted. */
+/** One or more large nets that are highlighted together. */
 interface ShownNet {
   marks: NetMarks;
   /** What replaces the scene's rows and pipeline. */
@@ -248,8 +248,8 @@ export class Raytracer {
   /** The large net that is highlighted, if any. */
   private net: ShownNet | null = null;
   private latestNet = 0;
-  /** The maps of the latest large nets by their number, for the next time. */
-  private readonly netMaps = new Map<number, ShownNet["maps"]>();
+  /** The maps of the latest large nets by their numbers, for the next time. */
+  private readonly netMaps = new Map<string, ShownNet["maps"]>();
   /** How many frames the GPU hasn't finished yet. */
   private waiting = 0;
   /** How many rays per pixel the latest image has, if the camera rests. */
@@ -575,15 +575,15 @@ export class Raytracer {
     return (this.nearNetPipeline ??= compileNearMaps(this.device, true));
   }
 
-  /** The number of the large net that is highlighted, or null. */
-  get shownNet(): number | null {
-    return this.net?.marks.net ?? null;
+  /** The numbers of the large nets that are highlighted. */
+  get shownNets(): readonly number[] {
+    return this.net?.marks.nets ?? [];
   }
 
   /**
-   * Highlights a large net wherever rays find it, or none. Everything else gets darker. First, this draws
-   * maps of the net. Then it replaces what `highlightBoxes` has got. Returns whether there is a new image
-   * now, so that frames have to follow.
+   * Highlights large nets wherever rays find them, or none. All that isn't in `highlightBoxes` either gets
+   * darker. First, this draws maps of the nets, and until then, those before stay. Returns whether there
+   * is a new image now, so that frames have to follow.
    */
   async highlightNet(marks: NetMarks | null): Promise<boolean> {
     const { scene, visible, net: before } = this;
@@ -595,8 +595,9 @@ export class Raytracer {
       this.showNet(scene, null);
       return true;
     }
-    const isSame = before?.marks.net === marks.net;
-    const maps: ShownNet["maps"] = this.netMaps.get(marks.net) ?? new Map();
+    const key = marks.nets.join();
+    const isSame = before?.marks.nets.join() === key;
+    const maps: ShownNet["maps"] = this.netMaps.get(key) ?? new Map();
     const missing = visibleMaps(scene.stored, visible.hidden).filter((place) => !maps.has(place));
     if (isSame && missing.length === 0) return false;
 
@@ -609,8 +610,8 @@ export class Raytracer {
     if (isOutdated()) return false;
     for (const [place, map] of drawn) maps.set(place, map);
     // The latest one goes to the end.
-    this.netMaps.delete(marks.net);
-    this.netMaps.set(marks.net, maps);
+    this.netMaps.delete(key);
+    this.netMaps.set(key, maps);
     const [oldest] = this.netMaps.keys();
     if (this.netMaps.size > MOST_NETS_WITH_MAPS) this.netMaps.delete(oldest);
     this.freeNet();
@@ -624,7 +625,6 @@ export class Raytracer {
         size: Math.max(RAIL_VERSIONS * versionBytes, SMALLEST_BUFFER),
       }),
     };
-    this.netPass.set(null);
     this.showNet(scene, marks);
     return true;
   }
@@ -833,9 +833,10 @@ export class Raytracer {
     return { ...eye, position };
   }
 
-  /** Outlines a shape, or none, in the image that is there and in all that follow. */
-  outline(shape: LayerBoxes | null): void {
-    this.highlight.set(shape && this.scene && this.withHeights(shape, this.scene));
+  /** Outlines shapes, or none, in the image that is there and in all that follow. */
+  outline(shapes: LayerBoxes[]): void {
+    const { scene } = this;
+    this.highlight.set(scene ? shapes.map((shape) => this.withHeights(shape, scene)) : []);
     const image = this.screen?.images[this.latest];
     // Otherwise, there is a new one soon.
     if (!this.latestFrame || !image || image.isEmpty) return;
@@ -845,8 +846,9 @@ export class Raytracer {
   }
 
   /**
-   * Highlights everything in these boxes, like a net or a cell, or nothing. All else gets darker. That
-   * takes a new image, so frames have to follow. Returns whether they do.
+   * Highlights everything in these boxes, like nets or cells, or nothing. All that isn't in a net from
+   * `highlightNet` either gets darker. That takes a new image, so frames have to follow. Returns whether
+   * they do.
    */
   highlightBoxes(layers: LayerBoxes[]): boolean {
     const { scene } = this;
@@ -1078,7 +1080,8 @@ export class Raytracer {
     data.set([...offset, (2 * up.length()) / this.canvas.height], 16);
     numbers.set([samples, frame, image, this.oldFrames.length], 19);
     data[23] = this.netPass.writeHits || this.net ? OTHER_BRIGHTNESS : 1;
-    data[24] = this.netPass.writeHits ? OTHER_BRIGHTNESS : 1;
+    // With a large net, the averages that rays read from maps are darker already.
+    data[24] = this.netPass.writeHits && !this.net ? OTHER_BRIGHTNESS : 1;
     for (const [i, old] of this.oldFrames.entries()) {
       const at = OLD_CAMERA_OFFSET / 4 + i * 16;
       const moved = eye.position.clone().sub(old.eye.position).divideScalar(nmPerUnit);

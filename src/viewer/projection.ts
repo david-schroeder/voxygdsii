@@ -27,8 +27,6 @@ struct View {
   scale: f32,
   // The camera, with x and y from the corner below.
   position: vec3f,
-  // Index of the selected shape's layer.
-  layer: u32,
   // Close to the camera, in whole numbers. So positions near it are exact in any layout.
   corner: vec2i,
   // Which of the images has what the rays have hit.
@@ -54,13 +52,13 @@ fn project(point: vec3f) -> vec3f {
 export function viewData(
   { position, right, up, forward }: EyeInUnits,
   [width, height]: [number, number],
-  { scale = 1, layer = 0, image = 0, offset = [0.5, 0.5] },
+  { scale = 1, image = 0, offset = [0.5, 0.5] },
 ): Float32Array<ArrayBuffer> {
   const corner = [position.x, position.y].map((v) => Math.floor(v * 2));
   const data = new Float32Array(VIEW_BYTES / 4);
   data.set([...right, width, ...up, height, ...forward, scale], 0);
   data.set([position.x - corner[0] / 2, position.y - corner[1] / 2, position.z], 12);
-  new Int32Array(data.buffer).set([layer, ...corner, image], 15);
+  new Int32Array(data.buffer).set([...corner, image], 16);
   data.set([offset[0] - 0.5, offset[1] - 0.5], 20);
   return data;
 }

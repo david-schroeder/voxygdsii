@@ -45,31 +45,69 @@ function Sections({ viewport, view }: { viewport: Viewport; view: View }) {
   );
 }
 
-/** What is known about the shape or the standard cell that was clicked. */
+/** What is selected, and what is known about the shape or the standard cell that was clicked last. */
 function Selection({ viewport, view }: { viewport: Viewport; view: View }) {
-  const shape = useSyncExternalStore(viewport.onSelection, viewport.getSelection);
-  if (!shape) {
+  const shapes = useSyncExternalStore(viewport.onSelection, viewport.getSelection);
+  const latest = shapes.at(-1);
+  if (!latest) {
     return (
       <section aria-label="Selection">
         <h2>Selection</h2>
         <p>
           Hold <kbd>Ctrl</kbd> and click to select a shape with its net, or hold <kbd>Alt</kbd> for
-          a standard cell.
+          a standard cell. With <kbd>Shift</kbd>, a click selects more, or deselects one.
         </p>
       </section>
     );
   }
+  const what = latest.wholeCell ? "cell" : "shape";
+  return (
+    <section className={styles.selection} aria-label="Selection">
+      <h2>
+        {shapes.length > 1 ? `${formatCount(shapes.length)} selected` : `Selected ${what}`}
+        <button type="button" onClick={() => viewport.select([])}>
+          {shapes.length > 1 ? "Deselect all" : "Deselect"}
+        </button>
+      </h2>
+      {shapes.length > 1 && (
+        <>
+          <ul className={styles.selected}>
+            {shapes.toReversed().map((shape, i) => {
+              const { name, kind } = titleOf(shape, view.layout);
+              const deselect = () => viewport.select(shapes.filter((other) => other !== shape));
+              return (
+                <li key={shapes.length - i}>
+                  <span>
+                    {name} <small>{kind}</small>
+                  </span>
+                  <button type="button" aria-label={`Deselect ${name}`} onClick={deselect}>
+                    ×
+                  </button>
+                </li>
+              );
+            })}
+          </ul>
+          <h3>Latest {what}</h3>
+        </>
+      )}
+      <Details shape={latest} view={view} />
+    </section>
+  );
+}
+
+/** What to call a selected net or cell in a list. */
+function titleOf({ wholeCell, cell, instance, net, layer }: FoundShape, { library }: Layout) {
+  if (wholeCell) return { name: instance ?? cell, kind: instance ? cell : "Cell" };
+  const { name } = library.tech.layers[layer];
+  return net?.name ? { name: net.name, kind: "Net" } : { name: `Shape on ${name}`, kind: "" };
+}
+
+function Details({ shape, view }: { shape: FoundShape; view: View }) {
   const { cell, blocks, instance, net, wholeCell, layer: index } = shape;
   const layer = view.layout.library.tech.layers[index];
   const { size, position } = placeOf(wholeCell ? [wholeCell.space] : shape.boxes, view.layout);
   return (
-    <section className={styles.selection} aria-label="Selection">
-      <h2>
-        {wholeCell ? "Selected cell" : "Selected shape"}
-        <button type="button" onClick={() => viewport.select(null)}>
-          Deselect
-        </button>
-      </h2>
+    <>
       <dl>
         <Fact name="Layer" hint={wholeCell ? "Of the shape that was clicked" : undefined}>
           <span className={styles.swatch} style={{ background: layer.color }} />
@@ -106,7 +144,7 @@ function Selection({ viewport, view }: { viewport: Viewport; view: View }) {
       {net?.size === "too large" && (
         <p>The net is too large to follow. Only the shape itself is highlighted.</p>
       )}
-    </section>
+    </>
   );
 }
 

@@ -39,16 +39,16 @@ export interface LargeNet {
   islands: PlacedIsland[];
 }
 
-/** Tells rays what belongs to a large net. */
+/** Tells rays what belongs to one or more large nets. */
 export interface NetMarks {
-  /** Its number in `LargeNets`. */
-  net: number;
+  /** Their numbers in `LargeNets`. */
+  nets: number[];
   /**
-   * For the design, and then for each copy in `CopyMap`: a bit for each number that stands for the net
-   * there.
+   * For the design, and then for each copy in `CopyMap`: a bit for each number that stands for one of the
+   * nets there.
    */
   masks: Uint8Array;
-  /** `StoredLayout.rows`, and then the cells whose rail is part of the net. The shader has the format. */
+  /** `StoredLayout.rows`, and then the cells whose rail is part of the nets. The shader has the format. */
   rows: Uint32Array<ArrayBuffer>;
 }
 
@@ -104,12 +104,12 @@ export class LargeNets {
     return name;
   }
 
-  /** What the raytracer needs to highlight a net. */
-  marksOf(net: number): NetMarks {
+  /** What the raytracer needs to highlight these nets together. */
+  marksOf(nets: number[]): NetMarks {
     const { meanings, rails } = this;
     const masks = new Uint8Array(meanings.length / PER_COPY);
     meanings.forEach((other, i) => {
-      if (other === net) masks[Math.floor(i / PER_COPY)] |= 1 << (i % PER_COPY);
+      if (nets.includes(other)) masks[Math.floor(i / PER_COPY)] |= 1 << (i % PER_COPY);
     });
     const { rows } = this.shapes.stored;
     const edgeCount = 2 * (rows.length - 1);
@@ -117,7 +117,7 @@ export class LargeNets {
     const starts = [0];
     // The rails are listed edge by edge, from left to right.
     for (let at = 0; at < rails.length; at += RAIL.numbers) {
-      if (rails[at + RAIL.net] !== net) continue;
+      if (!nets.includes(rails[at + RAIL.net])) continue;
       while (starts.length <= rails[at + RAIL.place]) starts.push(pairs.length);
       const [first, end] = [rails[at + RAIL.first], rails[at + RAIL.end]];
       const isNext = pairs.length > starts.at(-1)! && pairs.at(-1) === first;
@@ -127,7 +127,7 @@ export class LargeNets {
     while (starts.length <= edgeCount) starts.push(pairs.length);
     const firstPair = rows.length + starts.length;
     return {
-      net,
+      nets,
       masks,
       rows: Uint32Array.from([...rows, ...starts.map((start) => firstPair + start), ...pairs]),
     };

@@ -46,6 +46,14 @@ test("tells what the mouse points at while a key is held down", () => {
   expect(send(page, "keyup", { key: "Alt", altKey: true }).defaultPrevented).toBe(true);
   expect(next()).toBe(null);
 
+  // On Linux, it has another name if Shift is pressed first. The key next to it always has that name.
+  send(page, "keydown", { key: "Meta", code: "MetaLeft" });
+  expect(seen).toEqual([]);
+  expect(send(page, "keydown", { key: "Meta", code: "AltLeft" }).defaultPrevented).toBe(true);
+  expect(next()).toEqual({ x: 11, y: 20, target: "cell" });
+  send(page, "keyup", { key: "Meta", code: "AltLeft", altKey: true });
+  expect(next()).toBe(null);
+
   send(canvas, "pointermove", { altKey: true });
   expect(next()).toEqual({ x: 0, y: 0, target: "cell" });
   send(page, "blur");

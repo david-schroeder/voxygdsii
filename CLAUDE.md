@@ -58,9 +58,9 @@ To launch the app and look at it, use the `run-viewer` skill.
   - `large-nets.ts` finds nets like those of power once, after a layout is shown, and numbers their
     shapes. `islands.ts` finds what is connected within the design or a macro, and `cell-nets.ts` within
     a standard cell. `net-maps.ts` draws maps of such a net when it is selected.
-  - `highlight.ts` draws the selected shape over the image, and `outline.ts` finds its edges.
+  - `highlight.ts` draws the selected shapes over the image, and `outline.ts` finds their edges.
     `highlight.wgsl.ts` has the shaders.
-  - `net-pass.ts` draws the net of the selected shape into what the rays have hit. `net-pass.wgsl.ts`
+  - `net-pass.ts` draws the selected nets and cells into what the rays have hit. `net-pass.wgsl.ts`
     has the shaders, and `projection.ts` the part that they share with those of `highlight.ts`.
   - `raytracer.ts` uploads layouts and runs the passes. `raytracer.wgsl.ts` has the shaders.
   - `shaders.ts` compiles shaders in the background, several at a time.
@@ -228,6 +228,10 @@ To launch the app and look at it, use the `run-viewer` skill.
   rays can hit the same places again and again, because the camera also moves by the same step.
 - **Ctrl is for nets, and Alt for standard cells.** `Hover` finds what a click would select, and that is
   highlighted like the selection, but without an outline. Clicks without a key don't select anything.
+- **The selection is a list of nets and cells,** and Shift+click adds one or removes it. All of it stays
+  highlighted while the mouse points at something else. `isSameGroup` tells whether two shapes are on the
+  same net or cell, which is never in the list twice. `NetMarks` can be for several large nets together,
+  because rays only know one mark. Such a group has its own maps.
 - **Pointing at something has to be fast,** because it happens in every frame. `ShapeFinder.findOn` may
   take a few ms at most. Names take longer in large designs, so they are `lazy`, and only looked up when
   the panel shows them. Images only change if there is another net or cell (`isSameGroup`).
@@ -236,7 +240,7 @@ To launch the app and look at it, use the `run-viewer` skill.
 - **Clicks search the page's memory, not the GPU.** That has all shapes, so it works from any distance,
   where the GPU only has maps. `ShapeFinder` has to find the same shapes as the shaders. To check that,
   compare it with what the rays of the second resting frame hit. The first one can use maps.
-- **Without a selection, highlights cost nothing.** The selected shape is drawn over the finished image,
+- **Without a selection, highlights cost nothing.** The selected shapes are drawn over the finished image,
   in the pass that shows it. Only a net takes a new image and textures of its own. What rays need for
   large nets is in pipelines of their own (`HAS_NET`). To check that, compare images and times with those
   of the commit before.

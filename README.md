@@ -58,13 +58,15 @@ Hidden layers stay hidden in other layouts of the same PDK, until you reload the
 
 Hold **Ctrl** and point at a shape to highlight its whole net: everything that is connected through metal,
 vias and standard cells, up to the transistors. All else gets darker, and the net shines through what
-covers it. A click selects the shape and its net, so that they stay highlighted. Everything on the same
-layer that is connected counts as one shape.
-
+covers it. A click selects the shape and its net, so that they stay highlighted, also while you point at
+something else. Everything on the same layer that is connected counts as one shape.
 Hold **Alt** and point anywhere to highlight a standard cell. This looks through all metal and everything
 else that isn't part of a standard cell. A click selects the cell, with the shape in it that you see there.
 
-The panel on the right tells the layer, size and position in the file, and which standard cell or repeated
+To select several nets and cells, also hold **Shift** while you click. Clicking one of them again deselects
+it. The panel on the right lists them, and can deselect them as well.
+
+For the latest one, the panel tells the layer, size and position in the file, and which standard cell or repeated
 block it is. If the file has names of nets and instances, as those from OpenROAD do, it shows them as well.
 Labels on metal count as names of nets.
 
@@ -76,18 +78,18 @@ shapes aren't followed, so only the shape itself is highlighted.
 
 ### Controls
 
-| Input                    | Action                     |
-| ------------------------ | -------------------------- |
-| Drag                     | Orbit                      |
-| Right-drag or arrow keys | Pan                        |
-| Scroll                   | Zoom towards the cursor    |
-| Ctrl + click             | Select a shape and its net |
-| Alt + click              | Select a standard cell     |
-| Escape                   | Deselect                   |
-
-Arrow keys work once you have clicked the viewport. The panel on the right shows which GPU is in
-use, how fast it draws, and what takes memory. The viewer asks for the discrete GPU, but browsers
-treat that as a hint.
+| Input                                                                                             | Action                     |
+| ------------------------------------------------------------------------------------------------- | -------------------------- |
+| Drag                                                                                              | Orbit                      |
+| Right-drag or arrow keys                                                                          | Pan                        |
+| Scroll                                                                                            | Zoom towards the cursor    |
+| Ctrl + click                                                                                      | Select a shape and its net |
+| Alt + click                                                                                       | Select a standard cell     |
+| Shift + one of these                                                                              | Select more, or deselect   |
+| Escape                                                                                            | Deselect everything        |
+| Arrow keys work once you have clicked the viewport. The panel on the right shows which GPU is in  |
+| use, how fast it draws, and what takes memory. The viewer asks for the discrete GPU, but browsers |
+| treat that as a hint.                                                                             |
 
 ## Development
 
