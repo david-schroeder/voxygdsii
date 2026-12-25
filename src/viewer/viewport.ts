@@ -4,6 +4,7 @@ import { OrbitControls } from "three/addons/controls/OrbitControls.js";
 import { PDKS, type Pdk } from "@/pdk";
 
 import { loadCellLibrary, type CellLibrary } from "./cell-library";
+import { Clicks } from "./clicks";
 import { FrameHistory, type FrameTime } from "./frame-history";
 import { acquireGpu, type Gpu } from "./gpu";
 import { randomRows, singleCell, type Layout } from "./layout";
@@ -11,6 +12,7 @@ import { DesignLoader, type LoadedDesign } from "./load-design";
 import { pageMemoryInUse, pageMemoryOf, type GpuMemory, type PageMemory } from "./memory";
 import { Raytracer } from "./raytracer";
 import { OLD_FRAMES } from "./raytracer.wgsl";
+import { ShapeFinder, type FoundShape, type Point, type SightLine } from "./shape-finder";
 import { SmoothZoom } from "./smooth-zoom";
 import type { StoredLayout, StoredTiles } from "./stored-layout";
 
@@ -102,6 +104,7 @@ export class Viewport {
   private readonly shownPosition = new Vector3();
   private readonly shownRotation = new Quaternion();
   private readonly zoom: SmoothZoom;
+  private readonly clicks: Clicks;
   private stopped = false;
   private pdk: Pdk | null = null;
   /** Every PDK keeps its hidden layers when another layout is shown. */
@@ -110,6 +113,11 @@ export class Viewport {
   private readonly listeners = new Set<() => void>();
   private stats: Stats;
   private statsTime = 0;
+  /** Finds the shapes of the layout that is shown. */
+  private finder: ShapeFinder | null = null;
+  /** The shape that was clicked last. */
+  private selection: FoundShape | null = null;
+  private readonly selectionListeners = new Set<() => void>();
 
   /** Creates a viewport that fills `container`. It stays empty until `show` is called. */
   static async create(
@@ -157,6 +165,8 @@ export class Viewport {
     this.controls.listenToKeyEvents(this.canvas);
     this.controls.addEventListener("change", this.requestFrame);
     this.zoom = new SmoothZoom(container, this.canvas, this.requestFrame);
+    this.clicks = new Clicks(this.canvas, this.selectAt);
+    window.addEventListener("keydown", this.onKeyDown);
 
     this.stats = this.collectStats();
     this.resizeObserver = new ResizeObserver(this.resize);
@@ -175,6 +185,23 @@ export class Viewport {
     this.listeners.add(listener);
     return () => this.listeners.delete(listener);
   };
+
+  /** What is selected. The same object until something else is. */
+  readonly getSelection = (): FoundShape | null => this.selection;
+
+  /** Calls `listener` when another shape is selected, or none. Returns a function that ends this. */
+  readonly onSelection = (listener: () => void): (() => void) => {
+    this.selectionListeners.add(listener);
+    return () => this.selectionListeners.delete(listener);
+  };
+
+  /** Highlights a shape, or none. */
+  select(shape: FoundShape | null): void {
+    if (this.stopped || (!shape && !this.selection)) return;
+    this.selection = shape;
+    this.raytracer.highlightShape(shape);
+    this.selectionListeners.forEach((listener) => listener());
+  }
 
   /**
    * Shows a design or cells. Returns null if the viewport was closed or asked for something
@@ -195,9 +222,12 @@ export class Viewport {
     const library = await loadCellLibrary(pdk);
     if (isOutdated()) return null;
     const hidden = this.hiddenLayers.get(pdk) ?? new Set();
+    this.select(null);
+    this.finder = null;
     await this.raytracer.show(stored, hidden);
     if (isOutdated()) return null;
     this.pdk = pdk;
+    this.finder = new ShapeFinder(stored);
     // Every file brings its own cells, so don't let them pile up.
     if (this.fileLibrary && this.fileLibrary !== layout.library) {
       this.raytracer.forget(this.fileLibrary);
@@ -242,6 +272,7 @@ export class Viewport {
   hideLayers(hidden: ReadonlySet<number>): Pick<View, "hidden"> {
     if (this.pdk) this.hiddenLayers.set(this.pdk, hidden);
     this.raytracer.hide(hidden);
+    if (this.selection && hidden.has(this.selection.layer)) this.select(null);
     this.updateStats();
     this.requestRender();
     return { hidden };
@@ -260,6 +291,8 @@ export class Viewport {
   dispose(): void {
     this.stop();
     this.zoom.dispose();
+    this.clicks.dispose();
+    window.removeEventListener("keydown", this.onKeyDown);
     this.controls.dispose();
     this.canvas.remove();
     // This also frees everything that was created on the device.
@@ -307,6 +340,31 @@ export class Viewport {
     }
     return distance;
   }
+
+  /** Selects what the user sees at a place on the page, or nothing if that is the background. */
+  private readonly selectAt = (pageX: number, pageY: number): void => {
+    const { finder, camera, pdk } = this;
+    if (!finder || !pdk) return;
+    const { min, max, library } = finder.layout;
+    const { left, top, width, height } = this.canvas.getBoundingClientRect();
+    camera.updateMatrixWorld();
+    const place = new Vector3(
+      ((pageX - left) / width) * 2 - 1,
+      1 - ((pageY - top) / height) * 2,
+      0,
+    );
+    const direction = place.unproject(camera).sub(camera.position).normalize();
+    // The camera counts from the center of the layout.
+    const origin = camera.position
+      .toArray()
+      .map((nm, axis) => (nm + (min[axis] + max[axis]) / 2) / library.nmPerUnit);
+    const line: SightLine = { origin: origin as Point, direction: direction.toArray() };
+    this.select(finder.findOn(line, this.hiddenLayers.get(pdk) ?? new Set()));
+  };
+
+  private readonly onKeyDown = ({ key }: KeyboardEvent): void => {
+    if (key === "Escape") this.select(null);
+  };
 
   private readonly requestFrame = (): void => {
     if (this.stopped || this.frame) return;

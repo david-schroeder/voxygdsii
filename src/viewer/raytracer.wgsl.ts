@@ -19,6 +19,18 @@ export const OLD_FRAMES = 7;
 /** Rays are traced in groups of so many pixels in both directions. */
 export const WORKGROUP_SIZE = 8;
 
+/** Tells how far away something is that `packHit` has stored. */
+export const UNPACK_HIT = /* wgsl */ `
+// Steps for each doubling of a distance, which can have up to 32 of those.
+const DISTANCE_STEPS = 2048.0;
+const IS_PACKED_COLOR = 0x8000u;
+
+// How far away what a ray has hit is. The background is as far as possible.
+fn distanceOf(hit: u32) -> f32 {
+  return select(exp2((f32(hit >> 16) + 0.5) / DISTANCE_STEPS), 1e20, hit == 0);
+}
+`;
+
 /** The raytracer's shaders. `CellLibrary` and `Layout` describe the data they read. */
 export const RAYTRACER_WGSL = /* wgsl */ `
 // Whether the layout has macros. Looking for them takes time, even if there are none.
@@ -245,6 +257,7 @@ const TILTS = vec2f(0.7, 0.3);
 ${BITS_OF}
 ${PHASE_OF}
 ${TURN_BACK}
+${UNPACK_HIT}
 struct Ray { origin: vec3f, direction: vec3f, inverse: vec3f }
 
 // A stretch of a ray. It is empty if near > far.
@@ -1190,10 +1203,6 @@ fn traceMain(@builtin(global_invocation_id) id: vec3u) {
   textureStore(output, id.xy, vec4u(packHit(nearest, id.xy)));
 }
 
-// Steps for each doubling of a distance, which can have up to 32 of those.
-const DISTANCE_STEPS = 2048.0;
-const IS_PACKED_COLOR = 0x8000u;
-
 // Many frames are kept, so a hit has to fit into 32 bits. The upper half is the logarithm of the
 // distance. The lower half is the surface, or for average colors 5 bits per channel. Those are
 // rounded up or down at random, so that averages of many rays are exact.
@@ -1312,11 +1321,6 @@ fn followMain(@builtin(position) position: vec4f) -> @location(0) vec4f {
     }
   }
   return vec4f(color / count, 1);
-}
-
-// How far away what a ray has hit is. The background is as far as possible.
-fn distanceOf(hit: u32) -> f32 {
-  return select(exp2((f32(hit >> 16) + 0.5) / DISTANCE_STEPS), 1e20, hit == 0);
 }
 
 // Where a camera sees a point, as a share of the image, and at which distance.

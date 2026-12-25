@@ -7,6 +7,7 @@ import { unionOf, type Extent } from "./loose-layers";
 import { boxOfCopy, COPY_NUMBERS, type Macro } from "./macros";
 import { buffersOf, extentOf, type LayerBatch, type PackedLayer } from "./pack-layer";
 import { packLayers } from "./pack-layers";
+import { nameBuffers } from "./shape-names";
 
 export type DesignRequest =
   | {
@@ -61,7 +62,8 @@ self.onmessage = async ({ data }: MessageEvent<DesignRequest>) => {
   const { name, source, techs } = data;
   try {
     const layout = await read(source, techs);
-    post({ kind: "layout", layout }, [layout.cells.buffer]);
+    const { cells, names } = layout;
+    post({ kind: "layout", layout }, [cells.buffer, ...(names ? nameBuffers(names) : [])]);
   } catch (error) {
     const reason = error instanceof Error ? error.message : String(error);
     post({ kind: "error", error: `Could not read ${name}: ${reason}` });

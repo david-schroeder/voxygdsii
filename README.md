@@ -49,6 +49,14 @@ example](#example-design).
 The list on the left shows and hides layers. Point at a layer and choose _only_ to hide all others.
 Hidden layers stay hidden in other layouts of the same PDK, until you reload the page.
 
+### Selecting a shape
+
+Click a shape to highlight it. The panel on the right tells its layer, size and position in the file,
+and the standard cell or repeated block that it is in. If the file has names of nets and instances, as
+those from OpenROAD do, it shows them as well. Vias take the name of the metal that they touch.
+
+Everything on the same layer that is connected counts as one shape.
+
 ### Controls
 
 | Input                    | Action                  |
@@ -56,6 +64,8 @@ Hidden layers stay hidden in other layouts of the same PDK, until you reload the
 | Drag                     | Orbit                   |
 | Right-drag or arrow keys | Pan                     |
 | Scroll                   | Zoom towards the cursor |
+| Click                    | Select a shape          |
+| Escape                   | Deselect                |
 
 Arrow keys work once you have clicked the viewport. The panel on the right shows which GPU is in
 use, how fast it draws, and what takes memory. The viewer asks for the discrete GPU, but browsers

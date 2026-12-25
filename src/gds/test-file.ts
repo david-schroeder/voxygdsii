@@ -48,6 +48,12 @@ export const polygon = (layer: number, datatype: number, points: Points) => [
 export const rect = (layer: number, x0: number, y0: number, x1: number, y1: number) =>
   polygon(layer, 0, [x0, y0, x1, y0, x1, y1, x0, y1]);
 
+/** Gives an element a name, like OpenROAD does. */
+export const named = (name: string, element: readonly number[]) => [
+  ...element.slice(0, -END_OF_ELEMENT.length),
+  ...[record(0x2b02, 0, 1), record(0x2c06, ...text(name)), END_OF_ELEMENT].flat(),
+];
+
 interface Reference {
   mirrored?: boolean;
   /** In degrees. */

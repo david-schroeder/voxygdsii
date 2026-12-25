@@ -1,6 +1,7 @@
 import type { CellInfo, CellLibrary } from "./cell-library";
 import { NumberList, type LooseLayer } from "./loose-layers";
 import type { Macro } from "./macros";
+import type { LayoutNames } from "./shape-names";
 
 // How a placed cell fits into 32 bits. The site comes first, so sorting the numbers
 // sorts the cells by x.
@@ -19,6 +20,8 @@ export interface Layout {
   cellCount: number;
   boxCount: number;
   rowCount: number;
+  /** Where the corner of the first site is in the file, in grid units. Everything counts from there. */
+  origin: [x: number, y: number];
   /** Extent in nm. */
   min: [x: number, y: number, z: number];
   max: [x: number, y: number, z: number];
@@ -42,6 +45,8 @@ export interface Layout {
   /** How many more there are that nobody can see, because cells have metal all around them. */
   hiddenCount: number;
   skipped: Skipped;
+  /** What the file calls nets and instances. Null if it doesn't. */
+  names: LayoutNames | null;
 }
 
 /** What a file has, but can't be drawn yet. */
@@ -73,6 +78,9 @@ export function unpackCell(bits: number) {
 
 /** Collects cells in any order. */
 export class LayoutBuilder {
+  /** As in `Layout`. */
+  origin: Layout["origin"] = [0, 0];
+  names: LayoutNames | null = null;
   readonly skipped: Skipped = {
     ...{ cells: 0, shapes: new Map(), other: 0, missing: new Map(), tops: 0 },
   };
@@ -138,7 +146,7 @@ export class LayoutBuilder {
     const top = Math.max(...used.map(({ max }) => max[2]));
     const above = loose.map(({ layer }) => layers[layer]);
     return {
-      library,
+      ...{ library, origin: this.origin, names: this.names },
       cellCount: this.cells.length / 2,
       boxCount: this.boxCount,
       rowCount: this.rowCount,
@@ -171,6 +179,7 @@ export function singleCell(library: CellLibrary, name: string): Layout {
   const cell = library.cells.get(name);
   if (!cell) throw new Error(`${library.tech.name} has no cell called ${name}`);
   const builder = new LayoutBuilder(library);
+  builder.origin = cell.corner;
   builder.addCell(cell, 0, 0, false, false);
   return builder.finish();
 }

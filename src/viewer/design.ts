@@ -25,6 +25,7 @@ import {
   type Macro,
 } from "./macros";
 import { MaskFinder, ShapeMap } from "./masks";
+import { collectNames } from "./shape-names";
 import {
   chooseBinBits,
   cutJob,
@@ -145,8 +146,9 @@ export function sortDesign(gds: GdsFile, tech: Tech): SortedDesign {
   const placed = design.copies.placesOf(macros);
   const used = macros
     .map((macro, i) => {
-      const copies = copiesOf(placed[i], macro.jobs[0].origin, origin);
-      return { ...macro, placed: placed[i], copies };
+      const { x, y } = macro.jobs[0].origin;
+      const corner: Macro["corner"] = [x, y];
+      return { ...macro, corner, placed: placed[i], copies: copiesOf(placed[i], { x, y }, origin) };
     })
     .filter(({ copies }) => copies.length > 0)
     // Outer macros often hide those inside of them, so rays should search them first.
@@ -162,6 +164,17 @@ export function sortDesign(gds: GdsFile, tech: Tech): SortedDesign {
     loose: design.loose,
   });
   chooseBins([...jobs, ...used.flatMap(({ jobs }) => jobs)]);
+
+  builder.origin = [origin.x, origin.y];
+  builder.names = collectNames(
+    gds,
+    [design, ...used].flatMap((block) => {
+      const named = block.loose.filter(({ cell }) => cell?.names);
+      return "placed" in block ? placeInside(named, block.placed) : named;
+    }),
+    origin,
+    (name) => isClosed(name) || used.some((macro) => macro.name === name),
+  );
 
   const { skipped } = builder;
   skipped.tops = otherTops.length;
@@ -198,15 +211,17 @@ export function sortDesign(gds: GdsFile, tech: Tech): SortedDesign {
       builder.hiddenCount += joined.hiddenCount;
       return describeLayer(grid, joined) ?? [];
     });
-    const finished = used.map(({ name, extent, copies }, i) => {
+    const finished = used.map(({ name, corner, extent, copies }, i) => {
       const own = inMacros[i].filter(({ stats }) => stats.count > 0);
-      return { name, extent, copies, layers: own.map(({ grid }) => grid) };
+      return { name, corner, extent, copies, layers: own.map(({ grid }) => grid) };
     });
     return builder.finish(described, finished);
   };
   return {
     ...{ jobs, finish },
-    macros: used.map(({ name, extent, copies, jobs }) => ({ name, extent, copies, jobs })),
+    macros: used.map(({ name, corner, extent, copies, jobs }) => ({
+      ...{ name, corner, extent, copies, jobs },
+    })),
   };
 }
 

@@ -15,6 +15,8 @@ import { TILE_SIZE, type Extent, type LayerGrid, type TileArea } from "./loose-l
 export interface Macro {
   /** Its name in the file. */
   name: string;
+  /** Where its corner is in the file, from the origin of the cell. */
+  corner: [x: number, y: number];
   /** Has all of its shapes outside the standard cells in it, from its corner. */
   extent: Extent;
   /** The layers that it has shapes on. */

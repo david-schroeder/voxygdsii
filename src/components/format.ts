@@ -15,6 +15,12 @@ export function formatTime(ms: number): string {
   return `${ms < 99.95 ? ms.toFixed(1) : ms.toFixed(0)} ms`;
 }
 
+/** A length in nm without rounding it, because shapes are often only a few nm wide. */
+export function formatExactLength(nm: number): string {
+  const [value, unit] = Math.abs(nm) >= 1000 ? [nm / 1000, "µm"] : [nm, "nm"];
+  return `${value.toLocaleString("en-US", { maximumFractionDigits: 5 })} ${unit}`;
+}
+
 /** A length in nm, in µm or mm. */
 export function formatLength(nm: number): string {
   const [value, unit] = nm >= 999.95e3 ? [nm / 1e6, "mm"] : [nm / 1e3, "µm"];

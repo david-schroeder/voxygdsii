@@ -1,4 +1,5 @@
 import { RecordList } from "./record-list";
+import { TextTable } from "./text-table";
 
 /**
  * What a cell draws on one layer, in grid units. This is by far the largest part of a flat
@@ -25,6 +26,23 @@ export interface References {
 
 export const GRID_NUMBERS = 9;
 
+/**
+ * What a file calls the shapes in a cell and the cells that are placed in it. Place and route tools
+ * can write the names of nets and instances.
+ */
+export interface Names {
+  /**
+   * Three numbers for each shape with a name: x and y of a point in it, and the name in
+   * `GdsFile.texts`. The lowest LAYER_TAG_BITS of x and y together are the number of its layer in
+   * `GdsFile.namedLayers`, with the lower half in x.
+   */
+  shapes: RecordList;
+  /** Four numbers for each cell with a name: cell and orientation, x, y, and its name. */
+  cells: RecordList;
+}
+
+export const LAYER_TAG_BITS = 4;
+
 /** How a cell is turned. It is mirrored upside down before the rotation. */
 export interface Orientation {
   mirrored: boolean;
@@ -38,6 +56,8 @@ export interface GdsCell {
   references: References;
   /** Number of paths that are missing, because they are diagonal or have round ends. */
   skippedPaths: number;
+  /** Null if nothing in it has a name. */
+  names: Names | null;
 }
 
 export interface GdsFile {
@@ -46,6 +66,10 @@ export interface GdsFile {
   cells: Map<string, GdsCell>;
   /** Of all cells that are placed. They can be missing in the file. */
   names: string[];
+  /** What shapes and placed cells are called. `Names` has the numbers. */
+  texts: TextTable;
+  /** The layers of shapes with names, as made by `layerKey`. */
+  namedLayers: number[];
 }
 
 /** GDSII layer number and datatype as one number. */
@@ -58,6 +82,11 @@ export function layerKey(layer: number, datatype: number): number {
 const MIRRORED = 4;
 const ODD = 8;
 const NAME_SHIFT = 4;
+
+/** Packs what `unpackReference` takes apart. */
+export function packReference(name: number, { mirrored, quarterTurns }: Orientation): number {
+  return (name << NAME_SHIFT) | (mirrored ? MIRRORED : 0) | quarterTurns;
+}
 
 /** Takes the cell and orientation of a reference apart. The orientation is null if it is odd. */
 export function unpackReference(bits: number): { name: number; orientation: Orientation | null } {
@@ -85,10 +114,18 @@ const ENDEXTN = 0x3103;
 const LAYER = 0x0d02;
 const DATATYPE = 0x0e02;
 const XY = 0x1003;
+const PROPATTR = 0x2b02;
+const PROPVALUE = 0x2c06;
 const ENDEL = 0x1100;
 const BOX = 0x2d00;
 const BOXTYPE = 0x2e02;
 const ENDLIB = 0x0400;
+
+/** The property that OpenROAD writes names to. */
+const NAME_PROPERTY = 1;
+/** What it calls cells that only fill gaps. There are many, and their names tell nothing. */
+const FILLERS = ["FILLER_", "TAPCELL_", "PHY_"].map((name) => new TextEncoder().encode(name));
+const NO_NAME = -1;
 
 /** Files in the newer OASIS format start with "%SEMI-OASIS". */
 const OASIS = [0x25, 0x53, 0x45, 0x4d];
@@ -103,7 +140,10 @@ type Element = "other" | "outline" | "path" | "reference";
  */
 export class GdsParser {
   private readonly cells: GdsFile["cells"] = new Map();
-  private readonly names = new NameTable();
+  /** The names of placed cells. The same few come millions of times. */
+  private readonly names = new TextTable();
+  private readonly texts = new TextTable();
+  private readonly namedLayers: number[] = [];
   private nmPerUnit = 0;
   private cell = emptyCell();
   /** The start of a record that goes on in the next piece. */
@@ -128,6 +168,10 @@ export class GdsParser {
   private scale = 1;
   private columns = 1;
   private rows = 1;
+  private property = 0;
+  /** What the element is called, as a number in `texts`. */
+  private ownName = NO_NAME;
+  /** That of the last shape in the same cell that had one. */
 
   push(piece: Uint8Array): void {
     let bytes = piece;
@@ -153,7 +197,9 @@ export class GdsParser {
     if (!this.hasStarted) throw new Error("This is not a GDSII file");
     if (!this.hasEnded) throw new Error("The GDS file is cut off");
     if (!this.nmPerUnit) throw new Error("The GDS file does not state its units");
-    return { nmPerUnit: this.nmPerUnit, cells: this.cells, names: this.names.names };
+    const { nmPerUnit, cells, texts, namedLayers } = this;
+    const names = Array.from({ length: this.names.count }, (_, i) => this.names.get(i));
+    return { nmPerUnit, cells, names, texts, namedLayers };
   }
 
   /** Reads all complete records and returns how many bytes that were. */
@@ -244,10 +290,17 @@ export class GdsParser {
       case XY:
         this.readPoints(view, start, end);
         break;
+      case PROPATTR:
+        this.property = view.getInt16(start);
+        break;
+      case PROPVALUE:
+        this.readName(bytes, start, end);
+        break;
       case ENDEL:
         if (this.element === "outline") this.addOutline();
         else if (this.element === "path") this.addPath();
         else if (this.element === "reference") this.addReference();
+        if (this.ownName !== NO_NAME) this.addName();
         this.element = "other";
         break;
       case ENDLIB:
@@ -270,6 +323,41 @@ export class GdsParser {
     this.scale = 1;
     this.columns = 1;
     this.rows = 1;
+    this.ownName = NO_NAME;
+  }
+
+  private readName(bytes: Uint8Array, start: number, end: number): void {
+    if (this.property !== NAME_PROPERTY || this.element === "other") return;
+    const isFiller =
+      this.element === "reference" &&
+      FILLERS.some((name) => name.every((byte, i) => bytes[start + i] === byte));
+    if (!isFiller && end > start) this.ownName = this.texts.indexOf(bytes, start, end);
+  }
+
+  /** Keeps the name of the element, with a place that finds it again. */
+  private addName(): void {
+    const { points, cell } = this;
+    cell.names ??= { shapes: new RecordList(), cells: new RecordList() };
+    const { shapes, cells } = cell.names;
+    if (this.element === "reference") {
+      // The name of a whole grid says little about each cell in it.
+      if (this.columns > 1 || this.rows > 1) return;
+      cells.append([this.referenceBits(), points[0], points[1], this.ownName]);
+      return;
+    }
+    if (this.pointNumbers < 4) return;
+    const key = layerKey(this.layer, this.datatype);
+    let layer = this.namedLayers.indexOf(key);
+    if (layer < 0) layer = this.namedLayers.push(key) - 1;
+    // The middle of an edge or of a path's first segment is always in the shape.
+    const [x, y] = [(points[0] + points[2]) >> 1, (points[1] + points[3]) >> 1];
+    const mask = 2 ** LAYER_TAG_BITS - 1;
+    const packedX = (x << LAYER_TAG_BITS) | (layer & mask);
+    const packedY = (y << LAYER_TAG_BITS) | (layer >> LAYER_TAG_BITS);
+    // Leaves out what doesn't fit: more than 256 layers, or places that are centimeters away.
+    if (packedX >> LAYER_TAG_BITS !== x || packedY >> LAYER_TAG_BITS !== y) return;
+    if (layer > (mask << LAYER_TAG_BITS) + mask) return;
+    shapes.append([packedX, packedY, this.ownName]);
   }
 
   /** Some tools spread the points of large polygons over several records. */
@@ -366,15 +454,17 @@ export class GdsParser {
     }
   }
 
-  private addReference(): void {
-    const { angle, scale, points, columns, rows } = this;
+  private referenceBits(): number {
+    const { angle, scale, name, mirrored } = this;
     const quarterTurns = Math.round(angle / 90);
     const isOdd = Math.abs(angle - quarterTurns * 90) > 1e-6 || Math.abs(scale - 1) > 1e-9;
-    const bits =
-      (this.name << NAME_SHIFT) |
-      (isOdd ? ODD : 0) |
-      (this.mirrored ? MIRRORED : 0) |
-      (((quarterTurns % 4) + 4) % 4);
+    const turns = ((quarterTurns % 4) + 4) % 4;
+    return packReference(name, { mirrored, quarterTurns: turns }) | (isOdd ? ODD : 0);
+  }
+
+  private addReference(): void {
+    const { points, columns, rows } = this;
+    const bits = this.referenceBits();
     const [x, y] = points;
     if (columns === 1 && rows === 1) {
       const { single } = this.cell.references;
@@ -400,7 +490,7 @@ export function parseGds(bytes: Uint8Array): GdsFile {
 
 function emptyCell(): GdsCell {
   const references = { single: new Map(), grids: new RecordList() };
-  return { shapes: new Map(), references, skippedPaths: 0 };
+  return { shapes: new Map(), references, skippedPaths: 0, names: null };
 }
 
 const decoder = new TextDecoder();
@@ -410,32 +500,6 @@ function readText(bytes: Uint8Array, start: number, end: number): string {
   let last = end;
   while (last > start && bytes[last - 1] === 0) last--;
   return decoder.decode(bytes.slice(start, last));
-}
-
-/** Numbers the names of placed cells. The same few names come millions of times. */
-class NameTable {
-  readonly names: string[] = [];
-  private readonly bytes: Uint8Array[] = [];
-  /** The names with the same hash. */
-  private readonly byHash = new Map<number, number[]>();
-
-  indexOf(bytes: Uint8Array, start: number, end: number): number {
-    let hash = end - start;
-    for (let i = start; i < end; i++) hash = (Math.imul(hash, 31) + bytes[i]) | 0;
-    let candidates = this.byHash.get(hash);
-    if (!candidates) this.byHash.set(hash, (candidates = []));
-    for (const index of candidates) if (this.isEqual(index, bytes, start, end)) return index;
-    candidates.push(this.names.length);
-    this.bytes.push(bytes.slice(start, end));
-    return this.names.push(readText(bytes, start, end)) - 1;
-  }
-
-  private isEqual(index: number, bytes: Uint8Array, start: number, end: number): boolean {
-    const known = this.bytes[index];
-    if (known.length !== end - start) return false;
-    for (let i = 0; i < known.length; i++) if (known[i] !== bytes[start + i]) return false;
-    return true;
-  }
 }
 
 /** Reads GDS's own floating point format: sign, base-16 exponent, 56-bit fraction. */

@@ -7,6 +7,7 @@ import { coveredEnds, CoverageMapper, NO_MAPS, type CoveragePlan } from "./cover
 import type { DesignPlan } from "./design.worker";
 import type { FrameTime } from "./frame-history";
 import { GpuTimer } from "./gpu-timer";
+import { Highlight, type HighlightedShape } from "./highlight";
 import type { Layout } from "./layout";
 import type { LooseLayer } from "./loose-layers";
 import type { GpuMemory } from "./memory";
@@ -132,7 +133,7 @@ interface OldFrame {
  * The first pass stores what each ray hits. The second turns that into colors. While the camera
  * moves, it averages them with those that the rays of the latest frames have hit in the same place,
  * which smooths edges. While it rests, it adds them to an average that gets more precise with every
- * frame. The third pass shows the image.
+ * frame. The third pass shows the image, with the selected shape highlighted.
  * Post-processing effects belong after the first pass: it provides the distance for every
  * pixel, and for nearby cells the layer and the side of the box.
  */
@@ -157,6 +158,9 @@ export class Raytracer {
   private readonly sampler: GPUSampler;
   /** Null if the browser can't measure GPU time. */
   private readonly timer: GpuTimer | null;
+  private readonly highlight: Highlight;
+  /** The camera of the latest frame, and the index of what its rays have hit. */
+  private latestFrame: { eye: Eye; image: number } | null = null;
   private readonly uploaded = new Map<CellLibrary, UploadedLibrary>();
   private screen: Screen | null = null;
   /** The image that was drawn last. */
@@ -210,6 +214,7 @@ export class Raytracer {
     this.sorter = new Sorter(device);
     this.mapper = new CoverageMapper(device);
     this.timer = GpuTimer.create(device, 3);
+    this.highlight = new Highlight(device, format);
     this.sampler = device.createSampler({
       ...{ minFilter: "linear", magFilter: "linear", mipmapFilter: "linear" },
       maxAnisotropy: MAP_SAMPLES,
@@ -307,14 +312,19 @@ export class Raytracer {
     };
   }
 
-  /** Size of the image in GPU memory, in bytes. The browser's own copies come on top. */
+  /**
+   * Size of the image and of what is highlighted in it, in bytes of GPU memory. The browser's own
+   * copies come on top.
+   */
   get imageBytes(): number {
-    return this.screen ? this.canvas.width * this.canvas.height * IMAGE_PIXEL_BYTES : 0;
+    const pixels = this.screen ? this.canvas.width * this.canvas.height : 0;
+    return pixels * IMAGE_PIXEL_BYTES + this.highlight.bytes;
   }
 
   /** Forgets the images so far, because they don't show what there is now. */
   restart(): void {
     this.sampleCount = 0;
+    this.latestFrame = null;
     this.screen?.images.forEach((image) => (image.isEmpty = true));
     this.oldFrames = [];
   }
@@ -444,6 +454,7 @@ export class Raytracer {
         [other, view, { buffer: this.shareBuffer }],
       ),
     });
+    this.highlight.setHits(hits);
     this.screen = {
       textures: [hits, ...views.map(({ texture }) => texture)],
       writeHits: Array.from({ length: hitCount }, (_, baseArrayLayer) => {
@@ -538,18 +549,52 @@ export class Raytracer {
     shade.draw(3);
     shade.end();
 
+    this.latestFrame = { eye, image: hits };
+    this.drawImage(encoder, image, timer?.pass(SHOW));
+    timer?.finish(encoder);
+    this.device.queue.submit([encoder.finish()]);
+  }
+
+  /** Draws an image to the canvas, and what is highlighted over it. */
+  private drawImage(
+    encoder: GPUCommandEncoder,
+    image: Image,
+    timestampWrites?: GPURenderPassTimestampWrites,
+  ): void {
+    const { canvas, scene, latestFrame } = this;
     const show = encoder.beginRenderPass({
       colorAttachments: [
         { view: this.context.getCurrentTexture().createView(), loadOp: "clear", storeOp: "store" },
       ],
-      timestampWrites: timer?.pass(SHOW),
+      timestampWrites,
     });
     show.setPipeline(this.showPipeline);
     show.setBindGroup(0, image.show);
     show.draw(3);
+    if (scene && latestFrame) {
+      const { eye, image: hits } = latestFrame;
+      const position = eye.position.clone().divideScalar(scene.stored.layout.library.nmPerUnit);
+      const scale = canvas.width / (canvas.clientWidth || canvas.width);
+      this.highlight.draw(show, { ...eye, position }, [canvas.width, canvas.height], hits, scale);
+    }
     show.end();
+  }
 
-    timer?.finish(encoder);
+  /** Highlights a shape, or none, in the image that is there and in all that follow. */
+  highlightShape(shape: Pick<HighlightedShape, "layer" | "boxes"> | null): void {
+    if (!shape || !this.scene) {
+      this.highlight.set(null);
+    } else {
+      const { tech, nmPerUnit } = this.scene.stored.layout.library;
+      const { bottom, thickness } = tech.layers[shape.layer];
+      const [low, high] = [bottom, bottom + thickness].map((nm) => nm / nmPerUnit);
+      this.highlight.set({ ...shape, bottom: low, top: high });
+    }
+    const image = this.screen?.images[this.latest];
+    // Otherwise, there is a new one soon.
+    if (!this.latestFrame || !image || image.isEmpty) return;
+    const encoder = this.device.createCommandEncoder();
+    this.drawImage(encoder, image);
     this.device.queue.submit([encoder.finish()]);
   }
 

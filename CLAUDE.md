@@ -47,12 +47,18 @@ To launch the app and look at it, use the `run-viewer` skill.
   - `near-maps.ts` draws finer maps of what is near the camera, block by block, while it moves.
     `near-maps.wgsl.ts` has the shaders. `areas.wgsl.ts` has the part that both kinds of maps share.
   - `map-blocks.ts` cuts the finest maps of the whole layout into the same blocks, in the page's memory.
+  - `clicks.ts` tells clicks from drags. `shape-finder.ts` finds the shape that was clicked, with
+    `tiled-shapes.ts` for what is outside the cells. `shape-names.ts` finds the names of its net and
+    instance. `store-for-test.ts` sorts layouts without a GPU, so that tests can use them.
+  - `highlight.ts` draws the selected shape over the image, and `outline.ts` finds its edges.
+    `highlight.wgsl.ts` has the shaders.
   - `raytracer.ts` uploads layouts and runs the passes. `raytracer.wgsl.ts` has the shaders.
   - `smooth-zoom.ts` spreads the steps of the mouse wheel over several frames.
   - `gpu-timer.ts` measures how long each pass takes, `frame-history.ts` remembers it for the latest
     frames, and `memory.ts` describes what takes memory.
 - `src/gds/`: reading GDSII files.
   - `load.ts` streams a file through `parse.ts`, which keeps it as plain numbers in `record-list.ts`.
+  - `text-table.ts` keeps texts that come many times, like the names of nets, as bytes.
   - `walk.ts` finds all places of nested cells, and `rects.ts` splits polygons into rectangles.
     `clip.ts` does boolean operations on millions of rectangles.
   - `test-file.ts` writes files for the tests.
@@ -202,6 +208,13 @@ To launch the app and look at it, use the `run-viewer` skill.
   gets worse with every frame. What single rays have hit stays exact.
 - **Rays in moving images are in a random order** (`movingOffset`). With a fixed step between frames,
   rays can hit the same places again and again, because the camera also moves by the same step.
+- **Clicks search the page's memory, not the GPU.** That has all shapes, so it works from any distance,
+  where the GPU only has maps. `ShapeFinder` has to find the same shapes as the shaders. To check that,
+  compare it with what the rays of the second resting frame hit. The first one can use maps.
+- **Without a selection, highlights cost nothing.** They are drawn over the finished image, in the pass
+  that shows it. So selecting something doesn't trace any rays.
+- **Names are kept per shape in the file,** with a point in each. That is most of what they take. Boxes
+  and wires don't know their names, because loading merges and cuts them.
 - **Every shape is a box.** Only rectangles are stored, in grid units. Heights belong to the layer.
 - **Draw on demand.** Call `requestRender()` after a visible change. It starts a new image. Don't add
   a permanent loop. The canvas has `aria-busy="false"` once the image is finished.

@@ -4,9 +4,10 @@ import { totalTimeOf } from "@/viewer/frame-history";
 import type { Layout } from "@/viewer/layout";
 import { COPY_NUMBERS } from "@/viewer/macros";
 import type { LooseMemory } from "@/viewer/memory";
+import type { FoundShape } from "@/viewer/shape-finder";
 import type { Stats, View, Viewport } from "@/viewer/viewport";
 
-import { formatBytes, formatCount, formatLength, formatTime } from "./format";
+import { formatBytes, formatCount, formatExactLength, formatLength, formatTime } from "./format";
 import { FrameChart } from "./frame-chart";
 import { SidePanel } from "./side-panel";
 import styles from "./stats-panel.module.css";
@@ -21,7 +22,7 @@ interface Props {
 /** How many missing cells to list by name. */
 const LISTED_NAMES = 20;
 
-/** Tells how fast the renderer is, what takes memory, and what is in the layout. */
+/** Tells what is selected, how fast the renderer is, what takes memory, and what is in the layout. */
 export function StatsPanel({ viewport, view }: Props) {
   return (
     <SidePanel title="Statistics" minWidth={240} defaultWidth={288} maxWidth={520}>
@@ -34,6 +35,7 @@ function Sections({ viewport, view }: { viewport: Viewport; view: View }) {
   const stats = useSyncExternalStore(viewport.onStats, viewport.getStats);
   return (
     <div className={styles.sections}>
+      <Selection viewport={viewport} view={view} />
       <Performance view={view} stats={stats} gpuName={viewport.gpuName} />
       <GpuMemory view={view} stats={stats} />
       <PageMemory view={view} bytes={stats.pageBytes} />
@@ -41,6 +43,65 @@ function Sections({ viewport, view }: { viewport: Viewport; view: View }) {
       <Layers view={view} />
     </div>
   );
+}
+
+/** What is known about the shape that was clicked. */
+function Selection({ viewport, view }: { viewport: Viewport; view: View }) {
+  const shape = useSyncExternalStore(viewport.onSelection, viewport.getSelection);
+  if (!shape) {
+    return (
+      <section aria-label="Selected shape">
+        <h2>Selected shape</h2>
+        <p>Click a shape to see what it is.</p>
+      </section>
+    );
+  }
+  const { cell, blocks, instance, net, layer: index } = shape;
+  const layer = view.layout.library.tech.layers[index];
+  const { size, position } = placeOf(shape, view.layout);
+  return (
+    <section className={styles.selection} aria-label="Selected shape">
+      <h2>
+        Selected shape
+        <button type="button" onClick={() => viewport.select(null)}>
+          Deselect
+        </button>
+      </h2>
+      <dl>
+        <Fact name="Layer">
+          <span className={styles.swatch} style={{ background: layer.color }} />
+          {layer.name}
+        </Fact>
+        <Fact name="Size" hint="Along x and along y">
+          {size.map(formatExactLength).join(" × ")}
+        </Fact>
+        <Fact name="Height" hint="Where the layer is, from the silicon">
+          {layer.bottom} to {formatExactLength(layer.bottom + layer.thickness)}
+        </Fact>
+        <Fact name="Position" hint="Of the lower left corner in the file, along x and along y">
+          {position.map(formatExactLength).join(", ")}
+        </Fact>
+        {net !== null && <Fact name="Net">{net}</Fact>}
+        {cell !== null && <Fact name="Standard cell">{cell}</Fact>}
+        {instance !== null && <Fact name="Instance">{instance}</Fact>}
+        {blocks.length > 0 && (
+          <Fact name="Block" hint="A cell that the design has several times">
+            {blocks.join(" › ")}
+          </Fact>
+        )}
+      </dl>
+    </section>
+  );
+}
+
+/** How large a shape is, and where its lower left corner is in the file. Both are in nm. */
+function placeOf({ boxes }: FoundShape, { origin, library }: Layout) {
+  const low = [0, 1].map((axis) => Math.min(...boxes.map((box) => box[axis])));
+  const high = [2, 3].map((axis) => Math.max(...boxes.map((box) => box[axis])));
+  return {
+    size: low.map((v, axis) => (high[axis] - v) * library.nmPerUnit),
+    position: low.map((v, axis) => (v + origin[axis]) * library.nmPerUnit),
+  };
 }
 
 function Performance({ view, stats, gpuName }: { view: View; stats: Stats; gpuName: string }) {
@@ -129,7 +190,7 @@ function GpuMemory({ view: { tileCount }, stats }: { view: View; stats: Stats })
 
 /** `bytes` is what the browser says that the page uses, if it does. */
 function PageMemory({ view, bytes }: { view: View; bytes: number | null }) {
-  const { loose, cells, library } = view.memory;
+  const { loose, cells, library, names } = view.memory;
   const sum = (amountOf: (layer: LooseMemory) => number) => sumOf(loose, amountOf);
   const parts: Part[] = [
     ["Wires and vias", sum(({ wires }) => wires), "Shapes that lie on tracks"],
@@ -139,6 +200,7 @@ function PageMemory({ view, bytes }: { view: View; bytes: number | null }) {
     ["Placed cells", cells, "Which standard cell is where"],
     ["Cell library", library, "Shapes of the standard cells"],
   ];
+  if (names > 0) parts.push(["Names", names, "What the file calls nets and instances"]);
   const known = totalOf(parts);
   if (bytes !== null) {
     parts.push(["Other", Math.max(bytes - known, 0), "The app, and what it has shown before"]);

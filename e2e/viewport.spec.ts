@@ -3,7 +3,7 @@ import { gzipSync } from "node:zlib";
 
 import { expect, test, type Page } from "@playwright/test";
 
-import { gdsFile, rect, reference } from "../src/gds/test-file";
+import { gdsFile, named, rect, reference } from "../src/gds/test-file";
 import { captureFrames, warmUpGpu } from "./gpu";
 
 declare global {
@@ -76,10 +76,10 @@ function differenceFromSaved(page: Page) {
 
 const statistics = (page: Page) => page.getByRole("complementary", { name: "Statistics" });
 
-/** A number in the panel with statistics. */
-function fact(page: Page, name: string) {
+/** A number in the panel with statistics, or in a part of it. */
+function fact(page: Page, name: string, part = statistics(page)) {
   const term = page.getByRole("term").filter({ hasText: new RegExp(`^${name}$`) });
-  return statistics(page).locator("dl > div", { has: term }).getByRole("definition");
+  return part.locator("dl > div", { has: term }).getByRole("definition");
 }
 
 async function drag(page: Page, button: "left" | "right", dx: number, dy: number) {
@@ -324,6 +324,65 @@ test("hides layers near and far, and keeps them hidden in other layouts", async 
   expect((await settledCell(page)).area).toBeGreaterThan(1_000);
   await page.getByLabel("PDK").selectOption("sg13g2");
   await expect(layer("GatPoly")).toBeChecked();
+});
+
+test("tells what a clicked shape is, and highlights it until it is deselected", async ({
+  page,
+}) => {
+  await warmUpGpu(page);
+  await captureFrames(page);
+  await page.goto("/");
+  await expect(fact(page, "Standard cells")).toBeVisible();
+  // A small plate of ASAP7's M5 above the middle of a large one of M4.
+  const plates = [
+    named("clk", rect(50, 16_000, 16_000, 24_000, 24_000)),
+    named("data[3]", rect(40, 0, 0, 40_000, 40_000)),
+  ];
+  const buffer = Buffer.from(gdsFile({ plates }));
+  await page.getByLabel("GDSII file").setInputFiles({ name: "plates.gds", mimeType: "", buffer });
+  await expect(fact(page, "Shapes outside cells")).toHaveText("2");
+  await settle(page);
+  await page.evaluate(async () => {
+    window.savedFrame = await window.readFrame();
+  });
+  const selected = page.getByRole("region", { name: "Selected shape" });
+  const known = (name: string) => fact(page, name, selected);
+  const hint = selected.getByText("Click a shape to see what it is.");
+  await expect(hint).toBeVisible();
+
+  await page.mouse.click(CENTER.x, CENTER.y);
+  await expect(known("Layer")).toHaveText("M5");
+  await expect(known("Net")).toHaveText("clk");
+  await expect(known("Size")).toHaveText("8 µm × 8 µm");
+  await expect(known("Position")).toHaveText("16 µm, 16 µm");
+  await expect(hint).toBeHidden();
+  // The highlight is drawn although the image was finished before.
+  await expect.poll(() => differenceFromSaved(page)).toBeGreaterThan(1);
+
+  await page.keyboard.press("Escape");
+  await expect(hint).toBeVisible();
+  expect(await differenceFromSaved(page)).toBe(0);
+
+  // Without M5, the same place has M4. Hiding that as well leaves nothing to select.
+  const layer = (name: string) => page.getByRole("checkbox", { name, exact: true });
+  await layer("M5").uncheck();
+  await page.mouse.click(CENTER.x, CENTER.y);
+  await expect(known("Net")).toHaveText("data[3]");
+  await layer("M4").uncheck();
+  await expect(hint).toBeVisible();
+  await page.mouse.click(CENTER.x, CENTER.y);
+  await expect(hint).toBeVisible();
+
+  // Moving the camera is not a click, and keeps what is selected.
+  await page.getByRole("button", { name: "Show all" }).click();
+  await drag(page, "left", 60, 0);
+  await expect(hint).toBeVisible();
+  await page.mouse.click(CENTER.x, CENTER.y);
+  await expect(known("Layer")).toHaveText("M5");
+  await drag(page, "left", 60, 0);
+  await expect(known("Layer")).toHaveText("M5");
+  await page.getByRole("button", { name: "Deselect" }).click();
+  await expect(hint).toBeVisible();
 });
 
 test("opens designs with millions of shapes, which several workers read", async ({ page }) => {

@@ -25,6 +25,40 @@
   font-weight: 600;
 }
 
+/* It stays in view while the rest is scrolled. */
+.sections .selection {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background: var(--background);
+  border-bottom: 1px solid var(--line);
+}
+
+.sections .selection + section {
+  border-top: none;
+}
+
+.selection button {
+  padding: 0 0.4rem;
+  font: inherit;
+  font-size: 0.6875rem;
+  color: var(--foreground);
+  cursor: pointer;
+  background: #1c222b;
+  border: 1px solid #343c48;
+  border-radius: 4px;
+}
+
+.selection button:hover {
+  background: #262e39;
+}
+
+/* Names can be long. */
+.selection dd {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
 .sections p,
 .sections dl {
   margin: 0;

@@ -10,6 +10,7 @@ import {
   gdsFile,
   HEADER,
   integers,
+  named,
   nameOf,
   polygon,
   record,
@@ -174,4 +175,48 @@ test("joins outlines that are spread over several records", () => {
     ...[12, 0, 0, 9, 0, 9, 9],
     ...[5, 9, 5, 5, 0, 5],
   ]);
+});
+
+test("keeps the names that OpenROAD gives to nets and instances", () => {
+  const path = [record(0x0900), record(0x0d02, 0, 30), record(0x0f03, ...integers(4))].flat();
+  const segment = [...path, ...xy(-9, 5, 11, 5), ...END_OF_ELEMENT];
+  const other = record(0x2b02, 0, 2);
+  const gds = parseGds(
+    gdsFile({
+      top: [
+        named("clk", segment),
+        named("clk", rect(20, 0, 0, 10, 8)),
+        rect(20, 50, 0, 60, 8),
+        named("odd length", rect(20, -20, -30, -10, -22)),
+        [
+          ...rect(20, 1, 1, 2, 2).slice(0, -4),
+          ...other,
+          ...record(0x2c06, 65, 65),
+          ...END_OF_ELEMENT,
+        ],
+        named("u_1", reference("INV", 7, -8, { mirrored: true, angle: 90 })),
+        named("FILLER_0_1", reference("INV", 70, 0)),
+        named("grid", reference("INV", 0, 0, { grid: [2, 3, 10, 10] })),
+      ],
+      other: [named("clk", rect(30, 0, 0, 2, 2))],
+      none: [rect(20, 0, 0, 1, 1)],
+    }),
+  );
+  expect(gds.namedLayers).toEqual([layerKey(30, 0), layerKey(20, 0)]);
+  const shapesIn = (cell: string) =>
+    numbersIn(gds.cells.get(cell)!.names!.shapes).map((v, i) => (i % 3 < 2 ? v : gds.texts.get(v)));
+  const { cells } = gds.cells.get("top")!.names!;
+  expect(shapesIn("top")).toEqual([
+    ...[1 << 4, 5 << 4, "clk"],
+    ...[(5 << 4) | 1, 0, "clk"],
+    ...[(-15 << 4) | 1, -30 << 4, "odd length"],
+  ]);
+  const [bits, x, y, name] = numbersIn(cells);
+  expect(cells).toHaveLength(4);
+  expect([x, y, gds.texts.get(name)]).toEqual([7, -8, "u_1"]);
+  expect(unpackReference(bits)).toEqual({
+    ...{ name: gds.names.indexOf("INV"), orientation: { mirrored: true, quarterTurns: 1 } },
+  });
+  expect(shapesIn("other")).toEqual([1 << 4, 0, "clk"]);
+  expect(gds.cells.get("none")!.names).toBeNull();
 });

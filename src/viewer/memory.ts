@@ -1,3 +1,4 @@
+import { nameBuffers } from "./shape-names";
 import type { StoredLayer, StoredLayout, StoredTiles } from "./stored-layout";
 
 /** What a layout takes in GPU memory, in bytes. The image isn't part of it. */
@@ -30,17 +31,21 @@ export interface PageMemory {
   loose: LooseMemory[];
   cells: number;
   library: number;
+  /** What the file calls nets and instances. */
+  names: number;
 }
 
 /** All of the layout stays in the page's memory, and the GPU gets what it needs from there. */
 export function pageMemoryOf({ layout, cells, rows, loose, macros }: StoredLayout): PageMemory {
   const { layerData, cellData, runData, rectData } = layout.library;
+  const names = layout.names ? nameBuffers(layout.names) : [];
   return {
     loose: loose.map(({ tiles, map }, i) =>
       looseMemoryOf([tiles, ...macros.map(({ layers }) => layers[i])], map),
     ),
     cells: cells.byteLength + rows.byteLength,
     library: totalOf([layerData, cellData, runData, rectData]),
+    names: totalOf(names),
   };
 }
 

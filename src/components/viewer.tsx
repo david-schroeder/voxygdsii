@@ -128,7 +128,9 @@ export function Viewer({ designs }: Props) {
               onHideLayers={(hidden) => setView({ ...view, ...viewport.hideLayers(hidden) })}
             />
             <footer className={styles.bar}>
-              <span>Drag to orbit · Right-drag or arrow keys to pan · Scroll to zoom</span>
+              <span>
+                Drag to orbit · Right-drag or arrow keys to pan · Scroll to zoom · Click to select
+              </span>
               <button type="button" onClick={() => viewport.resetView()}>
                 Reset view
               </button>
