@@ -4,7 +4,7 @@ import type { Tech } from "@/pdk/tech";
 import { sortDesign, techOf } from "./design";
 import type { Layout } from "./layout";
 import { unionOf, type Extent } from "./loose-layers";
-import { binBitsOf, buffersOf, extentOf, type LayerBatch } from "./pack-layer";
+import { buffersOf, extentOf, type LayerBatch } from "./pack-layer";
 import { packLayers } from "./pack-layers";
 
 export type DesignRequest =
@@ -75,7 +75,7 @@ async function read(source: string | File, techs: Tech[]): Promise<Layout> {
   const extents = jobs.map(extentOf);
   const plan: DesignPlan = {
     ...{ tech: techs.indexOf(tech), nmPerUnit: gds.nmPerUnit },
-    layers: jobs.map((job) => ({ layer: job.layer, binBits: binBitsOf(job) })),
+    layers: jobs.map(({ layer, binBits }) => ({ layer, binBits })),
     extent: extents.length > 0 ? extents.reduce(unionOf) : null,
   };
   post({ kind: "plan", plan });

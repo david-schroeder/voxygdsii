@@ -6,7 +6,8 @@ import { parseGds, type GdsFile } from "@/gds/parse";
 import { gdsFile, polygon, rect as drawRect, reference } from "@/gds/test-file";
 import { PDKS } from "@/pdk";
 
-import { readDesign, techOf } from "./design";
+import { clipJob } from "./clip-layer";
+import { readDesign, sortDesign, techOf } from "./design";
 import { unpackCell, type Layout } from "./layout";
 import { unpackWire, type ShapeBatch } from "./loose-layers";
 
@@ -100,8 +101,6 @@ describe("readDesign", () => {
           ...[rect(20, 0, 40, 90, 58), rect(20, 0, 30, 90, 60), rect(20, 0, 0, 18, 90)],
           // A corner, which takes two boxes, and something that isn't part of the chip.
           ...[polygon(20, 0, corner), slanted, rect(99, 0, 0, 10, 10)],
-          // Gates are cut by another layer.
-          rect(7, 0, 0, 20, 270),
         ],
       ),
       tech,
@@ -111,7 +110,59 @@ describe("readDesign", () => {
       M2: { wires: 3, pieces: 3 + 2 },
     });
     expect(read.layout.looseCount).toBe(2 + 3 + 5);
-    expect(skippedIn(read.layout)).toEqual({ M2: 1, Gate: 1 });
+    expect(skippedIn(read.layout)).toEqual({ M2: 1 });
+  });
+
+  test("cuts layers with those of all cells, and of standard cells next to them", () => {
+    const { jobs } = sortDesign(
+      design(
+        // The second inverter is too far away to matter.
+        [cell(0, 0), cell(108_000, 0), cell(200, 0, {}, "ACTIVE"), cell(240, 0, {}, "GATE")],
+        [
+          // Fins only exist in active areas and up to 19 nm next to them.
+          rect(2, -300, 37, 400, 44),
+          // The left half of the active area is NMOS, and the right half is PMOS.
+          ...[rect(12, 150, 0, 250, 100), rect(13, 250, 0, 350, 100)],
+          ...[rect(10, 230, 20, 270, 40), rect(17, 190, 0, 310, 18), rect(16, 210, -5, 230, 30)],
+        ],
+        { ACTIVE: [rect(11, 0, 0, 100, 100)], GATE: [rect(7, 0, 0, 20, 60)] },
+      ),
+      tech,
+    );
+    const names = jobs.map(({ layer }) => tech.layers[layer].name);
+    const rects = jobs.map((job) => {
+      const list = clipJob(job).job.drawings.flatMap(({ rects }) => [...rects[0]]);
+      const sizes = list.map((value) => value * library.nmPerUnit);
+      return Array.from({ length: list.length / 4 }, (_, i) => sizes.slice(i * 4, i * 4 + 4));
+    });
+    const inNm = Object.fromEntries(names.map((name, i) => [name, rects[i]]));
+    expect(inNm).toMatchObject({
+      Fin: [
+        // The active area of the inverter.
+        [46 - 19, 37, 116 + 19, 44],
+        [200 - 19, 37, 300 + 19, 44],
+      ],
+      Gate: [
+        [240, 0, 260, 20],
+        [240, 40, 260, 60],
+      ],
+      // Spacers keep 9 nm next to the gate free.
+      "S/D epi (NMOS)": [
+        [200, 0, 231, 60],
+        [200, 60, 250, 100],
+      ],
+      "S/D epi (PMOS)": [
+        [269, 0, 300, 60],
+        [250, 60, 300, 100],
+      ],
+      LISD: [
+        [190, 0, 210, 18],
+        [230, 0, 310, 18],
+      ],
+    });
+    const { keepInside } = jobs[names.indexOf("Fin")];
+    const places = keepInside!.drawings.map((drawing) => drawing.places.flatMap((p) => [...p]));
+    expect(places).toEqual([[200, 0].map(nm), [0, 0]]);
   });
 
   test("keeps rows of vias together in any orientation", () => {

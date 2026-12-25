@@ -3,14 +3,16 @@ import { placeCells, topCells, type PlacedCell } from "@/gds/walk";
 import type { Tech } from "@/pdk/tech";
 
 import { isStandardCell, packCells, type CellInfo, type CellLibrary } from "./cell-library";
+import { turnBox, type Drawing } from "./drawings";
 import { LayoutBuilder, type Layout } from "./layout";
 import type { ShapeBatch } from "./loose-layers";
+import { MaskFinder, ShapeMap } from "./masks";
 import {
+  chooseBinBits,
   cutJob,
   joinParts,
   packLayer,
   splitLayer,
-  turnBox,
   type LayerJob,
   type PackedLayer,
 } from "./pack-layer";
@@ -75,8 +77,7 @@ export function sortDesign(gds: GdsFile, tech: Tech): SortedDesign {
   builder.skipped.tops = otherTops.length;
   builder.skipped.other = skipped;
   const origin = addStandardCells(builder, library, placed);
-  const others = placed.filter(({ name }) => !cells.has(name));
-  const jobs = layerJobs(builder, library, origin, others);
+  const jobs = layerJobs(gds, builder, library, origin, placed);
   const finish = (layers: PackedLayer[]) => {
     for (const [i, { hiddenCount, slantedCount }] of layers.entries()) {
       if (slantedCount > 0) builder.skipShapes(jobs[i].layer, slantedCount);
@@ -128,44 +129,55 @@ function addStandardCells(
 
 /** Sorts what lies outside the standard cells by layer. They have to be in the layout already. */
 function layerJobs(
+  gds: GdsFile,
   builder: LayoutBuilder,
   library: CellLibrary,
   origin: { x: number; y: number },
   placed: PlacedCell[],
 ): LayerJob[] {
   const { layers } = library.tech;
-  const drawnAs = new Map<number, { layer: number; isFill: boolean }>();
+  // Several layers can come from the same one in the file, like both kinds of S/D epi.
+  const drawnAs = new Map<number, { layer: number; isFill: boolean }[]>();
+  const addKey = (key: number, layer: number, isFill: boolean) =>
+    drawnAs.set(key, [...(drawnAs.get(key) ?? []), { layer, isFill }]);
   for (const [layer, { gds, fill }] of layers.entries()) {
-    drawnAs.set(layerKey(...gds), { layer, isFill: false });
-    if (fill) drawnAs.set(layerKey(...fill), { layer, isFill: true });
+    addKey(layerKey(...gds), layer, false);
+    if (fill) addKey(layerKey(...fill), layer, true);
   }
 
-  const inCells = new Set([...library.cells.values()].flatMap(({ layers }) => [...layers]));
   const { missing } = builder.skipped;
-  const jobs = new Map<number, LayerJob>();
-  for (const { name, cell, count, places, ...orientation } of placed) {
+  const loose = placed.filter(({ name }) => !library.cells.has(name));
+  const drawings = new Map<number, Drawing[]>();
+  for (const { name, cell, count, places, ...orientation } of loose) {
     if (!cell) missing.set(name, (missing.get(name) ?? 0) + count);
     for (const [key, shapes] of cell?.shapes ?? []) {
-      const drawn = drawnAs.get(key);
-      // Labels, outlines and other drawings that aren't part of the chip.
-      if (!drawn) continue;
-      const { layer, isFill } = drawn;
-      // So far, layers can only cut others within standard cells.
-      if (layers[layer].keepInside || layers[layer].cutBy) {
-        builder.skipShapes(layer, shapes.count * count);
-        continue;
+      // Labels, outlines and other drawings that aren't part of the chip are on none.
+      for (const { layer, isFill } of drawnAs.get(key) ?? []) {
+        const [rects, outlines] = [shapes.rects, shapes.outlines].map((list) => [...list.chunks()]);
+        const known = drawings.get(layer) ?? [];
+        drawings.set(layer, known);
+        known.push({ rects, outlines, isFill, orientation, places });
       }
-      let job = jobs.get(layer);
-      if (!job) {
-        // Only cells that have the layer can hide something on it.
-        const cells = inCells.has(layer) ? builder.placedCells : null;
-        jobs.set(layer, (job = { library, layer, origin, cells, drawings: [] }));
-      }
-      const [rects, outlines] = [shapes.rects, shapes.outlines].map((list) => [...list.chunks()]);
-      job.drawings.push({ rects, outlines, isFill, orientation, places });
     }
   }
-  return [...jobs.values()];
+
+  // Most designs have such layers only in standard cells, and then there is nothing to do.
+  const masked = [...drawings.keys()].filter((i) => layers[i].keepInside || layers[i].cutBy);
+  const near = new ShapeMap(masked.flatMap((layer) => drawings.get(layer)!));
+  const standardCells = placed.filter(({ name }) => library.cells.has(name));
+  const masks = new MaskFinder(gds, loose, standardCells, near);
+  const inCells = new Set([...library.cells.values()].flatMap(({ layers }) => [...layers]));
+  return [...drawings].map(([layer, own]) => {
+    const { keepInside, cutBy } = layers[layer];
+    const cut = cutBy && masks.find(cutBy);
+    return {
+      ...{ library, layer, origin, drawings: own },
+      // Only cells that have the layer can hide something on it.
+      cells: inCells.has(layer) ? builder.placedCells : null,
+      binBits: chooseBinBits(library, layer, cut ? [own, cut.drawings] : [own]),
+      ...{ keepInside: keepInside && masks.find(keepInside), cutBy: cut },
+    };
+  });
 }
 
 /**

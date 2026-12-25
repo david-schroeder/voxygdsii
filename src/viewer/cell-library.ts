@@ -274,7 +274,7 @@ export function isStandardCell(gds: GdsFile, tech: Tech, name: string): boolean 
  * Collects everything in a cell, including the cells in it. Returns null if some of it is missing
  * or can't be placed, because of odd angles.
  */
-function outlinesOf(gds: GdsFile, name: string): Outlines | null {
+export function outlinesOf(gds: GdsFile, name: string): Outlines | null {
   const { placed, skipped } = placeCells(gds, name);
   if (skipped > 0 || placed.some(({ cell }) => !cell)) return null;
   const outlines: Outlines = new Map();

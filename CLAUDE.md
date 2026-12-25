@@ -28,6 +28,9 @@ To launch the app and look at it, use the `run-viewer` skill.
   - `pack-layer.ts` turns the shapes of a layer into wires and boxes. `pack-layers.ts` does that for
     all layers, in several `layer.worker.ts` if the design is large. Layers with many shapes are
     split into parts.
+  - `drawings.ts` has helpers for what a cell draws at all its places.
+  - `masks.ts` finds what keeps or cuts a layer outside the standard cells, like gates cut S/D epi.
+    `clip-layer.ts` applies that before the layer is packed.
   - `layout.ts` packs placed cells, in any order. It also makes rows of random cells.
   - `loose-layers.ts` cuts wires and boxes into square tiles, and packs them into batches for the GPU.
   - `cell-cover.ts` finds shapes that cells hide, like the lowest power rails.
@@ -45,6 +48,7 @@ To launch the app and look at it, use the `run-viewer` skill.
 - `src/gds/`: reading GDSII files.
   - `load.ts` streams a file through `parse.ts`, which keeps it as plain numbers in `record-list.ts`.
   - `walk.ts` finds all places of nested cells, and `rects.ts` splits polygons into rectangles.
+    `clip.ts` does boolean operations on millions of rectangles.
   - `test-file.ts` writes files for the tests.
 - `src/pdk/`: one tech file per PDK (layer heights, colors and tracks) and their validator
 - `public/pdks/`: the PDKs' standard cells as gzipped GDSII, with their licenses. Git ignores the
@@ -100,6 +104,10 @@ To launch the app and look at it, use the `run-viewer` skill.
   of. Don't create objects or look things up by name for each.
 - **Shapes that cells hide are dropped**, and counted in `Layout.hiddenCount`. Only what lies fully
   inside the metal of the cells in one row is hidden.
+- **`keepInside` and `cutBy` apply across cells.** Blocks like SRAMs draw fins, gates and gate cuts in
+  different cells, so `clipJob` works on the placed shapes of all of them, and of standard cells next
+  to them. It doesn't work the other way: standard cells are shared by all their places, so nothing
+  outside can cut them. After changing it, compare the layers with KLayout's boolean operations.
 - **Never drop shapes silently.** Count what can't be drawn in `Layout.skipped`. The panel
   with statistics shows it.
 - **All loose shapes share one buffer**, the one with the tiles. The trace pass uses all 8 storage

@@ -118,6 +118,39 @@ describe("packLayer", () => {
     expect(expectSameInParts(jobs, 150)).toBeGreaterThan(3);
   });
 
+  test("covers the same in parts if other layers cut this one", () => {
+    // Long fins with active areas of different sizes on them. Pieces can be split differently
+    // where a part ends, so compare the area that they cover.
+    const nm = (value: number) => value * 4;
+    const box = (layer: number, x: number, y: number, width: number, height: number) =>
+      rect(layer, nm(x), nm(y), nm(x + width), nm(y + height));
+    const fins = Array.from({ length: 300 }, (_, i) => box(2, -40_000, i * 540, 170_000, 7));
+    const areas = Array.from({ length: 1200 }, (_, i) =>
+      box(11, ((i * 7919) % 160_000) - 40_000, ((i * 6101) % 300) * 540 - 20, 200 + (i % 900), 60),
+    );
+    const { jobs } = sortDesign(parseGds(gdsFile({ top: [...fins, ...areas] }, 0.25)), tech);
+    const job = jobs.find(({ layer }) => tech.layers[layer].name === "Fin")!;
+    const areaIn = (contents: string[]) => {
+      const byBin = new Map<string, number>();
+      for (const piece of contents) {
+        const [tile, row, low, high] = piece.split(",");
+        const { binBits } = job;
+        // Its corners, and the column of the bin after a bit for fill.
+        const [x0, y0, x1, y1] = [0, 1, 2, 3].map((i) =>
+          bitsOf(Number(low), Number(high), i * binBits, binBits),
+        );
+        const column = bitsOf(Number(low), Number(high), 4 * binBits + 1, TILE_BITS - binBits);
+        const bin = [tile, row, column].join();
+        byBin.set(bin, (byBin.get(bin) ?? 0) + (x1 + 1 - x0) * (y1 + 1 - y0));
+      }
+      return byBin;
+    };
+    const [whole, cut] = [pack(job), pack(job, 700)];
+    expect(cut.count).toBeGreaterThan(3);
+    expect(areaIn(whole.contents).size).toBeGreaterThan(1000);
+    expect(areaIn(cut.contents)).toEqual(areaIn(whole.contents));
+  });
+
   // Has cells that hide some shapes.
   const path = `public${designs[0].url}`;
   test.skipIf(!existsSync(path))("does so for gcd", () => {

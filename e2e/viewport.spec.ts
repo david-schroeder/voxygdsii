@@ -331,12 +331,13 @@ test("opens designs with millions of shapes, which several workers read", async 
   await captureFrames(page);
   await page.goto("/");
   await expect(fact(page, "Standard cells")).toBeVisible();
-  // A via with metal on both ends, 1000 x 1400 times.
-  const via = [19, 21, 20].map((layer) => rect(layer, -36, -36, 36, 36));
+  // V1, and LIG that cuts LISD in half, 1000 x 1400 times. Two workers need the shapes of LIG.
+  const via = [21, 17].map((layer) => rect(layer, -36, -36, 36, 36));
+  via.push(rect(16, -12, -36, 12, 36));
   const grid = reference("VIA", 180, 180, { grid: [1000, 1400, 144, 1080] });
   const buffer = Buffer.from(gdsFile({ VIA: via, top: [grid] }, 0.25));
   await page.getByLabel("GDSII file").setInputFiles({ name: "vias.gds", mimeType: "", buffer });
-  await expect(fact(page, "Shapes outside cells")).toHaveText("4,200,000");
+  await expect(fact(page, "Shapes outside cells")).toHaveText("5,600,000");
   expect((await settledCell(page)).area).toBeGreaterThan(10_000);
 });
 

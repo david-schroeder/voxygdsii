@@ -1,4 +1,6 @@
 import type { LayerReply, LayerRequest } from "./layer.worker";
+import type { Mask } from "./clip-layer";
+import type { Drawing } from "./drawings";
 import { HELD_SHAPES } from "./loose-layers";
 import {
   countShapes,
@@ -20,8 +22,9 @@ const MOST_WORKERS = 6;
 const MOST_UNSORTED = 2;
 /** With fewer shapes, starting workers takes longer than it saves. */
 const MIN_SHAPES = 4_000_000;
-/** Shapes on layers that cells have, too, take about this many times as long. */
-const COVER_COST = 2.5;
+// How much longer shapes take on layers that cells have, too, and on those that others cut.
+const COVER_COST = 1.5;
+const CLIP_COST = 2;
 
 /** Takes a batch of the job with the given index. More only follow once it is done with some. */
 export type TakeBatch = (job: number, batch: LayerBatch) => Promise<void>;
@@ -64,6 +67,7 @@ export async function packLayers(jobs: LayerJob[], take: TakeBatch): Promise<Pac
     // The longest first, so that no worker is left with one at the end.
     waiting.sort((a, b) => b.cost - a.cost);
   };
+  const shared = sharedBuffers(jobs);
   let isSplitting = true;
   await new Promise<void>((resolve, reject) => {
     const work = async (worker: LayerWorker, task: Task) => {
@@ -85,9 +89,9 @@ export async function packLayers(jobs: LayerJob[], take: TakeBatch): Promise<Pac
         if (split) {
           slantedCounts[index] = split.slantedCount;
           // The parts have all that is needed.
-          job.drawings = [];
+          letGo(job);
           add(...tasksOf(index, split));
-        } else add(taskOf(index, job));
+        } else add(taskOf(index, job, shared));
         startNext();
         // Lets the workers hand over what they have.
         await new Promise((resolve) => setTimeout(resolve));
@@ -97,7 +101,11 @@ export async function packLayers(jobs: LayerJob[], take: TakeBatch): Promise<Pac
     };
     const isLarge = (index: number) => countShapes(jobs[index]) > HELD_SHAPES;
     const indices = [...jobs.keys()];
-    add(...indices.filter((index) => !isLarge(index)).map((index) => taskOf(index, jobs[index])));
+    add(
+      ...indices
+        .filter((index) => !isLarge(index))
+        .map((index) => taskOf(index, jobs[index], shared)),
+    );
     startNext();
     splitAll(indices.filter(isLarge)).catch(reject);
   });
@@ -106,11 +114,12 @@ export async function packLayers(jobs: LayerJob[], take: TakeBatch): Promise<Pac
 }
 
 function costOf(job: LayerJob): number {
-  return countShapes(job) * (job.cells ? COVER_COST : 1);
+  const isClipped = job.keepInside !== undefined || job.cutBy !== undefined;
+  return countShapes(job) * (1 + (job.cells ? COVER_COST : 0) + (isClipped ? CLIP_COST : 0));
 }
 
-function taskOf(index: number, job: LayerJob): Task {
-  return { index, cost: costOf(job), prepare: () => takeAll(job) };
+function taskOf(index: number, job: LayerJob, shared: Set<ArrayBufferLike>): Task {
+  return { index, cost: costOf(job), prepare: () => takeAll(job, shared) };
 }
 
 function tasksOf(index: number, split: SplitLayer): Task[] {
@@ -121,19 +130,52 @@ function tasksOf(index: number, split: SplitLayer): Task[] {
     prepare: () => {
       const job = cutJob(split, part);
       left--;
-      if (left === 0) split.job.drawings = [];
+      if (left === 0) letGo(split.job);
       return job;
     },
   }));
 }
 
-/** Takes the shapes away from a job. Several jobs can have the same places, so it copies those. */
-function takeAll(job: LayerJob): LayerJob {
-  const drawings = job.drawings.map((drawing) => {
-    return { ...drawing, places: drawing.places.map((part) => part.slice()) };
-  });
+/** Takes the shapes away from a job. Copies what other jobs still need. */
+function takeAll(job: LayerJob, shared: Set<ArrayBufferLike>): LayerJob {
+  const take = (list: Int32Array) => (shared.has(list.buffer) ? list.slice() : list);
+  const takeDrawings = (drawings: Drawing[]) =>
+    drawings.map((drawing) => ({
+      ...drawing,
+      rects: drawing.rects.map(take),
+      outlines: drawing.outlines.map(take),
+      places: drawing.places.map(take),
+    }));
+  const takeMask = (mask: Mask | undefined) =>
+    mask && { ...mask, drawings: takeDrawings(mask.drawings) };
+  const [keepInside, cutBy] = [takeMask(job.keepInside), takeMask(job.cutBy)];
+  const taken = { ...job, drawings: takeDrawings(job.drawings), keepInside, cutBy };
+  letGo(job);
+  return taken;
+}
+
+function letGo(job: LayerJob): void {
   job.drawings = [];
-  return { ...job, drawings };
+  job.keepInside = undefined;
+  job.cutBy = undefined;
+}
+
+/** All lists of a job, except for its cells. */
+function listsOf({ drawings, keepInside, cutBy }: LayerJob): Int32Array[] {
+  return [drawings, keepInside?.drawings, cutBy?.drawings].flatMap((list) =>
+    (list ?? []).flatMap(({ rects, outlines, places }) => [...rects, ...outlines, ...places]),
+  );
+}
+
+/** Finds the memory that several lists use, such as the places of a cell with several layers. */
+function sharedBuffers(jobs: LayerJob[]): Set<ArrayBufferLike> {
+  const known = new Set<ArrayBufferLike>();
+  const shared = new Set<ArrayBufferLike>();
+  for (const { buffer } of jobs.flatMap(listsOf)) {
+    if (known.has(buffer)) shared.add(buffer);
+    known.add(buffer);
+  }
+  return shared;
 }
 
 /** Packs one layer or part at a time. */
@@ -164,12 +206,7 @@ class LayerWorker {
       };
       worker.onerror = ({ message }) => reject(new Error(message || "the worker failed"));
       const job = prepare();
-      const lists = job.drawings.flatMap(({ rects, outlines, places }) => [
-        rects,
-        outlines,
-        places,
-      ]);
-      const buffers = new Set(lists.flat().map(({ buffer }) => buffer));
+      const buffers = new Set(listsOf(job).map(({ buffer }) => buffer as ArrayBuffer));
       post({ kind: "pack", job, part }, [...buffers]);
     });
   }

@@ -1,11 +1,19 @@
-import type { Orientation } from "@/gds/parse";
-import { RecordList } from "@/gds/record-list";
-import { isRectilinear, toRects } from "@/gds/rects";
-import { turn } from "@/gds/walk";
 import { tracksOf, type Tracks } from "@/pdk/tech";
 
 import { CellCover } from "./cell-cover";
 import type { CellLibrary } from "./cell-library";
+import { clipJob, type Mask } from "./clip-layer";
+import {
+  copiesOf,
+  countRects,
+  drawingsIn,
+  extentOfAll,
+  pairsIn,
+  turnBox,
+  withoutOutlines,
+  type Box,
+  type Drawing,
+} from "./drawings";
 import {
   binBitsFor,
   describeLayer,
@@ -35,19 +43,13 @@ export interface LayerJob {
   origin: { x: number; y: number };
   /** All standard cells, as in `Layout.cells`, or null if they have nothing on this layer. */
   cells: Int32Array | null;
+  /** Bins are 2 ** binBits units wide on all of a layer. */
+  binBits: number;
   drawings: Drawing[];
-}
-
-/** What a cell draws on the layer, and all places where it has the same orientation. */
-export interface Drawing {
-  /** x0, y0, x1, y1 of each rectangle. */
-  rects: Int32Array[];
-  /** All other shapes, as in `Shapes.outlines`. */
-  outlines: Int32Array[];
-  isFill: boolean;
-  orientation: Orientation;
-  /** x, y of each place. */
-  places: Int32Array[];
+  /** If given, only the parts inside of this exist. As in `TechLayer`. */
+  keepInside?: Mask;
+  /** If given, the parts inside of this are removed. */
+  cutBy?: Mask;
 }
 
 /** Some of a layer's shapes, and how its tiles are arranged. */
@@ -91,8 +93,6 @@ export interface PackedLayer {
   slantedCount: number;
 }
 
-type Box = [x0: number, y0: number, x1: number, y1: number];
-
 /** Boxes of the same size, one step apart along the tracks. The step can be negative. */
 interface Row {
   first: Box;
@@ -110,9 +110,12 @@ const SAMPLED_SHAPES = 1e6;
  * holds all of them at once. For large layers, use `splitLayer` and `cutJob` first.
  */
 export function* packLayer(job: LayerJob, part?: LayerPart): Generator<LayerBatch, PackedPart> {
-  const source = new LayerSource(job, part);
-  const { grid, slantedCount } = source;
-  const packer = new LayerPacker(grid, part?.area ?? tilesIn(extentOf(job)), part?.tiles);
+  const area = part?.area ?? tilesIn(extentOf(job));
+  const { job: clipped, slantedCount: slantedBefore } = clipJob(job);
+  const source = new LayerSource(clipped, part);
+  const { grid } = source;
+  const slantedCount = source.slantedCount + slantedBefore;
+  const packer = new LayerPacker(grid, area, part?.tiles);
   source.visit(packer);
   for (const batch of packer.batches()) yield { grid, batch };
   return { grid, stats: packer.stats, slantedCount };
@@ -124,82 +127,50 @@ export function splitLayer(job: LayerJob, mostHeld = HELD_SHAPES): SplitLayer | 
   // To know roughly how many shapes there are, it doesn't matter which of them are hidden.
   const source = new LayerSource(job, { canSkipCover: true });
   const count = source.countRows();
-  if (count <= mostHeld) return null;
-  const { grid, drawings, slantedCount } = source;
+  const [keepInside, cutBy] = [job.keepInside, job.cutBy].map(
+    (mask) => mask && { ...mask, ...withoutOutlines(mask.drawings) },
+  );
+  const masks = [keepInside, cutBy].flatMap((mask) => mask ?? []);
+  const total = masks.reduce((sum, { drawings }) => sum + countRects(drawings), count);
+  if (total <= mostHeld) return null;
+  const { grid, drawings } = source;
+  const slantedCount = masks.reduce((sum, mask) => sum + mask.slantedCount, source.slantedCount);
   const area = tilesIn(extentOf(job));
   const step = Math.ceil(count / SAMPLED_SHAPES);
   const estimate = new TileEstimate(grid, area);
   source.visit(estimate, step);
-  const parts = estimate.planParts(mostHeld / step).map((tiles) => ({ grid, area, tiles }));
-  return { job: { ...job, drawings }, parts, slantedCount };
+  // Masks are about where the shapes are, so every part has its share of them.
+  const mostShapes = mostHeld * (count / total);
+  const parts = estimate.planParts(mostShapes / step).map((tiles) => ({ grid, area, tiles }));
+  return { job: { ...job, drawings, keepInside, cutBy }, parts, slantedCount };
 }
 
 /** Copies what a part of a layer needs, and leaves out most of the rest. */
 export function cutJob({ job }: SplitLayer, { area, tiles }: LayerPart): LayerJob {
-  const { library, origin, cells } = job;
+  const { library, origin, cells, keepInside, cutBy } = job;
   const [left, bottom, right, top] = extentOfTiles(area, tiles);
   const window: Box = [left + origin.x, bottom + origin.y, right + origin.x, top + origin.y];
-  const drawings = job.drawings.flatMap((drawing) => {
-    const [x0, y0, x1, y1] = boundsOf(drawing);
-    const range: Box = [window[0] - x1, window[1] - y1, window[2] - x0, window[3] - y0];
-    const places = pairsIn(drawing.places, range);
-    if (places.length === 0) return [];
-    return { ...drawing, places: [places], rects: rectsIn(drawing, places, window) };
-  });
-  if (!cells) return { ...job, drawings };
+  const maskIn = (mask: Mask | undefined): Mask | undefined => {
+    if (!mask) return undefined;
+    const [x0, y0, x1, y1] = window;
+    const wider: Box = [x0 - mask.growX, y0, x1 + mask.growX, y1];
+    return { ...mask, drawings: drawingsIn(mask.drawings, wider) };
+  };
+  const part: LayerJob = {
+    ...{ ...job, keepInside: maskIn(keepInside), cutBy: maskIn(cutBy) },
+    drawings: drawingsIn(job.drawings, window),
+  };
+  if (!cells) return part;
   // Cells can only hide what lies within one row, but the row can reach far out of the window.
   const row = library.tech.site.height / library.nmPerUnit;
   const rows: Box = [-Infinity, bottom / row - 2, Infinity, top / row + 1];
-  return { ...job, drawings, cells: pairsIn([cells], rows) };
+  return { ...part, cells: pairsIn([cells], rows) };
 }
 
-/** The pairs of numbers from some lists that lie inside a box. */
-function pairsIn(lists: Int32Array[], [x0, y0, x1, y1]: Box): Int32Array<ArrayBuffer> {
-  const isInside = (x: number, y: number) => x > x0 && x < x1 && y > y0 && y < y1;
-  let count = 0;
-  for (const list of lists) {
-    for (let i = 0; i < list.length; i += 2) if (isInside(list[i], list[i + 1])) count++;
-  }
-  const inside = new Int32Array(count * 2);
-  let next = 0;
-  for (const list of lists) {
-    for (let i = 0; i < list.length; i += 2) {
-      if (!isInside(list[i], list[i + 1])) continue;
-      inside[next++] = list[i];
-      inside[next++] = list[i + 1];
-    }
-  }
-  return inside;
-}
-
-/** The rectangles of a drawing that reach into a window at any of the places. */
-function rectsIn({ rects, orientation }: Drawing, places: Int32Array, window: Box): Int32Array[] {
-  const count = rects.reduce((sum, { length }) => sum + length / 4, 0);
-  // Cells with many places are small, so they are either in the window or not.
-  if (places.length / 2 > count) return rects.map((chunk) => chunk.slice());
-  return rects.map((chunk) => {
-    const inside = new Int32Array(chunk.length);
-    let next = 0;
-    for (let i = 0; i < chunk.length; i += 4) {
-      const [x0, y0, x1, y1] = turnBox(orientation, chunk, i);
-      const [left, bottom] = [window[0] - x1, window[1] - y1];
-      const [right, top] = [window[2] - x0, window[3] - y0];
-      for (let k = 0; k < places.length; k += 2) {
-        const [x, y] = [places[k], places[k + 1]];
-        if (x <= left || x >= right || y <= bottom || y >= top) continue;
-        for (let j = 0; j < 4; j++) inside[next++] = chunk[i + j];
-        break;
-      }
-    }
-    return inside.slice(0, next);
-  });
-}
-
-/** How many shapes a job has. */
-export function countShapes({ drawings }: LayerJob): number {
-  const lengthOf = (lists: Int32Array[]) => lists.reduce((sum, { length }) => sum + length, 0);
-  return drawings.reduce(
-    (sum, { rects, places }) => sum + ((lengthOf(rects) / 4) * lengthOf(places)) / 2,
+/** How many shapes a job has, with those of its masks. */
+export function countShapes({ drawings, keepInside, cutBy }: LayerJob): number {
+  return [drawings, keepInside?.drawings, cutBy?.drawings].reduce(
+    (sum, list) => sum + countRects(list ?? []),
     0,
   );
 }
@@ -225,62 +196,32 @@ export function buffersOf({ batch: { tiles, wires, boxes } }: LayerBatch): Array
 
 /** The extent of everything in a job, from the corner of the first site. Can be too large. */
 export function extentOf({ drawings, origin }: LayerJob): Extent {
-  const all = drawings.map((drawing) => {
-    const inner = boundsOf(drawing);
-    const places = drawing.places.map((chunk) => rangeOf(chunk, 2));
-    return [
-      ...[0, 1].map((i) => inner[i] + Math.min(...places.map((place) => place[i]))),
-      ...[0, 1].map((i) => inner[i + 2] + Math.max(...places.map((place) => place[i + 2]))),
-    ];
-  });
-  const [x0, y0] = [0, 1].map((i) => Math.min(...all.map((extent) => extent[i])));
-  const [x1, y1] = [2, 3].map((i) => Math.max(...all.map((extent) => extent[i])));
+  const [x0, y0, x1, y1] = extentOfAll(drawings);
   return [x0 - origin.x, y0 - origin.y, x1 - origin.x, y1 - origin.y];
 }
 
-/** Bins are as wide on all of a layer. This is their width as a power of two. */
-export function binBitsOf({ library: { tech, nmPerUnit }, layer, drawings }: LayerJob): number {
+/**
+ * Chooses how wide the bins of a layer are, as a power of two: by the width of its wires, or else
+ * of a sample of its shapes. What cuts a layer leaves shapes that are about as narrow, so look at
+ * that, too.
+ */
+export function chooseBinBits(
+  { tech, nmPerUnit }: CellLibrary,
+  layer: number,
+  lists: Drawing[][],
+): number {
   const tracks = tracksOf(tech, tech.layers[layer]);
   if (tracks) return binBitsFor(toUnits(tracks, nmPerUnit).width);
-  const widths: number[] = [];
-  for (const chunk of drawings.flatMap(({ rects }) => rects)) {
-    for (let i = 0; i < chunk.length && widths.length < WIDTH_SAMPLE; i += 4) {
-      widths.push(Math.min(chunk[i + 2] - chunk[i], chunk[i + 3] - chunk[i + 1]));
+  const typical = lists.flatMap((drawings) => {
+    const widths: number[] = [];
+    for (const chunk of drawings.flatMap(({ rects }) => rects)) {
+      for (let i = 0; i < chunk.length && widths.length < WIDTH_SAMPLE; i += 4) {
+        widths.push(Math.min(chunk[i + 2] - chunk[i], chunk[i + 3] - chunk[i + 1]));
+      }
     }
-  }
-  return binBitsFor(widths.sort((a, b) => a - b)[widths.length >> 1] ?? 1);
-}
-
-/** The extent of what a cell draws, once it is turned. It is empty if there is nothing. */
-function boundsOf({ rects, outlines, orientation }: Drawing): Box {
-  const parts = rects.map((chunk) => rangeOf(chunk, 4));
-  for (const chunk of outlines) {
-    for (let i = 0; i < chunk.length; i += 1 + chunk[i]) {
-      parts.push(rangeOf(chunk.subarray(i + 1, i + 1 + chunk[i]), 2));
-    }
-  }
-  const [x0, y0] = [0, 1].map((i) => parts.reduce((low, part) => Math.min(low, part[i]), Infinity));
-  const [x1, y1] = [2, 3].map((i) =>
-    parts.reduce((high, part) => Math.max(high, part[i]), -Infinity),
-  );
-  return turnBox(orientation, [x0, y0, x1, y1], 0);
-}
-
-/**
- * The lowest and highest x and y in a list of records, which have 2 numbers for a point or 4 for
- * a box.
- */
-function rangeOf(list: Int32Array, size: 2 | 4): Box {
-  let [x0, y0, x1, y1] = [Infinity, Infinity, -Infinity, -Infinity];
-  for (let i = 0; i < list.length; i += size) {
-    const [left, bottom] = [list[i], list[i + 1]];
-    const [right, top] = [list[i + size - 2], list[i + size - 1]];
-    if (left < x0) x0 = left;
-    if (bottom < y0) y0 = bottom;
-    if (right > x1) x1 = right;
-    if (top > y1) y1 = top;
-  }
-  return [x0, y0, x1, y1];
+    return widths.sort((a, b) => a - b)[widths.length >> 1] ?? [];
+  });
+  return binBitsFor(typical.length > 0 ? Math.min(...typical) : 1);
 }
 
 /** The shapes of a layer. */
@@ -310,15 +251,9 @@ class LayerSource {
     this.tracks = inNm && toUnits(inNm, nmPerUnit);
     this.isVia = tracks !== undefined && "of" in tracks;
     this.cover = cells && !canSkipCover ? new CellCover(library, cells, layer, origin) : null;
-    let slantedCount = 0;
-    this.drawings = job.drawings.map((drawing) => {
-      const cut = new RecordList();
-      slantedCount += addRects(drawing.outlines, cut) * copiesOf(drawing);
-      return { ...drawing, rects: [...drawing.rects, ...cut.chunks()], outlines: [] };
-    });
-    this.slantedCount = slantedCount;
+    ({ drawings: this.drawings, slantedCount: this.slantedCount } = withoutOutlines(job.drawings));
     this.grid = grid ?? {
-      ...{ layer, binBits: binBitsOf(job) },
+      ...{ layer, binBits: job.binBits },
       tracks: this.tracks && tileTracks(this.tracks, origin, this.findRepeat(this.tracks)),
     };
   }
@@ -461,29 +396,6 @@ class LayerSource {
   }
 }
 
-/** How many places a cell has. */
-function copiesOf({ places }: Drawing): number {
-  return places.reduce((sum, { length }) => sum + length / 2, 0);
-}
-
-/** Splits outlines into rectangles. Returns how many have slanted edges and are left out. */
-function addRects(outlines: Int32Array[], boxes: RecordList): number {
-  let skipped = 0;
-  for (const chunk of outlines) {
-    for (let i = 0; i < chunk.length; i += 1 + chunk[i]) {
-      const points = chunk.subarray(i + 1, i + 1 + chunk[i]);
-      if (!isRectilinear(points)) {
-        skipped++;
-        continue;
-      }
-      for (const { x0, y0, x1, y1 } of toRects({ shapes: [points] })) {
-        boxes.append([x0, y0, x1, y1]);
-      }
-    }
-  }
-  return skipped;
-}
-
 /**
  * Makes a row longer if a box is the next one in it. Files mostly have them in this order, even if
  * it takes several rows. The GPU joins those.
@@ -518,13 +430,6 @@ function trackAt({ period, offsets }: Tracks, center: number): number | null {
     if (offsets[i] === offset) return repeat * offsets.length + i;
   }
   return null;
-}
-
-/** Mirrors and turns the box at a place in a list. */
-export function turnBox(orientation: Orientation, boxes: ArrayLike<number>, at: number): Box {
-  const [ax, ay] = turn(orientation, boxes[at], boxes[at + 1]);
-  const [bx, by] = turn(orientation, boxes[at + 2], boxes[at + 3]);
-  return [Math.min(ax, bx), Math.min(ay, by), Math.max(ax, bx), Math.max(ay, by)];
 }
 
 /** Lengths in a tech file are in nm, and those in a design in grid units. */
