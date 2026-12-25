@@ -82,7 +82,7 @@ function Selection({ viewport, view }: { viewport: Viewport; view: View }) {
           {position.map(formatExactLength).join(", ")}
         </Fact>
         {net?.name && <Fact name="Net">{net.name}</Fact>}
-        {net?.size === "whole" && net.cellCount > 0 && (
+        {(net?.size === "whole" || net?.size === "large") && net.cellCount > 0 && (
           <Fact name="Connected cells" hint="Standard cells that the net goes to">
             {formatCount(net.cellCount)}
           </Fact>
@@ -95,7 +95,9 @@ function Selection({ viewport, view }: { viewport: Viewport; view: View }) {
           </Fact>
         )}
       </dl>
-      {net?.size === "power" && <p>This is power. Only the shape itself is highlighted.</p>}
+      {net?.size === "unknown" && (
+        <p>This net is large. The search for such nets is still running.</p>
+      )}
       {net?.size === "too large" && (
         <p>The net is too large to follow. Only the shape itself is highlighted.</p>
       )}

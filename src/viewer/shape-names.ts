@@ -13,7 +13,7 @@ import { tracksOf, type Tech } from "@/pdk/tech";
 
 import { BoxMap } from "./box-map";
 import type { Box } from "./drawings";
-import { boxInCopy, COPY_NUMBERS, packOrientation, unpackOrientation } from "./macros";
+import { boxInCopy, boxOfCopy, COPY_NUMBERS, packOrientation, unpackOrientation } from "./macros";
 
 /** The names of nets and instances in a file, as compact as possible. */
 export interface LayoutNames {
@@ -44,14 +44,23 @@ export interface Place extends Orientation {
   y: number;
 }
 
-/** Cells that are placed more often are small, like vias. It isn't worth it to list all places. */
+/**
+ * Cells that are placed more often are small, like vias. It isn't worth it to list all places, except
+ * for macros.
+ */
 const MOST_COPIES = 1000;
 /**
  * One shape with a name is enough for nets with up to this many, because `NetFinder` finds the rest
  * from there. Larger ones can be too large to be followed, so they need names in more places.
  */
 const FEW_SHAPES = 5000;
-/** Those have one on every line along x or y for each stretch of this length, as a power of two. */
+/** Nets with such names can be power, also without any standard cells. */
+const POWER_NAME = /^(v(dd|ss|cc|ee|pwr|gnd|pb|nb)|gnd|pwr)/i;
+/** How many numbers of names to look at in one step. That takes about 0.5 ms. */
+const NUMBERS_PER_STEP = 3 * 1000;
+/** How many of their places to look at for each name in a cell. */
+const MOST_POINTS = 16;
+/** Larger ones have one on every line along x or y for each stretch of this length, as a power of two. */
 const STRETCH_BITS = 15;
 
 /**
@@ -68,17 +77,15 @@ export function collectNames(
   const groups = Map.groupBy(placed, ({ name }) => name);
   for (const [name, places] of groups) {
     const count = places.reduce((sum, { count }) => sum + count, 0);
-    if (!gds.cells.get(name)?.names || count > MOST_COPIES) groups.delete(name);
+    const isKnown = count <= MOST_COPIES || isKept(name);
+    if (!gds.cells.get(name)?.names || !isKnown) groups.delete(name);
   }
   if (groups.size === 0) return null;
   const isListed = gds.names.map((name) => isKept(name) || groups.has(name));
-  const drawn = new Map(
-    tech.layers.flatMap(({ gds, fill, tracks }, layer) => {
-      const isUpright = tracks && tracksOf(tech, tech.layers[layer])?.direction === "vertical";
-      return [gds, ...(fill ? [fill] : [])].map((key) => [layerKey(...key), !!isUpright]);
-    }),
-  );
-  const isUpright = gds.namedLayers.map((key) => drawn.get(key));
+  const isUpright = layersFor(gds.namedLayers, tech).map((index) => {
+    const layer = tech.layers[index];
+    return layer && !!layer.tracks && tracksOf(tech, layer)?.direction === "vertical";
+  });
   const cells = [...groups].map(([name, places]): NamedCell => {
     const { shapes, cells } = gds.cells.get(name)!.names!;
     const copies = places.flatMap(({ places, ...orientation }) =>
@@ -97,6 +104,24 @@ export function collectNames(
     };
   });
   return { cells, layers: gds.namedLayers, placed: gds.names, texts: gds.texts.texts };
+}
+
+/**
+ * The indices of layers, given by their keys, or -1 for those that aren't drawn. Labels often have a
+ * datatype of their own, so all others with the number of a layer that conducts belong to it.
+ */
+function layersFor(keys: number[], { layers }: Tech): number[] {
+  return keys.map((key) => {
+    const own = layers.findIndex(({ gds, fill }) =>
+      [gds, ...(fill ? [fill] : [])].some((drawn) => layerKey(...drawn) === key),
+    );
+    if (own >= 0) return own;
+    return layers.findIndex(
+      ({ gds, material }) =>
+        gds[0] === Math.floor(key / layerKey(1, 0)) &&
+        (material === "metal" || material === "polysilicon"),
+    );
+  });
 }
 
 function numbersOf(list: RecordList): Int32Array<ArrayBuffer> {
@@ -184,39 +209,74 @@ export function nameBuffers({ cells, texts }: LayoutNames): ArrayBuffer[] {
  * milliseconds for millions of them. So they need no lists to search them.
  */
 export class NameFinder {
+  /** The layer of each key in `LayoutNames.layers`, as an index into `Tech.layers`, or -1. */
+  private readonly layers: number[];
+
   constructor(
     private readonly names: LayoutNames,
-    private readonly tech: Tech,
-  ) {}
+    tech: Tech,
+  ) {
+    this.layers = layersFor(names.layers, tech);
+  }
 
   /**
    * The name of a net, given all that it covers on each layer. If cells inside of others have names for
    * it as well, that of the outermost counts.
    */
   netOf(boxes: Map<number, Box[]>): string | null {
-    const { layers } = this.tech;
-    const layerOf = new Map(
-      [...boxes.keys()].flatMap((layer) => {
-        const { gds, fill } = layers[layer];
-        return [gds, ...(fill ? [fill] : [])].map((key) => [layerKey(...key), layer]);
-      }),
-    );
-    const named = this.names.layers.map((key) => layerOf.get(key) ?? -1);
+    const named = this.layers.map((layer) => (boxes.has(layer) ? layer : -1));
     const all = [...boxes].flatMap(([layer, own]) => own.map((box) => ({ layer, box })));
     let best: string[] | null = null;
-    for (const cell of this.names.cells) {
+    // Of cells without names for their instances, those that are placed less often come first. They
+    // have the others in them.
+    const cells = this.names.cells.toSorted((a, b) => a.copies.length - b.copies.length);
+    const extent = extentOfBoxes(all);
+    for (const cell of cells) {
       for (let at = 0; at < cell.copies.length; at += COPY_NUMBERS) {
-        const name = netIn(
-          cell,
-          all.map(({ layer, box }) => ({ layer, box: boxInCopy(box, cell.copies, at) })),
-          named,
-        );
+        const own = boxOfCopy(cell.extent, cell.copies, at);
+        if (!meets(own, extent)) continue;
+        const near = all
+          .filter(({ box }) => meets(own, box))
+          .map(({ layer, box }) => ({ layer, box: boxInCopy(box, cell.copies, at) }));
+        const name = netIn(cell, near, named);
         if (name === null) continue;
         const path = this.pathOf(cell, at, textAt(this.names.texts, name));
         if (!best || path.length < best.length) best = path;
+        if (best.length === 1) return best[0];
       }
     }
     return best && best.join("/");
+  }
+
+  /**
+   * Lists places that have the names of power nets, from the corner of the first site. In between, it
+   * returns null, because it can take long to go through all names.
+   */
+  *powerPoints(): Generator<{ layer: number; x: number; y: number } | null> {
+    const { cells, texts } = this.names;
+    const mask = 2 ** LAYER_TAG_BITS - 1;
+    const isPower = new Map<number, boolean>();
+    for (const { shapes, copies } of cells) {
+      const counts = new Map<number, number>();
+      // Where there are many copies, one place in each has to do.
+      const most = Math.min(MOST_POINTS, Math.ceil((MOST_COPIES * COPY_NUMBERS) / copies.length));
+      for (let i = 0; i < shapes.length; i += 3) {
+        if (i % NUMBERS_PER_STEP === 0) yield null;
+        const name = shapes[i + 2];
+        if (!isPower.has(name)) isPower.set(name, POWER_NAME.test(textAt(texts, name)));
+        const count = counts.get(name) ?? 0;
+        if (!isPower.get(name) || count === most) continue;
+        const key = (shapes[i] & mask) | ((shapes[i + 1] & mask) << LAYER_TAG_BITS);
+        const layer = this.layers[key];
+        if (layer < 0) continue;
+        counts.set(name, count + 1);
+        const point = [shapes[i], shapes[i + 1]].map((v) => v >> LAYER_TAG_BITS);
+        for (let at = 0; at < copies.length; at += COPY_NUMBERS) {
+          const [x, y] = turn(unpackOrientation(copies[at + 2]), point[0], point[1]);
+          yield { layer, x: copies[at] + x, y: copies[at + 1] + y };
+        }
+      }
+    }
   }
 
   /** The name of the instance of a cell at a place, with those of the instances around it. */
@@ -256,17 +316,12 @@ export class NameFinder {
  * index of each layer in the file's list, or -1.
  */
 function netIn(
-  { shapes, extent }: NamedCell,
-  boxes: { layer: number; box: Box }[],
+  { shapes }: NamedCell,
+  near: { layer: number; box: Box }[],
   named: number[],
 ): number | null {
-  const near = boxes.filter(
-    ({ box: [x0, y0, x1, y1] }) =>
-      x0 <= extent[2] && x1 >= extent[0] && y0 <= extent[3] && y1 >= extent[1],
-  );
   if (near.length === 0) return null;
-  const [x0, y0] = [0, 1].map((axis) => Math.min(...near.map(({ box }) => box[axis])));
-  const [x1, y1] = [2, 3].map((axis) => Math.max(...near.map(({ box }) => box[axis])));
+  const [x0, y0, x1, y1] = extentOfBoxes(near);
   let map: BoxMap | null = null;
   const mask = 2 ** LAYER_TAG_BITS - 1;
   for (let i = 0; i < shapes.length; i += 3) {
@@ -287,6 +342,22 @@ function netIn(
     }
   }
   return null;
+}
+
+function extentOfBoxes(boxes: { box: Box }[]): Box {
+  const extent: Box = [Infinity, Infinity, -Infinity, -Infinity];
+  for (const { box } of boxes) {
+    if (box[0] < extent[0]) extent[0] = box[0];
+    if (box[1] < extent[1]) extent[1] = box[1];
+    if (box[2] > extent[2]) extent[2] = box[2];
+    if (box[3] > extent[3]) extent[3] = box[3];
+  }
+  return extent;
+}
+
+/** Whether boxes overlap or touch each other. */
+function meets(a: Box, b: Box): boolean {
+  return a[0] <= b[2] && a[2] >= b[0] && a[1] <= b[3] && a[3] >= b[1];
 }
 
 /** How something is turned inside of a cell, if both of them are turned as given. */

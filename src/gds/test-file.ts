@@ -54,6 +54,12 @@ export const named = (name: string, element: readonly number[]) => [
   ...[record(0x2b02, 0, 1), record(0x2c06, ...text(name)), END_OF_ELEMENT].flat(),
 ];
 
+/** A name without a shape, at a place. */
+export const label = (layer: number, texttype: number, x: number, y: number, name: string) => [
+  ...[record(0x0c00), record(0x0d02, 0, layer), record(0x1602, 0, texttype), xy(x, y)].flat(),
+  ...[record(0x1906, ...text(name)), END_OF_ELEMENT].flat(),
+];
+
 interface Reference {
   mirrored?: boolean;
   /** In degrees. */

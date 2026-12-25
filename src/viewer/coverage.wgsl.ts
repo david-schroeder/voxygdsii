@@ -68,6 +68,8 @@ fn startOfTrack(track: u32) -> u32 { return tracks[firstTrack + track]; }
 fn wireAt(i: u32) -> vec2u { return wires[i]; }
 fn startOfRow(row: u32) -> u32 { return binRows[firstRow + row]; }
 fn pieceAt(i: u32) -> vec2u { return pieces[i]; }
+fn isCounted(second: u32) -> bool { return true; }
+
 ${measureAreas("sizes")}
 // Draws the blocks of one tile, whose number is z.
 @compute @workgroup_size(${WORKGROUP_BLOCKS}, ${WORKGROUP_BLOCKS})

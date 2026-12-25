@@ -3,7 +3,7 @@ import { gzipSync } from "node:zlib";
 
 import { expect, test, type Page } from "@playwright/test";
 
-import { gdsFile, named, rect, reference } from "../src/gds/test-file";
+import { gdsFile, label, named, rect, reference } from "../src/gds/test-file";
 import { captureFrames, warmUpGpu } from "./gpu";
 
 declare global {
@@ -72,6 +72,23 @@ function differenceFromSaved(page: Page) {
     const sum = data.reduce((sum, v, i) => sum + Math.abs(v - window.savedFrame.data[i]), 0);
     return sum / data.length;
   });
+}
+
+/** How many pixels are as in the saved frame, give or take a bit, and how many are much darker. */
+function compareWithSaved(page: Page, tolerance = 0) {
+  return page.evaluate(async (tolerance) => {
+    const { data } = await window.readFrame();
+    const before = window.savedFrame.data;
+    const counts = { same: 0, darker: 0 };
+    for (let i = 0; i < data.length; i += 4) {
+      const [now, then] = [data, before].map((of) => of[i] + of[i + 1] + of[i + 2]);
+      // The background is as dark as that anyway.
+      if (then < 150) continue;
+      if (Math.abs(now - then) <= tolerance) counts.same++;
+      else if (now < then / 2) counts.darker++;
+    }
+    return counts;
+  }, tolerance);
 }
 
 const statistics = (page: Page) => page.getByRole("complementary", { name: "Statistics" });
@@ -404,27 +421,12 @@ test("highlights the whole net of a clicked shape", async ({ page }) => {
   await page.evaluate(async () => {
     window.savedFrame = await window.readFrame();
   });
-  /** How many pixels are as before, and how many are much darker. */
-  const compare = () =>
-    page.evaluate(async () => {
-      const { data } = await window.readFrame();
-      const before = window.savedFrame.data;
-      const counts = { same: 0, darker: 0 };
-      for (let i = 0; i < data.length; i += 4) {
-        const [now, then] = [data, before].map((of) => of[i] + of[i + 1] + of[i + 2]);
-        // The background is as dark as that anyway.
-        if (then < 150) continue;
-        if (now === then) counts.same++;
-        else if (now < then / 2) counts.darker++;
-      }
-      return counts;
-    });
   const selected = page.getByRole("region", { name: "Selected shape" });
 
   await page.mouse.click(CENTER.x, CENTER.y);
   await expect(fact(page, "Net", selected)).toHaveText("clk");
   await settle(page);
-  const { same, darker } = await compare();
+  const { same, darker } = await compareWithSaved(page);
   // The plate on M4 stays as it is, and the other one gets darker.
   expect(same).toBeGreaterThan(5000);
   expect(darker).toBeGreaterThan(5000);
@@ -435,13 +437,78 @@ test("highlights the whole net of a clicked shape", async ({ page }) => {
   await expect(fact(page, "Net", selected)).toHaveText("clk");
   await m4.check();
   await settle(page);
-  expect(await compare()).toEqual({ same, darker });
+  expect(await compareWithSaved(page)).toEqual({ same, darker });
 
   await page.keyboard.press("Escape");
   await settle(page);
   expect(await differenceFromSaved(page)).toBe(0);
 });
 
+test("highlights a whole supply, which is too large to follow, near and far", async ({ page }) => {
+  await warmUpGpu(page);
+  await captureFrames(page);
+  await page.goto("/");
+  await expect(fact(page, "Standard cells")).toBeVisible();
+  // As above, but with 4000 vias on each plate of M4. The right one only has a label.
+  const vias = (x: number) =>
+    Array.from({ length: 4000 }, (_, i) => {
+      const [left, bottom] = [x + (i % 40) * 400, 200 + Math.floor(i / 40) * 398];
+      return rect(45, left, bottom, left + 100, bottom + 100);
+    });
+  const plates = [
+    named("VDD", rect(50, 16_000, 16_000, 24_000, 24_000)),
+    ...[rect(40, 0, 0, 20_000, 40_000), ...vias(200)],
+    ...[rect(40, 21_000, 0, 40_000, 40_000), label(40, 251, 30_000, 8000, "VSS"), ...vias(24_100)],
+    rect(45, 18_000, 18_000, 19_000, 19_000),
+  ];
+  const buffer = Buffer.from(gdsFile({ plates }));
+  await page.getByLabel("GDSII file").setInputFiles({ name: "supply.gds", mimeType: "", buffer });
+  await expect(fact(page, "Shapes outside cells")).toHaveText("8,004");
+  const selected = page.getByRole("region", { name: "Selected shape" });
+  const m5 = page.getByRole("checkbox", { name: "M5", exact: true });
+  const maps = statistics(page)
+    .getByRole("row", { name: /^Distant views/ })
+    .first();
+  const usedMemory = () => maps.innerText();
+
+  // Close shapes come from the lists of the rays, and distant ones from maps.
+  for (const { zoom, area, other } of [
+    { zoom: 0, area: 5000, other: [290, 194] },
+    { zoom: 3000, area: 500, other: [50, 15] },
+  ]) {
+    await page.mouse.move(CENTER.x, CENTER.y);
+    await page.mouse.wheel(0, zoom);
+    await page.waitForTimeout(300);
+    await settle(page);
+    const memory = await usedMemory();
+    await page.evaluate(async () => {
+      window.savedFrame = await window.readFrame();
+    });
+    await page.mouse.click(CENTER.x, CENTER.y);
+    await expect(fact(page, "Net", selected)).toHaveText("VDD");
+    await expect(selected.getByRole("paragraph")).toHaveCount(0);
+    await expect.poll(async () => (await compareWithSaved(page, 6)).darker).toBeGreaterThan(area);
+    await settle(page);
+    const { same, darker } = await compareWithSaved(page, 6);
+    expect(same).toBeGreaterThan(area);
+
+    // The other supply is what was darker before.
+    await page.mouse.click(CENTER.x + other[0], CENTER.y + other[1]);
+    await expect(fact(page, "Net", selected)).toHaveText("VSS");
+    await expect
+      .poll(async () => (await compareWithSaved(page, 6)).same)
+      .toBeGreaterThan(darker * 0.8);
+
+    // A layer can be hidden meanwhile.
+    await m5.uncheck();
+    await expect(fact(page, "Net", selected)).toHaveText("VSS");
+    await m5.check();
+    await page.keyboard.press("Escape");
+    await settle(page);
+    expect(await differenceFromSaved(page)).toBeLessThan(0.01);
+    await expect.poll(usedMemory).toBe(memory);
+  }
+});
 test("opens designs with millions of shapes, which several workers read", async ({ page }) => {
   await warmUpGpu(page);
   await captureFrames(page);

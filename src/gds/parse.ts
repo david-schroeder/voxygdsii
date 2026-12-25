@@ -28,11 +28,11 @@ export const GRID_NUMBERS = 9;
 
 /**
  * What a file calls the shapes in a cell and the cells that are placed in it. Place and route tools
- * can write the names of nets and instances.
+ * can write the names of nets and instances. Labels count as names of the shapes below them.
  */
 export interface Names {
   /**
-   * Three numbers for each shape with a name: x and y of a point in it, and the name in
+   * Three numbers for each shape or label: x and y of a point in it, and the name in
    * `GdsFile.texts`. The lowest LAYER_TAG_BITS of x and y together are the number of its layer in
    * `GdsFile.namedLayers`, with the lower half in x.
    */
@@ -68,7 +68,7 @@ export interface GdsFile {
   names: string[];
   /** What shapes and placed cells are called. `Names` has the numbers. */
   texts: TextTable;
-  /** The layers of shapes with names, as made by `layerKey`. */
+  /** The layers of shapes with names and of labels, as made by `layerKey`. */
   namedLayers: number[];
 }
 
@@ -118,6 +118,9 @@ const PROPATTR = 0x2b02;
 const PROPVALUE = 0x2c06;
 const ENDEL = 0x1100;
 const BOX = 0x2d00;
+const TEXT = 0x0c00;
+const TEXTTYPE = 0x1602;
+const STRING = 0x1906;
 const BOXTYPE = 0x2e02;
 const ENDLIB = 0x0400;
 
@@ -131,8 +134,8 @@ const NO_NAME = -1;
 const OASIS = [0x25, 0x53, 0x45, 0x4d];
 const LONGEST_RECORD = 0xffff;
 
-/** What is being read. The others, such as labels, are skipped. */
-type Element = "other" | "outline" | "path" | "reference";
+/** What is being read. The others are skipped. */
+type Element = "other" | "outline" | "path" | "reference" | "label";
 
 /**
  * Reads all cells with their polygons, paths and references to other cells. Takes the file in
@@ -248,6 +251,9 @@ export class GdsParser {
       case PATH:
         this.begin("path");
         break;
+      case TEXT:
+        this.begin("label");
+        break;
       case SREF:
       case AREF:
         this.begin("reference");
@@ -285,6 +291,7 @@ export class GdsParser {
         break;
       case DATATYPE:
       case BOXTYPE:
+      case TEXTTYPE:
         this.datatype = view.getInt16(start);
         break;
       case XY:
@@ -294,6 +301,11 @@ export class GdsParser {
         this.property = view.getInt16(start);
         break;
       case PROPVALUE:
+        if (this.property === NAME_PROPERTY && this.element !== "label") {
+          this.readName(bytes, start, end);
+        }
+        break;
+      case STRING:
         this.readName(bytes, start, end);
         break;
       case ENDEL:
@@ -327,7 +339,7 @@ export class GdsParser {
   }
 
   private readName(bytes: Uint8Array, start: number, end: number): void {
-    if (this.property !== NAME_PROPERTY || this.element === "other") return;
+    if (this.element === "other") return;
     const isFiller =
       this.element === "reference" &&
       FILLERS.some((name) => name.every((byte, i) => bytes[start + i] === byte));
@@ -345,12 +357,13 @@ export class GdsParser {
       cells.append([this.referenceBits(), points[0], points[1], this.ownName]);
       return;
     }
-    if (this.pointNumbers < 4) return;
+    if (this.pointNumbers < (this.element === "label" ? 2 : 4)) return;
     const key = layerKey(this.layer, this.datatype);
     let layer = this.namedLayers.indexOf(key);
     if (layer < 0) layer = this.namedLayers.push(key) - 1;
     // The middle of an edge or of a path's first segment is always in the shape.
-    const [x, y] = [(points[0] + points[2]) >> 1, (points[1] + points[3]) >> 1];
+    const next = this.element === "label" ? 0 : 2;
+    const [x, y] = [(points[0] + points[next]) >> 1, (points[1] + points[next + 1]) >> 1];
     const mask = 2 ** LAYER_TAG_BITS - 1;
     const packedX = (x << LAYER_TAG_BITS) | (layer & mask);
     const packedY = (y << LAYER_TAG_BITS) | (layer >> LAYER_TAG_BITS);

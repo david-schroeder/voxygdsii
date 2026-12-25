@@ -1,6 +1,8 @@
 import { toRects } from "@/gds/rects";
 
+import { CellNets } from "./cell-nets";
 import { turnBox, type Box } from "./drawings";
+import { findLargeNets, type NetMarks } from "./large-nets";
 import type { Layout } from "./layout";
 import { unpackOrientation } from "./macros";
 import { NetFinder, type FoundNet } from "./net-finder";
@@ -46,17 +48,40 @@ const STRIDE = 4096;
 export class ShapeFinder {
   private readonly shapes: PlacedShapes;
   private readonly names: NameFinder | null;
+  private readonly inCells: CellNets;
   private readonly nets: NetFinder;
+  /** Where the shapes were found. */
+  private readonly hits = new WeakMap<FoundShape, Hit>();
 
   constructor(stored: StoredLayout) {
     this.shapes = new PlacedShapes(stored);
     const { names, library } = stored.layout;
     this.names = names && new NameFinder(names, library.tech);
-    this.nets = new NetFinder(this.shapes, this.names);
+    this.inCells = new CellNets(this.shapes);
+    this.nets = new NetFinder(this.shapes, this.inCells, this.names);
   }
 
   get layout(): Layout {
     return this.shapes.layout;
+  }
+
+  /**
+   * Finds nets that are too large to be followed on a click, and writes their numbers into the shapes.
+   * It can stop after every step, and go on later. Returns `CellLibrary.rectData` with marks on rails.
+   */
+  *findLargeNets(): Generator<void, Uint32Array<ArrayBuffer>> {
+    this.nets.large = yield* findLargeNets(this.shapes, this.inCells, this.names);
+    return this.inCells.markRails();
+  }
+
+  /** What rays need to know about a net from `FoundNet.number`. */
+  marksOf(net: number): NetMarks | null {
+    return this.nets.large?.marksOf(net) ?? null;
+  }
+
+  /** Describes a shape again, once more is known about its net. */
+  update(shape: FoundShape): FoundShape {
+    return this.describe(this.hits.get(shape)!, shape.net);
   }
 
   /**
@@ -124,7 +149,13 @@ export class ShapeFinder {
     return cell !== undefined && overlaps(this.shapes.spaceOf(cell.index, cell.row), [x, y, x, y]);
   }
 
-  private describe({ layer, box, cell, copy }: Hit): FoundShape {
+  private describe(hit: Hit, netBefore: FoundNet | null = null): FoundShape {
+    const shape = this.lookUp(hit, netBefore);
+    this.hits.set(shape, hit);
+    return shape;
+  }
+
+  private lookUp({ layer, box, cell, copy }: Hit, netBefore: FoundNet | null): FoundShape {
     if (cell) {
       const own = this.shapes.rectsOf(cell.index, cell.row, layer);
       const boxes = connected(box, (around, visit) =>
@@ -135,7 +166,7 @@ export class ShapeFinder {
         ...{ layer, boxes: withoutOverlaps(boxes), cell: name },
         blocks: this.blocksAround(this.shapes.spaceOf(cell.index, cell.row)),
         instance: this.names?.instanceAt(name, place) ?? null,
-        net: this.nets.find(layer, box, { cell }),
+        net: this.nets.find(layer, box, { cell }, netBefore),
       };
     }
     const boxes = this.shapes.wholeShape(layer, box, copy);
@@ -149,7 +180,7 @@ export class ShapeFinder {
       const place = placeAround(orientation, corner, [list[at], list[at + 1]]);
       instance = this.names?.instanceAt(name, place) ?? null;
     }
-    const net = this.nets.find(layer, box, { copy });
+    const net = this.nets.find(layer, box, { copy }, netBefore);
     return { layer, boxes: withoutOverlaps(boxes), cell: null, blocks, instance, net };
   }
 

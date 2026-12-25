@@ -13,21 +13,25 @@ export interface Owner {
   copy?: number;
 }
 
+/** Also gets the number that the shape has for its net, see `NET_SHIFT`. It is 0 in cells. */
+type VisitPlaced = (box: Box, owner: Owner, net: number) => void;
+
 /**
  * Finds all shapes of a layout by where they are, in the page's memory. Boxes count from the corner of
  * the first site.
  */
 export class PlacedShapes {
-  private readonly design: TiledShapes;
-  private readonly macros: TiledShapes[];
-  private readonly copies: CopyMap;
+  /** What the design has outside of macros, and what is in each macro, from its own corner. */
+  readonly design: TiledShapes;
+  readonly macros: TiledShapes[];
+  readonly copies: CopyMap;
   /** The kinds of standard cells and their names, by index. */
   readonly kinds: { info: CellInfo; name: string }[] = [];
   /** What each of them has on each layer, from the corner of its space. */
   private readonly inCells = new Map<number, Box[]>();
   private readonly site: { width: number; height: number };
 
-  constructor(private readonly stored: StoredLayout) {
+  constructor(readonly stored: StoredLayout) {
     const { layout, tiles, loose, macros } = stored;
     const { library } = layout;
     this.design = new TiledShapes(
@@ -53,22 +57,22 @@ export class PlacedShapes {
   }
 
   /** Visits everything on a layer that overlaps a box, first what is outside of standard cells. */
-  find(layer: number, box: Box, visit: (box: Box, owner: Owner) => void): void {
+  find(layer: number, box: Box, visit: VisitPlaced): void {
     this.findOutside(layer, box, visit);
     this.findCells(box, (index, row) => {
       for (const found of this.rectsOf(index, row, layer)) {
-        if (overlaps(found, box)) visit(found, { cell: { index, row } });
+        if (overlaps(found, box)) visit(found, { cell: { index, row } }, 0);
       }
     });
   }
 
   /** The same without standard cells. */
-  findOutside(layer: number, box: Box, visit: (box: Box, owner: Owner) => void): void {
-    this.design.find(layer, box, (found) => visit(found, {}));
+  findOutside(layer: number, box: Box, visit: VisitPlaced): void {
+    this.design.find(layer, box, (found, net) => visit(found, {}, net));
     for (const copy of this.copiesAt(box)) {
       const { macro, list, at } = this.copyOf(copy);
-      this.macros[macro].find(layer, boxInCopy(box, list, at), (found) =>
-        visit(boxOfCopy(found, list, at), { copy }),
+      this.macros[macro].find(layer, boxInCopy(box, list, at), (found, net) =>
+        visit(boxOfCopy(found, list, at), { copy }, net),
       );
     }
   }
@@ -161,6 +165,20 @@ export class PlacedShapes {
     const { macro, list, at } = this.copyOf(copy);
     const whole = this.macros[macro].wholeShape(layer, boxInCopy(box, list, at));
     return whole.map((part) => boxOfCopy(part, list, at));
+  }
+
+  /** Turns a box in the design into what a copy sees, from the corner of its macro. */
+  toCopy(copy: number, box: Box): Box {
+    if (copy < 0) return box;
+    const { list, at } = this.copyOf(copy);
+    return boxInCopy(box, list, at);
+  }
+
+  /** The reverse of `toCopy`. For both, -1 is the design itself. */
+  fromCopy(copy: number, box: Box): Box {
+    if (copy < 0) return box;
+    const { list, at } = this.copyOf(copy);
+    return boxOfCopy(box, list, at);
   }
 
   boxOfCopyAt(copy: number): Box {

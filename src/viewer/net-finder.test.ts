@@ -9,9 +9,11 @@ import { placeCells } from "@/gds/walk";
 import { PDKS } from "@/pdk";
 
 import { BoxMap } from "./box-map";
+import { CellNets } from "./cell-nets";
 import { readDesign } from "./design";
 import { turnBox, type Box } from "./drawings";
-import { NetFinder } from "./net-finder";
+import { findLargeNets } from "./large-nets";
+import { NetFinder, type FoundNet } from "./net-finder";
 import { PlacedShapes, type Owner } from "./placed-shapes";
 import { NameFinder } from "./shape-names";
 import { storeForTest } from "./store-for-test";
@@ -29,18 +31,26 @@ function open(cells: Record<string, number[][]>) {
   const read = readDesign(gds, tech);
   const shapes = new PlacedShapes(storeForTest(read));
   const { layout } = read;
-  const nets = new NetFinder(shapes, layout.names && new NameFinder(layout.names, tech));
+  const names = layout.names && new NameFinder(layout.names, tech);
+  const inCells = new CellNets(shapes);
+  const nets = new NetFinder(shapes, inCells, names);
+  const findLarge = () => {
+    const search = findLargeNets(shapes, inCells, names);
+    let step = search.next();
+    while (!step.done) step = search.next();
+    nets.large = step.value;
+  };
   /** The net of what is at a place in the file. */
-  const netAt = (name: string, x: number, y: number) => {
+  const netAt = (name: string, x: number, y: number, before?: FoundNet | null) => {
     const [left, bottom] = [x - layout.origin[0], y - layout.origin[1]];
     let first: { box: Box; owner: Owner } | null = null;
     shapes.find(layerOf(name), [left, bottom, left + 1, bottom + 1], (box, owner) => {
       first ??= { box: [...box], owner };
     });
     const { box, owner } = first!;
-    return nets.find(layerOf(name), box, owner);
+    return nets.find(layerOf(name), box, owner, before);
   };
-  return { gds, layout, netAt };
+  return { gds, layout, netAt, findLarge };
 }
 
 const areaOf = (boxes: Box[]) =>
@@ -175,23 +185,66 @@ test("goes through standard cells, but ends at transistors", () => {
   expect(netAt("STI", 300, 300)).toBeNull();
 });
 
-test("doesn't follow power, but finds its name above the cells", () => {
+test("doesn't follow power before large nets are known, but finds its name above the cells", () => {
   const strap = named("VSS", rect(20, 0, -36, 9000, 36));
   const vias = Array.from({ length: 6 }, (_, i) => rect(21, 36 + i * 108, -36, 108 + i * 108, 36));
-  const { netAt } = open({ top: [...pair, strap, ...vias] });
-  expect(netAt("M2", 5000, 0)).toMatchObject({ name: "VSS", size: "power" });
-  expect(netAt("M1", 200, 0)).toMatchObject({ name: "VSS", size: "power" });
+  const { netAt, findLarge } = open({ top: [...pair, strap, ...vias] });
+  const before = netAt("M2", 5000, 0);
+  expect(before).toMatchObject({ name: "VSS", size: "unknown" });
+  expect(netAt("M1", 200, 0)).toMatchObject({ name: "VSS", size: "unknown" });
   // The upper rail has no strap.
-  expect(netAt("M1", 200, 1080)).toMatchObject({ name: null, size: "power" });
-  expect(netAt("M2", 1000, 320)).toMatchObject({ name: "n1", size: "whole" });
+  expect(netAt("M1", 200, 1080)).toMatchObject({ name: null, size: "unknown" });
+  const signal = netAt("M2", 1000, 320);
+  expect(signal).toMatchObject({ name: "n1", size: "whole" });
+
+  // This power is so small that it can be followed like any other net.
+  findLarge();
+  const power = netAt("M2", 5000, 0)!;
+  expect(power).toMatchObject({ name: "VSS", size: "whole", number: 0, cellCount: 1 });
+  expect(netAt("M2", 5000, 0, before)).toEqual(power);
+  expect(netAt("M2", 1000, 320, signal)).toBe(signal);
+});
+
+test("knows large nets from any of their shapes once they have been searched", () => {
+  // Two rows with shared rails, and signals next to them.
+  const cells = Array.from({ length: 6400 }, (_, i) => {
+    const row = Math.floor(i / 3200);
+    return reference(INVERTER, (i % 3200) * 648, row * 2160, { mirrored: row === 1 });
+  });
+  const strap = named("VSS", rect(20, 0, -36, 9000, 36));
+  const top = [...cells, strap, rect(21, 36, -36, 108, 36), rect(20, 0, 5000, 900, 5072)];
+  const { netAt, findLarge } = open({ top });
+  const before = netAt("M1", 200, 0);
+  expect(before).toMatchObject({ name: "VSS", size: "unknown", number: 0 });
+  findLarge();
+  const large = { name: "VSS", size: "large", cellCount: 3200 };
+  const { number } = netAt("M1", 200, 0, before)!;
+  expect(number).toBeGreaterThan(0);
+  expect(netAt("M1", 200, 0)).toMatchObject({ ...large, number });
+  expect(netAt("M1", 3199 * 648 + 200, 0)).toMatchObject({ ...large, number });
+  expect(netAt("M2", 8000, 0)).toMatchObject({ ...large, number });
+  // Both rows share the rail between them.
+  const upper = netAt("M1", 200, 1080)!;
+  expect(upper).toMatchObject({ name: null, size: "large", cellCount: 6400 });
+  expect(upper.number).not.toBe(number);
+  expect(netAt("M2", 800, 5040)).toMatchObject({ size: "whole", number: 0 });
 });
 
 test("gives up on nets that are too large", () => {
   const plate = named("huge", rect(40, 0, 0, 400_000, 400_000));
   const via = rect(45, 0, 0, 96, 96);
   const grid = reference("via", 0, 0, { grid: [200, 200, 1000, 1000] });
-  const { netAt } = open({ top: [plate, grid], via: [via] });
-  expect(netAt("M4", 300_500, 300_500)).toMatchObject({ name: "huge", size: "too large" });
+  const { netAt, findLarge } = open({ top: [plate, grid], via: [via] });
+  const before = netAt("M4", 300_500, 300_500);
+  expect(before).toMatchObject({ name: "huge", size: "unknown" });
+  // The search starts at power, so it doesn't find this one.
+  findLarge();
+  const after = netAt("M4", 300_500, 300_500, before)!;
+  expect(after).toMatchObject({ name: "huge", size: "too large", number: 0 });
+  // It doesn't follow it as far as before.
+  const countOf = ({ boxes }: FoundNet) =>
+    [...boxes.values()].reduce((sum, own) => sum + own.length, 0);
+  expect(countOf(after)).toBeLessThan(countOf(before!) / 10);
 });
 
 test("only keeps the names that it needs", () => {

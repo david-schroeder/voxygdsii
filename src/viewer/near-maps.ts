@@ -47,7 +47,7 @@ const SQUARES_PER_BIN = 5;
 
 // Sizes of the WGSL structs, in numbers.
 const LAYERS_HEADER = 4;
-const LAYER_NUMBERS = 24;
+const LAYER_NUMBERS = 28;
 const BLOCK_NUMBERS = 6;
 const PART_NUMBERS = 12;
 const NEAR_HEADER = 4;
@@ -99,6 +99,8 @@ export interface MappedLayer {
   layer: LooseLayer;
   /** The map of the whole layout. */
   map: StoredMap;
+  /** Whether this is a map of the highlighted net only. */
+  isNet: boolean;
 }
 
 /**
@@ -143,6 +145,8 @@ export class NearMaps {
     readonly plan: NearPlan,
     private readonly loose: MappedLayer[],
     readonly across: number,
+    /** As in `NetMarks`, if a large net is highlighted. */
+    private readonly masks: Uint8Array | null,
   ) {
     const layerCount = loose.length;
     this.layerCount = layerCount;
@@ -185,7 +189,7 @@ export class NearMaps {
       layout: "auto",
       compute: {
         ...{ module: shader, entryPoint: "draw" },
-        constants: { COMPRESSED: isCompressed ? 1 : 0 },
+        constants: { COMPRESSED: isCompressed ? 1 : 0, HAS_NET: masks ? 1 : 0 },
       },
     });
     this.timer = GpuTimer.create(device, 1);
@@ -364,9 +368,9 @@ export class NearMaps {
       const [x, y] = this.boxOf(block);
       const squareBits = this.plan.squareBits + block.level;
       blockData.set([x, y, squareBits, next, block.parts.length], i * BLOCK_NUMBERS);
-      for (const { tile, x, y, copy, box } of block.parts) {
-        const [cornerX, cornerY, orientation] = [copy[0], copy[1], copy[2]];
-        const numbers = [cornerX, cornerY, orientation, tiles.startOf(tile)!, x, y, 0, 0, ...box];
+      for (const { tile, x, y, copy, index, box } of block.parts) {
+        const place = [copy[0], copy[1], copy[2], tiles.startOf(tile)!, x, y];
+        const numbers = [...place, this.masks?.[index + 1] ?? 0, 0, ...box];
         partData.set(numbers, next++ * PART_NUMBERS);
       }
     }
@@ -496,12 +500,13 @@ export class NearMaps {
     const numbers = new Int32Array(LAYERS_HEADER + MAX_MAPPED_LAYERS * LAYER_NUMBERS);
     const stride = this.format.bytesPerRow / 4;
     numbers.set([loose.length, stride, stride * this.format.rows]);
-    for (const [i, { place, layer }] of loose.entries()) {
+    for (const [i, { place, layer, isNet }] of loose.entries()) {
       const at = LAYERS_HEADER + i * LAYER_NUMBERS;
       numbers.set([place, layer.binBits], at);
+      numbers[at + 8] = isNet ? 1 : 0;
       if (!layer.tracks) continue;
       numbers.set(trackNumbers(layer.tracks), at + 2);
-      numbers.set(edgesOf(layer.tracks.tracks), at + 8);
+      numbers.set(edgesOf(layer.tracks.tracks), at + 12);
     }
     return numbers;
   }

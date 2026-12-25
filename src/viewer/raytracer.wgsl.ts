@@ -2,7 +2,7 @@ import { MISSING_BLOCK, NEAR_MAPS_LOOKUP, NEAR_PIXELS } from "./near-maps.wgsl";
 import { MAX_OFFSETS } from "@/pdk/tech";
 
 import { COLUMN_LEVELS, FINEST_COLUMNS, GROUP_SIZE } from "./cell-library";
-import { TILE_BITS, TILE_SIZE } from "./loose-layers";
+import { NET_SHIFT, TILE_BITS, TILE_SIZE, WIRE_END } from "./loose-layers";
 import { COPY_NUMBERS } from "./macros";
 import { BITS_OF, PHASE_OF, TURN_BACK } from "./sorter.wgsl";
 import { EMPTY, MACRO_NUMBERS, NOT_LOADED, TILE_HEADER } from "./tile-cache";
@@ -38,6 +38,8 @@ fn distanceOf(hit: u32) -> f32 {
 export const RAYTRACER_WGSL = /* wgsl */ `
 // Whether the layout has macros. Looking for them takes time, even if there are none.
 override HAS_MACROS = false;
+// Whether a large net is highlighted, like one of power.
+override HAS_NET = false;
 
 // Lengths are in grid units. x and y start at the corner of a site near the camera, so
 // that 32-bit numbers are precise enough wherever the camera is in a large layout.
@@ -66,6 +68,8 @@ struct Camera {
   oldCount: u32,
   // How bright everything is that isn't part of the highlighted net. It is 1 if there is none.
   others: f32,
+  // The same for average colors. If the net is a large one, they are as dark as they should be.
+  averages: f32,
   @align(16) old: array<OldCamera, ${OLD_FRAMES}>,
 }
 struct OldCamera {
@@ -116,6 +120,8 @@ struct LooseLayer {
 }
 struct LooseLayers {
   count: u32,
+  // As in Frame, for the design itself.
+  nets: u32,
   // The layers are cut into square tiles, which count from the corner of the first site.
   firstTile: vec2i,
   tileCount: vec2i,
@@ -169,6 +175,8 @@ struct Frame {
   table: u32,
   // One bit for each layer that has shapes in any of them, by its place in a tile.
   layers: u32,
+  // One bit for each number of a net that stands for the highlighted one here.
+  nets: u32,
 }
 
 // A layer outside the cells that has a map of how much of each square its shapes cover.
@@ -179,6 +187,7 @@ struct CoveredLayer {
   walls: vec2f,
   // The map's corner, in whole numbers from the corner of the first site.
   corner: vec2i,
+  // From bit 8 on, it has which map is that of the highlighted net, plus 1. It is 0 without one.
   layer: u32,
   // For vias with metal above, 1, plus 2 with metal below. Only their walls can be seen from there.
   coveredEnds: u32,
@@ -236,8 +245,14 @@ const TILTS = vec2f(0.7, 0.3);
 @group(1) @binding(2) var<storage, read> runs: array<Run>;
 @group(1) @binding(3) var<storage, read> rects: array<vec2u>;
 @group(2) @binding(0) var<uniform> block: Block;
+// The first cell of each row, and the number of cells. If a large net is highlighted, two numbers per
+// row and one more follow, for the rails at its lower and at its upper edge. They tell where in this
+// list the cells start whose rail there is part of the net: pairs of the first cell and the one after
+// the last, from left to right.
 @group(2) @binding(1) var<storage, read> rows: array<u32>;
 @group(2) @binding(2) var<storage, read> placed: array<u32>;
+// If a large net is highlighted, all columns come four times: without a rail that is part of it, with
+// the lower one, with the upper one, and with both.
 @group(2) @binding(3) var<storage, read> columns: array<Column>;
 // The visible layers with shapes outside the cells, from the lowest bottom to the highest.
 @group(2) @binding(4) var<uniform> looseLayers: LooseLayers;
@@ -247,8 +262,8 @@ const TILTS = vec2f(0.7, 0.3);
 // - the maps of bins;
 // - the first wire of each track, and where the last track ends;
 // - two numbers per wire: its start and end in the tile. The highest bit of the start is set unless
-//   the wire is fill, and that of the end if it is a run. The wires of a track are sorted and don't
-//   overlap;
+//   the wire is fill, and that of the end if it is a run. The three bits below that have the number
+//   of the net. The wires of a track are sorted and don't overlap;
 // - the first piece in each row of bins, and where the last row ends;
 // - two numbers per piece of a box, sorted by the column of the bin. PackedBoxes has the format.
 @group(2) @binding(5) var<storage, read> loose: array<u32>;
@@ -275,6 +290,9 @@ struct Nearest { distance: f32, surface: u32 }
 
 const NOTHING = 0xffffffffu;
 const IS_COLUMN = 0x80000000u;
+// Mark shapes in cells that are connected to the power rail at the lower or at the upper edge.
+const ON_LOW_RAIL = 0x10000u;
+const ON_HIGH_RAIL = 0x20000u;
 
 const LEVEL_MIX = ${LEVEL_MIX};
 // The largest width of a column in pixels.
@@ -310,8 +328,9 @@ fn rayThrough(point: vec2f) -> Ray {
   return rayFrom(camera.position, camera.forward + x * camera.right + y * camera.up);
 }
 
+// A corner of a rectangle in a cell. The highest bit marks shapes on a rail.
 fn corner(packed: u32) -> vec2f {
-  return vec2f(f32(packed & 0xffff), f32(packed >> 16));
+  return vec2f(f32(packed & 0xffff), f32(extractBits(packed, 16, 15)));
 }
 
 // The part of the span between two planes across an axis.
@@ -386,15 +405,16 @@ fn intersectRects(ray: Ray, first: u32, count: u32, layer: u32, slab: Span,
 }
 
 // What a pixel shows: 0 for the background, otherwise the layer + 1 and the side of
-// the box in bits 8 and up. The sides are +x, -x, +y, -y, +z, -z. For columns, it is
-// IS_COLUMN and the color instead. The ray is the one seen from the cell, which may be
+// the box in bits 8 to 10. The sides are +x, -x, +y, -y, +z, -z. IS_NET and the rail are other
+// bits. For columns, it is IS_COLUMN and the color instead. The ray is the one seen from the cell, which may be
 // mirrored, and the direction is the original one.
 fn surfaceOf(ray: Ray, hit: Hit, direction: vec3f) -> u32 {
   let rect = rects[hit.rect];
   let low = vec3f(corner(rect.x), layers[hit.layer].bottom);
   let high = vec3f(corner(rect.y), layers[hit.layer].top);
   let near = min((low - ray.origin) * ray.inverse, (high - ray.origin) * ray.inverse);
-  return (hit.layer + 1) | (sideFacing(direction, lastAxis(near)) << 8);
+  let rails = ((rect.x >> 31) * ON_LOW_RAIL) | ((rect.y >> 31) * ON_HIGH_RAIL);
+  return (hit.layer + 1) | (sideFacing(direction, lastAxis(near)) << 8) | rails;
 }
 
 // The side across an axis that faces a ray.
@@ -450,9 +470,9 @@ fn gridOf(cell: Cell, level: u32) -> vec2i {
   return vec2i(vec2u(max(across, 1), ${FINEST_COLUMNS}u >> level));
 }
 
-// Finds the closest column of a cell whose space starts at the given corner.
-fn intersectColumns(ray: Ray, cell: Cell, level: u32, space: vec2f, flip: vec2<bool>, noise: f32,
-                    span: Span, nearest: ptr<function, Nearest>) {
+// Finds the closest column of a placed cell whose space starts at the given corner.
+fn intersectColumns(ray: Ray, cell: Cell, level: u32, index: u32, row: i32, space: vec2f,
+                    flip: vec2<bool>, noise: f32, span: Span, nearest: ptr<function, Nearest>) {
   let local = toCell(ray, cell, space, flip);
   let bounds = clipToRect(local, vec2f(0), cell.space,
                           clipToHeights(local, cell.bottom, cell.top, span));
@@ -475,16 +495,20 @@ fn intersectColumns(ray: Ray, cell: Cell, level: u32, space: vec2f, flip: vec2<b
 
   var near = bounds.near;
   loop {
-    let index = first + u32(place.y * grid.x + place.x);
+    let column = first + u32(place.y * grid.x + place.x);
     let far = min(bounds.far, min(leave.x, leave.y));
-    let atTop = (columns[index].top - local.origin.z) * local.inverse.z;
-    let isBelow = local.origin.z + near * local.direction.z <= columns[index].top;
+    let atTop = (columns[column].top - local.origin.z) * local.inverse.z;
+    let isBelow = local.origin.z + near * local.direction.z <= columns[column].top;
     // From above, there is only the background behind the gaps, and it is part of the color. From
     // below, wires can be there, so as many rays pass as there are gaps.
-    let isGap = local.direction.z > 0 && noise >= unpack4x8unorm(columns[index].below).w;
+    let isGap = local.direction.z > 0 && noise >= unpack4x8unorm(columns[column].below).w;
     if (!isGap && (isBelow || (local.direction.z < 0 && atTop <= far))) {
       let distance = select(max(atTop, near), near, isBelow);
-      *nearest = Nearest(distance, surfaceOfColumn(index, local.direction, ray.direction));
+      var version = column;
+      if (HAS_NET) {
+        version += railsInNet(index, row, flip.y) * (arrayLength(&columns) / 4);
+      }
+      *nearest = Nearest(distance, surfaceOfColumn(version, local.direction, ray.direction));
       return;
     }
     if (far >= bounds.far) { return; }
@@ -533,17 +557,46 @@ fn columnColor(color: vec3f) -> u32 {
   return IS_COLUMN | pack4x8unorm(vec4f(color, 0));
 }
 
-fn intersectPlaced(ray: Ray, level: i32, index: u32, y: f32, noise: f32, span: Span,
+fn intersectPlaced(ray: Ray, level: i32, index: u32, row: i32, noise: f32, span: Span,
                    nearest: ptr<function, Nearest>) {
   let bits = placed[index];
   let cell = cells[(bits >> 2) & 0xfff];
-  let space = vec2f(startOf(index), y);
+  let space = vec2f(startOf(index), startOfRow(row));
   let flip = vec2<bool>((bits & 1) != 0, (bits & 2) != 0);
-  if (level < 0) {
-    intersectShapes(ray, cell, space, flip, span, nearest);
-  } else {
-    intersectColumns(ray, cell, u32(level), space, flip, noise, span, nearest);
+  if (level >= 0) {
+    intersectColumns(ray, cell, u32(level), index, row, space, flip, noise, span, nearest);
+    return;
   }
+  intersectShapes(ray, cell, space, flip, span, nearest);
+  let rails = ((*nearest).surface / ON_LOW_RAIL) & 3;
+  if (HAS_NET && rails != 0) {
+    let isNet = (rails & railsInNet(index, row, flip.y)) != 0;
+    // Without the rail, so that the next cell doesn't take it for its own.
+    (*nearest).surface = ((*nearest).surface & 0xffff) | select(0, IS_NET, isNet);
+  }
+}
+
+// Which rails of a placed cell are part of the highlighted net: 1 for the lower one, as the cell has it
+// in the library, plus 2 for the upper one.
+fn railsInNet(index: u32, row: i32, isFlipped: bool) -> u32 {
+  let lower = select(0u, 1u, isRailInNet(index, u32(row) * 2));
+  let upper = select(0u, 1u, isRailInNet(index, u32(row) * 2 + 1));
+  return select(lower + 2 * upper, upper + 2 * lower, isFlipped);
+}
+
+fn isRailInNet(index: u32, edge: u32) -> bool {
+  let list = u32(block.rows) + 1 + edge;
+  // Find the last pair that starts at or before the cell.
+  var found = rows[list];
+  var count = (rows[list + 1] - found) / 2;
+  if (count == 0) { return false; }
+  while (count > 1) {
+    let half = count / 2;
+    let goRight = rows[found + half * 2] <= index;
+    found = select(found, found + half * 2, goRight);
+    count = select(half, count - half, goRight);
+  }
+  return rows[found] <= index && index < rows[found + 1];
 }
 
 // How far things reach out of their cell. Columns never do.
@@ -557,7 +610,6 @@ fn intersectRow(ray: Ray, level: i32, row: i32, noise: f32, span: Span,
   let first = rows[row];
   let end = rows[row + 1];
   if (first == end) { return; }
-  let y = startOfRow(row);
   let toRight = ray.direction.x > 0;
   let overhang = overhangAt(level).x;
   let margin = select(overhang, -overhang, toRight);
@@ -565,7 +617,7 @@ fn intersectRow(ray: Ray, level: i32, row: i32, noise: f32, span: Span,
 
   loop {
     let far = min(span.far, (*nearest).distance);
-    intersectPlaced(ray, level, i, y, noise, Span(span.near, far), nearest);
+    intersectPlaced(ray, level, i, row, noise, Span(span.near, far), nearest);
 
     // Go on until the next cell is behind the end of the span or the closest hit.
     let reach = ray.origin.x + min(far, (*nearest).distance) * ray.direction.x;
@@ -633,7 +685,7 @@ fn cameraCorner() -> vec2i {
 // Finds the closest shape outside the cells. Sets isIncomplete if a tile is missing.
 fn intersectOutside(ray: Ray) -> Nearest {
   frame = Frame(cameraCorner(), looseLayers.firstTile, looseLayers.tileCount, 1,
-                looseLayers.copies.ownLayers);
+                looseLayers.copies.ownLayers, looseLayers.nets);
   if (!HAS_MACROS) { return intersectLoose(ray, Span(0, 1e30)); }
 
   var nearest = Nearest(1e30, 0);
@@ -684,7 +736,9 @@ fn intersectOutside(ray: Ray) -> Nearest {
       let copy = copies.copies + loose[copies.listed + next] * ${COPY_NUMBERS + 1};
       let own = copies.macros + loose[copy + ${COPY_NUMBERS}] * ${MACRO_NUMBERS};
       next++;
-      orientation = i32(loose[copy + 2]);
+      // The bits above it are for the net.
+      let turned = loose[copy + 2];
+      orientation = i32(turned & 7);
       local = turnRay(ray, orientation);
       let start = turnBack(orientation, cameraCorner() - pairAt(copy));
       // One unit more, so that rounding can't make the ray miss a shape that it only just touches.
@@ -694,7 +748,8 @@ fn intersectOutside(ray: Ray) -> Nearest {
       isFound = bounds.near <= min(bounds.far, nearest.distance) && bounds.near >= near
         && bounds.near < far;
       within = Span(bounds.near, min(bounds.far, nearest.distance));
-      frame = Frame(start, pairAt(own + 4), pairAt(own + 6), loose[own + 8], loose[own + 9]);
+      frame = Frame(start, pairAt(own + 4), pairAt(own + 6), loose[own + 8], loose[own + 9],
+                    turned >> 8);
     }
     if (!isFound) { break; }
   }
@@ -716,9 +771,10 @@ fn turnRay(ray: Ray, orientation: i32) -> Ray {
 
 // The surface that a ray hits in a macro, as seen from outside of it.
 fn turnSurface(surface: u32, ray: Ray, orientation: i32) -> u32 {
-  let axis = surface >> 9;
+  let axis = (surface >> 9) & 3;
   let isTurned = axis < 2 && (orientation & 1) != 0;
-  return (surface & 0xff) | (sideFacing(ray.direction, select(axis, 1 - axis, isTurned)) << 8);
+  return (surface & (IS_NET | 0xff))
+    | (sideFacing(ray.direction, select(axis, 1 - axis, isTurned)) << 8);
 }
 
 // Finds the closest shape in the frame that the ray hits within a span. Some layers overlap in
@@ -860,7 +916,7 @@ fn intersectPieces(ray: Ray, index: u32, lists: Lists, bin: vec2i, corner: vec2f
   while (count > 0) {
     let half = count / 2;
     let piece = pieceAt(firstPiece, next + half);
-    if (bitsOf(piece, firstColumnBit, 64 - firstColumnBit) < u32(bin.x)) {
+    if (bitsOf(piece, firstColumnBit, ${TILE_BITS} - bits) < u32(bin.x)) {
       next += half + 1;
       count -= half + 1;
     } else {
@@ -872,18 +928,24 @@ fn intersectPieces(ray: Ray, index: u32, lists: Lists, bin: vec2i, corner: vec2f
   var reach = 0.0;
   for (; next < end; next++) {
     let piece = pieceAt(firstPiece, next);
-    if (bitsOf(piece, firstColumnBit, 64 - firstColumnBit) != u32(bin.x)) { break; }
+    if (bitsOf(piece, firstColumnBit, ${TILE_BITS} - bits) != u32(bin.x)) { break; }
     let low = vec2u(bitsOf(piece, 0, bits), bitsOf(piece, bits, bits));
     let high = vec2u(bitsOf(piece, 2 * bits, bits), bitsOf(piece, 3 * bits, bits)) + 1;
     let hit = intersectBox(ray, index, corner + vec2f(low), corner + vec2f(high), inside);
     if (hit.surface == 0) {
       reach = max(reach, hit.distance);
     } else if (hit.distance < nearest.distance) {
-      nearest = hit;
+      nearest = Nearest(hit.distance, hit.surface | netBit(piece.y));
     }
   }
   if (nearest.surface == 0) { return Nearest(reach, 0); }
   return nearest;
+}
+
+// IS_NET if the second number of a wire or piece says that it is part of the highlighted net.
+fn netBit(second: u32) -> u32 {
+  if (!HAS_NET) { return 0; }
+  return select(0u, IS_NET, ((frame.nets >> extractBits(second, ${NET_SHIFT}, 3)) & 1) != 0);
 }
 
 fn pieceAt(firstPiece: u32, index: u32) -> vec2u {
@@ -951,17 +1013,18 @@ fn intersectTrack(ray: Ray, index: u32, lists: Lists, track: u32, center: f32, o
   let forward = ray.direction[along] > 0;
   for (var i = 0; i < 2; i++) {
     let place = firstWire + found * 2;
-    let ends = vec2i(startOfWire(place), i32(loose[place + 1] & 0x7fffffff)) + origin;
+    let second = loose[place + 1];
+    let ends = vec2i(startOfWire(place), i32(second & ${WIRE_END})) + origin;
     let low = f32(ends.x);
     let high = f32(ends.y);
     if (select(high >= b, low <= b, forward) && select(low <= a, high >= a, forward)) {
       var hit = Nearest(0, 0);
-      if (loose[place + 1] >= 0x80000000) {
+      if (second >= 0x80000000) {
         hit = intersectRun(ray, index, lists, center, ends, a);
       } else {
         hit = intersectWire(ray, index, center, ends);
       }
-      if (hit.surface != 0) { return hit; }
+      if (hit.surface != 0) { return Nearest(hit.distance, hit.surface | netBit(second)); }
     }
     if (forward) {
       found++;
@@ -1071,31 +1134,35 @@ fn blendLayers(ray: Ray, width: f32, level: u32, noise: f32) -> Nearest {
   for (var i = 0u; i < coverage.count && open > 0.01; i++) {
     let index = select(i, coverage.count - 1 - i, isDown);
     let layer = coverage.list[index];
+    let number = layer.layer & 0xff;
     let height = layer.top - layer.bottom;
     let enter = (select(layer.bottom, layer.top, isDown) - ray.origin.z) * ray.inverse.z;
     let leave = (select(layer.top, layer.bottom, isDown) - ray.origin.z) * ray.inverse.z;
     let steps = clamp(ceil(height * length(slopes) / max(width, square)), 1, MAP_STEPS);
     // The walls that the ray passes in a step where everything is covered.
     let walls = layer.walls * slopes * height / steps;
-    let wallColor = (walls.x * litColor(layer.layer, sideFacing(ray.direction, 0))
-                     + walls.y * litColor(layer.layer, sideFacing(ray.direction, 1)))
+    let wallColor = (walls.x * litColor(number, sideFacing(ray.direction, 0))
+                     + walls.y * litColor(number, sideFacing(ray.direction, 1)))
       / max(walls.x + walls.y, 1e-9);
 
     let before = open;
     // The highest share on the ray's way so far.
-    var reached = coveredShare(ray, enter, index, level, along, across);
+    let first = coveredShare(ray, enter, index, level, along, across);
+    var reached = first.x;
     if ((layer.coveredEnds & entrance) == 0) {
-      color += open * reached * litColor(layer.layer, sideFacing(ray.direction, 2));
+      color += open * reached * brightnessOf(first)
+        * litColor(number, sideFacing(ray.direction, 2));
       open *= 1 - reached;
     }
     for (var step = 1.0; step <= steps && open > 0.01; step += 1) {
-      let share = coveredShare(ray, mix(enter, leave, step / steps), index, level, along, across);
+      let shares = coveredShare(ray, mix(enter, leave, step / steps), index, level, along, across);
+      let share = shares.x;
       // The ray is between the shapes here, so the walls of small ones are in the rest of the square.
       // If shapes are larger than squares, the ray goes through a wall where the share rises.
       let small = share * (walls.x + walls.y) / max(1 - share, 1e-3);
       let large = (share - reached) / max(1 - reached, 1e-3);
       let hit = clamp(max(small, large), 0, 1);
-      color += open * hit * wallColor;
+      color += open * hit * brightnessOf(shares) * wallColor;
       open *= 1 - hit;
       reached = max(reached, share);
     }
@@ -1111,8 +1178,16 @@ fn blendLayers(ray: Ray, width: f32, level: u32, noise: f32) -> Nearest {
   if (open == 1) { return behind; }
   // Between sparse shapes, the last layer is as good as any. They are all close to each other.
   if (distance == 0) { distance = min(behind.distance, lowest); }
-  color += open * shade(behind.surface);
+  // Average colors are already as dark as they should be.
+  let isBright = !HAS_NET || behind.surface == 0 || (behind.surface & (IS_COLUMN | IS_NET)) != 0;
+  color += open * shade(behind.surface) * select(camera.others, 1, isBright);
   return Nearest(distance, columnColor(pow(color, vec3f(1 / 2.2))));
+}
+
+// How bright a layer is where it covers a share of the ground, and the highlighted net another.
+fn brightnessOf(shares: vec2f) -> f32 {
+  if (!HAS_NET) { return 1; }
+  return mix(camera.others, 1, saturate(shares.y / max(shares.x, 1e-3)));
 }
 
 // Which of the maps near the camera fits to a pixel of this width. If none does, it is their number.
@@ -1128,20 +1203,27 @@ fn hasNearMap(ray: Ray, layers: Span, level: u32) -> bool {
     && nearSlot(level, ray.origin.xy + layers.far * ray.direction.xy) != ${MISSING_BLOCK};
 }
 
-// The share of a layer that is covered around the point where a ray is at a distance. The ray's
-// footprint there is given by its two axes. If the wanted map near the camera isn't there yet, this
-// takes a coarser one.
+// The share of a layer that is covered around the point where a ray is at a distance, and the share that
+// the highlighted net covers. The ray's footprint there is given by its two axes. If the wanted map near
+// the camera isn't there yet, this takes a coarser one.
 fn coveredShare(ray: Ray, distance: f32, index: u32, firstLevel: u32, along: vec2f,
-                across: vec2f) -> f32 {
+                across: vec2f) -> vec2f {
+  let ofNet = coverage.list[index].layer >> 8;
   let point = ray.origin.xy + distance * ray.direction.xy;
   for (var level = firstLevel; level < nearMaps.count; level++) {
-    let share = nearShare(level, point, index, along, across);
-    if (share >= 0) { return share; }
+    let shares = nearShares(level, point, index, ofNet, along, across);
+    if (shares.x >= 0) { return shares; }
   }
   let place = (point + vec2f(cameraCorner() - coverage.list[index].corner)) / coverage.size;
-  if (any(place < vec2f(0)) || any(place > vec2f(1))) { return 0; }
-  return textureSampleGrad(coverageMaps, smoothly, place, index, along / coverage.size,
-                           across / coverage.size).x;
+  if (any(place < vec2f(0)) || any(place > vec2f(1))) { return vec2f(0); }
+  var shares = vec2f(0);
+  shares.x = textureSampleGrad(coverageMaps, smoothly, place, index, along / coverage.size,
+                               across / coverage.size).x;
+  if (HAS_NET && ofNet > 0) {
+    shares.y = textureSampleGrad(coverageMaps, smoothly, place, ofNet - 1, along / coverage.size,
+                                 across / coverage.size).x;
+  }
+  return shares;
 }
 
 fn litColor(layer: u32, side: u32) -> vec3f {
@@ -1214,7 +1296,9 @@ fn traceMain(@builtin(global_invocation_id) id: vec3u) {
 fn packHit(nearest: Nearest, pixel: vec2u) -> u32 {
   if (nearest.surface == 0) { return 0; }
   let distance = u32(clamp(log2(nearest.distance) * DISTANCE_STEPS, 0, 65535));
-  if ((nearest.surface & IS_COLUMN) == 0) { return (distance << 16) | nearest.surface; }
+  if ((nearest.surface & IS_COLUMN) == 0) {
+    return (distance << 16) | (nearest.surface & (IS_NET | 0x7ff));
+  }
   let pattern = 52.9829189 * fract(dot(vec2f(pixel), vec2f(0.00583715, 0.06711056)));
   let noise = fract(pattern + f32(camera.frame % 1024) * vec3f(0.8191725, 0.6710436, 0.5497005));
   let color = vec3u(unpack4x8unorm(nearest.surface).xyz * 31 + noise * 0.999);
@@ -1248,7 +1332,7 @@ fn shade(surface: u32) -> vec3f {
   if ((surface & IS_COLUMN) != 0) {
     color = unpack4x8unorm(surface).xyz;
   } else if (surface != 0) {
-    color = layerColor(surface) * lightOn(surface >> 8);
+    color = layerColor(surface) * lightOn((surface >> 8) & 7);
   }
   return pow(color, vec3f(2.2));
 }
@@ -1256,7 +1340,8 @@ fn shade(surface: u32) -> vec3f {
 // The same for what packHit has stored.
 fn shadeHit(hit: u32) -> vec3f {
   if ((hit & IS_PACKED_COLOR) != 0) {
-    return camera.others * pow(vec3f((vec3u(hit) >> vec3u(10, 5, 0)) & vec3u(31)) / 31, vec3f(2.2));
+    let color = vec3f((vec3u(hit) >> vec3u(10, 5, 0)) & vec3u(31)) / 31;
+    return camera.averages * pow(color, vec3f(2.2));
   }
   let color = shade(hit & 0x7ff);
   if ((hit & IS_NET) != 0) { return color * select(1.0, COVERED_NET, (hit & IS_COVERED) != 0); }
@@ -1358,6 +1443,13 @@ fn showMain(@builtin(position) position: vec4f) -> @location(0) vec4f {
 // ---- When layers are shown or hidden: averages the visible shapes of every cell into columns.
 
 @group(2) @binding(0) var<storage, read_write> baked: array<Column>;
+struct Baking {
+  // Shapes on these rails are part of the highlighted net: 1 for the lower one, plus 2 for the upper
+  // one. All others are darker.
+  rails: u32,
+  others: f32,
+}
+@group(2) @binding(1) var<uniform> baking: Baking;
 
 // Rays per column from straight above, as many from below, and rays from each of TILTS.
 const STRAIGHT_RAYS = 32u;
@@ -1435,7 +1527,9 @@ fn bakeMain(@builtin(global_invocation_id) id: vec3u) {
     above += unlit(hit.surface, 4);
     let upwards = tilted(i, TILTS[0]) * vec3f(1, 1, -1);
     let under = traceAmongCopies(rayFrom(vec3f(point, cell.bottom - 1), upwards), cell);
-    if (under.surface != 0) { below += vec4f(shade(under.surface), 1); }
+    if (under.surface != 0) {
+      below += vec4f(shade(under.surface) * bakedBrightness(under.surface), 1);
+    }
   }
   height /= f32(STRAIGHT_RAYS);
   baked[id.x].top = height;
@@ -1453,7 +1547,7 @@ fn bakeMain(@builtin(global_invocation_id) id: vec3u) {
       let point = vec3f(corner + spread(i) * size, height);
       let start = point - direction * (thickness / TILTS[tilt]);
       let hit = traceAmongCopies(rayFrom(start, direction), cell);
-      let side = select(hit.surface >> 8, 4, hit.surface == 0);
+      let side = select((hit.surface >> 8) & 7, 4, hit.surface == 0);
       sums[side] += unlit(hit.surface, side);
       if (side == 4) {
         expected[sideFacing(direction, 0)] += abs(direction.x / direction.z);
@@ -1473,6 +1567,11 @@ fn bakeMain(@builtin(global_invocation_id) id: vec3u) {
 fn unlit(surface: u32, side: u32) -> vec4f {
   var color = BACKGROUND / lightOn(side);
   if (surface != 0) { color = layerColor(surface); }
-  return vec4f(pow(color, vec3f(2.2)), 1);
+  return vec4f(pow(color, vec3f(2.2)) * bakedBrightness(surface), 1);
+}
+
+fn bakedBrightness(surface: u32) -> f32 {
+  let isBright = surface == 0 || ((surface / ON_LOW_RAIL) & baking.rails) != 0;
+  return select(baking.others, 1, isBright);
 }
 `;

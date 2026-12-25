@@ -22,6 +22,9 @@ export const MACRO_NUMBERS = 10;
 export const NOT_LOADED = 0;
 export const EMPTY = 1;
 
+/** Tiles can get a bit larger when `LargeNets` are found. There is room for this share of all. */
+const SPARE_ROOM = 1 / 64;
+
 /** A stretch of the buffer. Both are counted in numbers. */
 interface Stretch {
   at: number;
@@ -45,7 +48,10 @@ export interface CopyLists {
   /** Where the list of each square starts, followed by all of these lists. */
   starts: number;
   listed: number;
-  /** COPY_NUMBERS + 1 numbers per copy: those in `Macro.copies`, and the index of the macro. */
+  /**
+   * COPY_NUMBERS + 1 numbers per copy: those in `Macro.copies`, and the index of the macro. From bit 8
+   * of the orientation on, there is a bit for each number that stands for the highlighted net there.
+   */
   copies: number;
   /** MACRO_NUMBERS for each macro. */
   macros: number;
@@ -61,6 +67,8 @@ export interface TilePart {
   y: number;
   /** Where the macro's corner is and how it is turned. All are 0 for the design. */
   copy: ArrayLike<number>;
+  /** The number of the copy in `CopyMap`, or -1 for the design. */
+  index: number;
   /** What the design or macro can have in the tile, from its own corner. */
   box: Box;
 }
@@ -75,6 +83,10 @@ export interface TilePart {
 export class TileCache {
   /** The tiles in the buffer. Those that rays needed last are at the end. */
   private readonly loaded = new Map<number, Stretch>();
+  /** Those whose shapes don't have the numbers of their nets yet. */
+  private readonly outdated = new Set<number>();
+  /** Whether rays need these numbers. */
+  private needsNets = false;
   private readonly room: Room;
 
   private constructor(
@@ -102,7 +114,8 @@ export class TileCache {
     const table = source.fixed.length * 4;
     const { maxStorageBufferBindingSize, maxBufferSize } = device.limits;
     const allowed = Math.min(mostBytes, maxStorageBufferBindingSize, maxBufferSize);
-    const total = sizes.reduce((sum, size) => sum + size * 4, table);
+    const inTiles = sizes.reduce((sum, size) => sum + size * 4, 0);
+    const total = table + Math.ceil((inTiles * (1 + SPARE_ROOM)) / 4) * 4;
     // There has to be room for at least one tile.
     const least = sizes.reduce((most, size) => Math.max(most, table + size * 4), 16);
     let size = Math.max(Math.min(total, Math.floor(allowed / 4) * 4), least);
@@ -124,9 +137,31 @@ export class TileCache {
     return this.loaded.size;
   }
 
-  /** Where a tile is in the buffer, or undefined if it isn't. */
+  /** Where a tile is in the buffer, or undefined if it isn't there with all that is needed. */
   startOf(tile: number): number | undefined {
+    if (this.needsNets && this.outdated.has(tile)) return undefined;
     return this.loaded.get(tile)?.at;
+  }
+
+  /** Has to be called when shapes have got the numbers of their nets. */
+  takeNets(): void {
+    for (const tile of this.loaded.keys()) this.outdated.add(tile);
+  }
+
+  /**
+   * Highlights a net, or none. `masks` has a number for the design, and then for each copy in `CopyMap`,
+   * with a bit for each number that stands for the net there.
+   */
+  highlight(masks: Uint8Array | null): void {
+    const { copyLists, fixed } = this.source;
+    this.needsNets = masks !== null;
+    const [first, end] = [copyLists.copies, copyLists.macros];
+    if (first === end) return;
+    const copies = fixed.slice(first, end);
+    for (let i = 0; i * (COPY_NUMBERS + 1) < copies.length; i++) {
+      copies[i * (COPY_NUMBERS + 1) + 2] |= (masks?.[i + 1] ?? 0) << 8;
+    }
+    this.device.queue.writeBuffer(this.buffer, first * 4, copies);
   }
 
   /** Finds all tiles with shapes that reach into a box of the design. */
@@ -150,17 +185,42 @@ export class TileCache {
     }
     let left = mostBytes;
     for (const [rank, tile] of wanted.entries()) {
-      const size = this.source.sizes[tile];
-      if (size === 0 || this.loaded.has(tile)) continue;
+      if (this.source.sizes[tile] === 0 || this.loaded.has(tile)) continue;
       if (left <= 0) return false;
+      const size = this.source.sizeOf(tile);
       const at = this.makeRoom(size, ranks, rank);
-      if (at === null) return true;
-      this.loaded.set(tile, { at, size });
-      this.device.queue.writeBuffer(this.buffer, at * 4, this.source.assemble(tile, at));
-      this.writeTable(tile, at);
+      if (at === null) break;
+      this.write(tile, { at, size });
+      left -= size * 4;
+    }
+    for (const tile of wanted) {
+      if (!this.outdated.has(tile)) continue;
+      if (left <= 0) return !this.needsNets;
+      const size = this.source.sizeOf(tile);
+      if (size !== this.loaded.get(tile)!.size) {
+        // It needs more room now, so load it like any other.
+        this.drop(tile);
+        return false;
+      }
+      this.write(tile, this.loaded.get(tile)!);
       left -= size * 4;
     }
     return true;
+  }
+
+  private write(tile: number, stretch: Stretch): void {
+    this.loaded.set(tile, stretch);
+    this.outdated.delete(tile);
+    const { at } = stretch;
+    this.device.queue.writeBuffer(this.buffer, at * 4, this.source.assemble(tile, at));
+    this.writeTable(tile, at);
+  }
+
+  private drop(tile: number): void {
+    this.room.give(this.loaded.get(tile)!);
+    this.loaded.delete(tile);
+    this.outdated.delete(tile);
+    this.writeTable(tile, NOT_LOADED);
   }
 
   destroy(): void {
@@ -179,9 +239,7 @@ export class TileCache {
         if (other === Infinity) break;
       }
       if (!worst) return null;
-      this.room.give(this.loaded.get(worst.tile)!);
-      this.loaded.delete(worst.tile);
-      this.writeTable(worst.tile, NOT_LOADED);
+      this.drop(worst.tile);
     }
   }
 
@@ -195,7 +253,7 @@ export class TileCache {
  * design, and then those of each macro.
  */
 class TileSource {
-  /** How many numbers each tile takes, or 0 if it has no shapes. */
+  /** How many numbers each tile takes at first, or 0 if it has no shapes. */
   readonly sizes: Uint32Array;
   /** What the buffer starts with: the table, and the lists that find copies of macros. */
   readonly fixed: Uint32Array<ArrayBuffer>;
@@ -229,14 +287,8 @@ class TileSource {
     });
     this.sizes = new Uint32Array(count);
     for (const { first, layers } of this.groups) {
-      for (const { tiles } of layers) {
-        for (const [tile, { wires, boxes }] of tiles) {
-          const at = first + tile;
-          if (!this.sizes[at]) this.sizes[at] = layers.length * TILE_HEADER;
-          for (const list of [...Object.values(wires ?? {}), ...Object.values(boxes ?? {})]) {
-            this.sizes[at] += list.length;
-          }
-        }
+      for (const tile of new Set(layers.flatMap(({ tiles }) => [...tiles.keys()]))) {
+        this.sizes[first + tile] = this.sizeOf(first + tile);
       }
     }
 
@@ -299,16 +351,17 @@ class TileSource {
 
   partsIn(box: Box): TilePart[] {
     const parts: TilePart[] = [];
-    const add = (group: number, own: Box, copy: ArrayLike<number>) => {
+    const add = (group: number, own: Box, copy: ArrayLike<number>, index: number) => {
       const { area, extent } = this.areas[group];
       const { first } = this.groups[group];
       for (const i of tilesAt(own, area)) {
         if (this.sizes[first + i] === 0) continue;
         const [x, y] = [area.x + (i % area.columns), area.y + Math.floor(i / area.columns)];
-        parts.push({ ...{ tile: first + i, x, y, copy }, box: boxInTile({ extent }, area, i) });
+        const place = { tile: first + i, x, y, copy, index };
+        parts.push({ ...place, box: boxInTile({ extent }, area, i) });
       }
     };
-    add(0, box, [0, 0, 0]);
+    add(0, box, [0, 0, 0], -1);
     const { map, macroOf, placeOf, count } = this.copyMap;
     if (count === 0) return parts;
     const found = new Set<number>();
@@ -317,15 +370,32 @@ class TileSource {
       const { copies } = this.macros[macroOf[index]];
       const at = placeOf[index];
       const copy = copies.subarray(at, at + COPY_NUMBERS);
-      add(1 + macroOf[index], boxInCopy(box, copies, at), copy);
+      add(1 + macroOf[index], boxInCopy(box, copies, at), copy, index);
     }
     return parts;
   }
 
+  /** How many numbers a tile takes now. */
+  sizeOf(tile: number): number {
+    const { first, layers } = this.groupOf(tile);
+    let size = layers.length * TILE_HEADER;
+    for (const { tiles } of layers) {
+      const { wires, boxes } = tiles.get(tile - first) ?? {};
+      for (const list of [...Object.values(wires ?? {}), ...Object.values(boxes ?? {})]) {
+        size += list.length;
+      }
+    }
+    return size;
+  }
+
+  private groupOf(tile: number) {
+    return this.groups.findLast(({ first }) => first <= tile)!;
+  }
+
   /** Puts all lists of a tile together, for a certain place in the buffer. */
   assemble(tile: number, at: number): Uint32Array<ArrayBuffer> {
-    const { first, layers } = this.groups.findLast(({ first }) => first <= tile)!;
-    const numbers = new Uint32Array(this.sizes[tile]);
+    const { first, layers } = this.groupOf(tile);
+    const numbers = new Uint32Array(this.sizeOf(tile));
     let next = layers.length * TILE_HEADER;
     const add = (list: Uint32Array) => {
       numbers.set(list, next);

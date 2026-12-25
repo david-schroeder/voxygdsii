@@ -44,7 +44,8 @@ export interface SortedWires<List> {
   starts: List;
   /**
    * Per wire: where it starts and ends in the tile. The highest bit of the start is set unless
-   * all of it is fill, and that of the end if it is a run.
+   * all of it is fill, and that of the end if it is a run. The bits below that one can have the number
+   * of a net later, see `NET_SHIFT`.
    */
   wires: List;
 }
@@ -59,17 +60,23 @@ export interface SortedBoxes<List> {
   pieces: List;
 }
 
-/** A batch that has been sorted. */
-export interface SortedBatch {
-  /** The GPU's lists can be longer than needed. */
-  onGpu: SortedShapes<GPUBuffer>;
+/** Sorted shapes in GPU memory, without the marks. */
+export interface ShapesOnGpu {
+  /** The lists can be longer than needed. */
+  onGpu: {
+    wires: Omit<SortedWires<GPUBuffer>, "marks"> | null;
+    boxes: Omit<SortedBoxes<GPUBuffer>, "marks"> | null;
+  };
   /** As in `ShapeBatch`. */
   tiles: GPUBuffer;
   /** The buffer with the tiles can be larger than that. */
   tileCount: number;
-  inPage: SortedShapes<Uint32Array>;
-  /** Frees the GPU's lists. */
   free: () => void;
+}
+
+/** A batch that has been sorted. */
+export interface SortedBatch extends ShapesOnGpu {
+  inPage: SortedShapes<Uint32Array>;
 }
 
 /** How many bins are side by side in a tile, and how many numbers a map of them has. */

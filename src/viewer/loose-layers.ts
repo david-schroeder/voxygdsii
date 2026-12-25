@@ -878,6 +878,17 @@ function pack64(target: Uint32Array, at: number, low: number, size: number, up: 
   target[at + 1] = high;
 }
 
+/**
+ * Nets that are too large to be searched on a click, like those of power, have numbers from 1 on. Every
+ * sorted wire and piece of a box has the number of its net in the second of its two numbers, from this
+ * bit on. It is 0 for all others. `LargeNets` finds them, once a layout is there.
+ */
+export const NET_SHIFT = 28;
+/** The most nets that fit into those bits. */
+export const MOST_NETS = 7;
+/** What a wire has in its second number apart from that: where it ends. The highest bit marks runs. */
+export const WIRE_END = 2 ** NET_SHIFT - 1;
+
 /** Reads bits of a 64-bit number. The shaders do the same. */
 export function bitsOf(low: number, high: number, first: number, count: number): number {
   let bits = low;

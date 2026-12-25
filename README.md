@@ -53,12 +53,15 @@ Hidden layers stay hidden in other layouts of the same PDK, until you reload the
 
 Click a shape to highlight it. The panel on the right tells its layer, size and position in the file,
 and the standard cell or repeated block that it is in. If the file has names of nets and instances, as
-those from OpenROAD do, it shows them as well.
-
+those from OpenROAD do, it shows them as well. Labels on metal count as names of nets.
 This also highlights the whole net: everything that is connected through metal, vias and standard cells,
-up to the transistors. All else gets darker, and the net shines through what covers it. Power nets and
-others that are very large aren't followed, so only the shape itself is highlighted.
+up to the transistors. All else gets darker, and the net shines through what covers it.
 
+Power nets are too large to be followed on a click. So the viewer searches them once after opening a
+file, starting at the power rails of standard cells and at names like VDD or VSS. That takes a second to
+some 20 seconds, while you can look around already. Afterwards, a click highlights the whole supply at
+once, but it doesn't shine through what covers it. Other nets with more than 20,000 shapes aren't
+followed, so only the shape itself is highlighted.
 Everything on the same layer that is connected counts as one shape.
 
 ### Controls

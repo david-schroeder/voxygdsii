@@ -10,6 +10,7 @@ import {
   gdsFile,
   HEADER,
   integers,
+  label,
   named,
   nameOf,
   polygon,
@@ -219,4 +220,18 @@ test("keeps the names that OpenROAD gives to nets and instances", () => {
   });
   expect(shapesIn("other")).toEqual([1 << 4, 0, "clk"]);
   expect(gds.cells.get("none")!.names).toBeNull();
+});
+
+test("keeps labels as the names of what is below them", () => {
+  const cell = [rect(20, 0, 0, 10, 8), label(20, 251, -7, 4, "VDD"), label(8, 25, 3, 5, "bit<0>")];
+  const gds = parseGds(gdsFile({ cell }));
+  expect(gds.namedLayers).toEqual([layerKey(20, 251), layerKey(8, 25)]);
+  const { shapes, names } = gds.cells.get("cell")!;
+  expect(shapes.size).toBe(1);
+  expect(names!.cells).toHaveLength(0);
+  const numbers = numbersIn(names!.shapes);
+  expect(numbers.map((v, i) => (i % 3 < 2 ? v : gds.texts.get(v)))).toEqual([
+    ...[-7 << 4, 4 << 4, "VDD"],
+    ...[(3 << 4) | 1, 5 << 4, "bit<0>"],
+  ]);
 });

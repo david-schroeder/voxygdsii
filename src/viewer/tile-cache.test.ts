@@ -115,7 +115,8 @@ describe("TileCache", () => {
 
   test("puts all lists of a tile where the shader finds them", async () => {
     const { cache, read } = await create(1000);
-    expect(cache.buffer.size / 4).toBe(TABLE + SIZES[0] + SIZES[1] + SIZES[2]);
+    // There is a bit of spare room.
+    expect(cache.buffer.size / 4).toBe(TABLE + SIZES[0] + SIZES[1] + SIZES[2] + 2);
     expect([read(0, 0), read(3, 0)]).toEqual([NOT_LOADED, EMPTY]);
     expect(cache.load([2, 0, 1, 3], 1e6)).toBe(true);
     expect(cache.loadedCount).toBe(3);
@@ -174,19 +175,57 @@ describe("TileCache", () => {
 
     // What a map needs to draw a place: the tile of the design, and the parts of copies in it.
     expect(cache.partsIn([-100, 0, 100, 60])).toEqual([
-      { tile: 0, x: 0, y: 0, copy: [0, 0, 0], box: [0, 0, TILE_SIZE, TILE_SIZE] },
+      { tile: 0, x: 0, y: 0, copy: [0, 0, 0], index: -1, box: [0, 0, TILE_SIZE, TILE_SIZE] },
     ]);
     const turned = cache.partsIn([0, 950, 100, 960]);
     expect(turned.map(({ tile }) => tile)).toEqual([0, 4]);
     expect(Array.from(turned[1].copy)).toEqual([40, 900, 1]);
     expect(turned[1].box).toEqual([0, 0, TILE_SIZE, 100]);
+    expect(turned[1].index).toBe(1);
     expect([cache.startOf(4), cache.startOf(1)]).toEqual([memory()[1 + 4], undefined]);
 
     // Where its tracks are, and how long its runs are.
     const start = memory()[1 + 4];
     expect([...numbers().subarray(start + 5, start + 8)]).toEqual([-7, 2, 5]);
+
+    // Which numbers stand for the highlighted net in each copy.
+    const orientations = () => [list + 2, list + 6].map((at) => memory()[at]);
+    cache.highlight(Uint8Array.of(2, 0b100, 0b1010));
+    expect(orientations()).toEqual([0b100 << 8, (0b1010 << 8) | 1]);
+    cache.highlight(null);
+    expect(orientations()).toEqual([0, 1]);
   });
 
+  test("loads tiles again when their shapes have got the numbers of nets", async () => {
+    const own = { ...wiresOf(2), wires: Uint32Array.of(21, 22, 23, 24) };
+    const [first, second] = stored.loose;
+    const tiles = new Map([...first.tiles, [2, { wires: own, boxes: null }]]);
+    const changing = { ...stored, loose: [{ ...first, tiles }, second] };
+    const { cache, read } = await create(1000, Infinity, changing);
+    const inTile = () => (read(2, 0) as { wires: number[] }).wires;
+    cache.load([0, 1, 2], 1e6);
+    own.wires[3] += 2 ** 28;
+    cache.takeNets();
+    // Without a net, rays don't need the numbers, so the other tiles come first.
+    expect(cache.load([0, 1, 2], 1)).toBe(true);
+    expect(inTile()).toEqual([21, 22, 23, 24]);
+    expect(cache.startOf(2)).toBeDefined();
+    cache.highlight(Uint8Array.of(2));
+    expect(cache.startOf(2)).toBeUndefined();
+    expect(cache.load([0, 1, 2], 1)).toBe(false);
+    expect(cache.load([0, 1, 2], 1e6)).toBe(true);
+    expect(cache.startOf(2)).toBeDefined();
+    expect(inTile()).toEqual([21, 22, 23, 24 + 2 ** 28]);
+
+    // A run that was split takes more room.
+    const split = { ...own, starts: Uint32Array.of(1, 4), wires: Uint32Array.of(1, 2, 3, 4, 5, 6) };
+    tiles.set(2, { wires: split, boxes: null });
+    cache.takeNets();
+    expect(cache.load([2], 1e6)).toBe(false);
+    expect(cache.startOf(2)).toBeUndefined();
+    expect(cache.load([2], 1e6)).toBe(true);
+    expect(inTile()).toEqual([1, 2, 3, 4, 5, 6]);
+  });
   test("loads some tiles at once, the first ones first", async () => {
     const { cache, loaded } = await create(1000);
     expect(cache.load([1, 2, 0], 1)).toBe(false);

@@ -1,3 +1,4 @@
+import { TILE_BITS, WIRE_END } from "./loose-layers";
 import { BITS_OF, PHASE_OF, TURN_BACK } from "./sorter.wgsl";
 
 /**
@@ -7,7 +8,8 @@ import { BITS_OF, PHASE_OF, TURN_BACK } from "./sorter.wgsl";
  *
  * The shader has to set `shapes`, and needs these functions for the lists of the tile:
  * `startOfTrack` and `startOfRow` return the first wire of a track and the first piece in a row of bins,
- * and `wireAt` and `pieceAt` the shapes. SortedWires and SortedBoxes have the format.
+ * and `wireAt` and `pieceAt` the shapes. SortedWires and SortedBoxes have the format. `isCounted` tells
+ * from the second number of a shape whether it counts.
  */
 export const measureAreas = (layer: string) => /* wgsl */ `
 // What a layer has in the tile.
@@ -86,7 +88,8 @@ fn coveredOnTrack(track: u32, starts: vec4i, ends: vec4i) -> vec4i {
     let wire = wireAt(found);
     let start = i32(wire.x & 0x7fffffff);
     if (start >= ends.w) { break; }
-    let length = vec4i(i32(wire.y & 0x7fffffff) - start);
+    if (!isCounted(wire.y)) { continue; }
+    let length = vec4i(i32(wire.y & ${WIRE_END}) - start);
     let first = clamp(starts - start, vec4i(0), length);
     let last = clamp(ends - start, vec4i(0), length);
     let isRun = wire.y >= 0x80000000;
@@ -138,7 +141,7 @@ fn addBoxes(low: vec2i, high: vec2i) {
     var count = end - next;
     while (count > 0) {
       let half = count / 2;
-      if (bitsOf(pieceAt(next + half), firstColumnBit, 64 - firstColumnBit) < firstBin.x) {
+      if (bitsOf(pieceAt(next + half), firstColumnBit, ${TILE_BITS} - bits) < firstBin.x) {
         next += half + 1;
         count -= half + 1;
       } else {
@@ -147,8 +150,9 @@ fn addBoxes(low: vec2i, high: vec2i) {
     }
     for (; next < end; next++) {
       let piece = pieceAt(next);
-      let column = bitsOf(piece, firstColumnBit, 64 - firstColumnBit);
+      let column = bitsOf(piece, firstColumnBit, ${TILE_BITS} - bits);
       if (column > lastBin.x) { break; }
+      if (!isCounted(piece.y)) { continue; }
       let bin = vec2i(vec2u(column, row) << vec2u(bits));
       let first = vec2u(bitsOf(piece, 0, bits), bitsOf(piece, bits, bits));
       let last = vec2u(bitsOf(piece, 2 * bits, bits), bitsOf(piece, 3 * bits, bits));

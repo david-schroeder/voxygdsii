@@ -22,6 +22,8 @@ const RANDOM_ROWS = 10;
 const RANDOM_CELLS_PER_ROW = 10;
 /** While the camera rests, frames refine the image until it has this many rays per pixel. */
 const REFINED_SAMPLES = 32;
+/** The search for large nets takes so long at once, in ms: while frames are drawn, and between them. */
+const SEARCH_TIME = { drawing: 4, resting: 12 };
 /** Statistics change at most once in this many ms, because showing them takes time, too. */
 const STATS_INTERVAL = 250;
 /** Camera movement that is too small to see: about a seventh of a pixel, in radians. */
@@ -228,6 +230,7 @@ export class Viewport {
     if (isOutdated()) return null;
     this.pdk = pdk;
     this.finder = new ShapeFinder(stored);
+    void this.findLargeNets(this.finder);
     // Every file brings its own cells, so don't let them pile up.
     if (this.fileLibrary && this.fileLibrary !== layout.library) {
       this.raytracer.forget(this.fileLibrary);
@@ -342,6 +345,32 @@ export class Viewport {
     return distance;
   }
 
+  /**
+   * Finds large nets step by step, so that the page stays responsive. It starts when there is an image.
+   * Until it is done, these nets can't be highlighted.
+   */
+  private async findLargeNets(finder: ShapeFinder): Promise<void> {
+    const search = finder.findLargeNets();
+    for (;;) {
+      const isDrawing = this.frame !== 0;
+      await new Promise((resolve) => {
+        if (isDrawing) requestAnimationFrame(resolve);
+        else setTimeout(resolve);
+      });
+      if (this.stopped || this.finder !== finder) return;
+      if (!this.raytracer.hasImage) continue;
+      const end = performance.now() + (isDrawing ? SEARCH_TIME.drawing : SEARCH_TIME.resting);
+      while (performance.now() < end) {
+        const { done, value } = search.next();
+        if (!done) continue;
+        this.raytracer.takeNets(value);
+        // Now there can be more to tell and to highlight.
+        if (this.selection) this.select(finder.update(this.selection));
+        return;
+      }
+    }
+  }
+
   /** Selects what the user sees at a place on the page, or nothing if that is the background. */
   private readonly selectAt = (pageX: number, pageY: number): void => {
     const { finder, camera, pdk } = this;
@@ -372,6 +401,14 @@ export class Viewport {
     const visible = net.length > 1 ? net.filter(([layer]) => !hidden?.has(layer)) : [];
     const layers = visible.map(([layer, boxes]) => ({ layer, boxes }));
     if (this.raytracer.highlightShape(selection, layers)) this.requestFrame();
+    const marks = selection?.net?.number ? this.finder!.marksOf(selection.net.number) : null;
+    this.raytracer.highlightNet(marks).then(
+      (hasChanged) => hasChanged && this.requestFrame(),
+      (error: unknown) => {
+        // Closing the viewport interrupts whatever the GPU is doing.
+        if (!this.stopped) throw error;
+      },
+    );
   }
 
   private readonly onKeyDown = ({ key }: KeyboardEvent): void => {

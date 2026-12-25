@@ -14,7 +14,7 @@ import { BLOCK_SIDE } from "./near-maps.wgsl";
 import { TILE_BITS, type Extent, type LayerGrid, type TileArea } from "./loose-layers";
 import { MacroStamps } from "./macro-stamps";
 import type { Macro } from "./macros";
-import { checkSize, edgesOf, trackNumbers, type SortedBatch } from "./sorter";
+import { checkSize, edgesOf, trackNumbers, type ShapesOnGpu } from "./sorter";
 
 /** Most memory that the maps of a layout may take. Larger layouts get coarser ones. */
 const MAX_BYTES = 256e6;
@@ -154,7 +154,7 @@ interface StepOptions {
   plan: CoveragePlan;
   /** The shapes that it needs, if any, and how their tiles are arranged. */
   grid?: LayerGrid;
-  shapes?: SortedBatch;
+  shapes?: ShapesOnGpu;
   /** The first square, and the number of squares side by side and on top of each other. */
   region?: [x: number, y: number, width: number, height: number];
   /** By the number of their binding. */
@@ -216,7 +216,7 @@ export class CoverageMapper {
   }
 
   /** Draws some tiles on the finest version of a map. */
-  draw({ coarser, data }: Drawing, plan: CoveragePlan, grid: LayerGrid, shapes: SortedBatch): void {
+  draw({ coarser, data }: Drawing, plan: CoveragePlan, grid: LayerGrid, shapes: ShapesOnGpu): void {
     const encoder = this.device.createCommandEncoder();
     const blocks = 2 ** (TILE_BITS - plan.squareBits) / BLOCK;
     const groups = Math.ceil(blocks / WORKGROUP_BLOCKS);

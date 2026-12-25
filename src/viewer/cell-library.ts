@@ -21,8 +21,9 @@ export const LAYER_BYTES = 12;
 export const CELL_BYTES = 48;
 export const COLUMN_BYTES = 52;
 
-/** Cells are at most this wide and high, in grid units. */
-const MAX_EXTENT = 0xffff;
+/** Cells are at most this wide and high, in grid units. The highest bit is for `CellNets.markRails`. */
+const MOST_WIDTH = 0xffff;
+const MOST_HEIGHT = 0x7fff;
 
 /** Standard cells have one outline, or a few that make it up. */
 const MAX_BOUNDARIES = 100;
@@ -136,7 +137,7 @@ export function packCells(
     const bounds = boundsOf(runs.flatMap(({ rects }) => rects));
     const width = bounds.x1 - bounds.x0;
     const height = bounds.y1 - bounds.y0;
-    if (width > MAX_EXTENT || height > MAX_EXTENT) throw new Error(`Cell ${name} is too large`);
+    if (width > MOST_WIDTH || height > MOST_HEIGHT) throw new Error(`Cell ${name} is too large`);
     const bottom = Math.min(...runs.map(({ layer }) => tech.layers[layer].bottom));
     const top = Math.max(
       ...runs.map(({ layer }) => tech.layers[layer].bottom + tech.layers[layer].thickness),
@@ -192,29 +193,37 @@ export function packCells(
 }
 
 /** The rectangles of a cell on one layer, from the corner of the cell's space. */
-export function rectsOn(library: CellLibrary, { index }: CellInfo, layer: number): Rect[] {
-  const { cellData, runData, rectData } = library;
-  const cell = new DataView(cellData, index * CELL_BYTES, CELL_BYTES);
+export function rectsOn(library: CellLibrary, info: CellInfo, layer: number): Rect[] {
+  const { cellData, rectData } = library;
+  const cell = new DataView(cellData, info.index * CELL_BYTES, CELL_BYTES);
   const [left, bottom] = [cell.getFloat32(0, true), cell.getFloat32(4, true)];
-  const runs = cell.getUint32(32, true);
+  const run = runsOf(library, info).find((run) => run.layer === layer);
+  if (!run) return [];
+  const { first, count } = run;
+  return Array.from({ length: count }, (_, i) => {
+    const [low, high] = rectData.subarray((first + i) * 2, (first + i) * 2 + 2);
+    return {
+      x0: left + (low & 0xffff),
+      y0: bottom + (low >>> 16),
+      x1: left + (high & 0xffff),
+      y1: bottom + (high >>> 16),
+    };
+  });
+}
+
+/** Where the rectangles of a cell are in `rectData`, layer by layer. They are in the order of `rectsOn`. */
+export function runsOf(
+  { cellData, runData }: CellLibrary,
+  { index }: Pick<CellInfo, "index">,
+): { layer: number; first: number; count: number }[] {
+  const runs = new DataView(cellData, index * CELL_BYTES, CELL_BYTES).getUint32(32, true);
   const firstRun = runs & 0xffffff;
-  for (let run = firstRun; run < firstRun + (runs >>> 24); run++) {
-    const layerAndCount = runData[run * 2];
-    if ((layerAndCount & 0xff) !== layer) continue;
+  return Array.from({ length: runs >>> 24 }, (_, i) => {
+    const [layerAndCount, start] = runData.subarray((firstRun + i) * 2, (firstRun + i) * 2 + 2);
     const count = layerAndCount >>> 8;
     const groups = count > GROUP_SIZE ? Math.ceil(count / GROUP_SIZE) : 0;
-    const first = runData[run * 2 + 1] + groups;
-    return Array.from({ length: count }, (_, i) => {
-      const [low, high] = rectData.subarray((first + i) * 2, (first + i) * 2 + 2);
-      return {
-        x0: left + (low & 0xffff),
-        y0: bottom + (low >>> 16),
-        x1: left + (high & 0xffff),
-        y1: bottom + (high >>> 16),
-      };
-    });
-  }
-  return [];
+    return { layer: layerAndCount & 0xff, first: start + groups, count };
+  });
 }
 
 /** How many columns fit side by side in the finest version. They are roughly square. */
@@ -267,7 +276,7 @@ export function isStandardCell(gds: GdsFile, tech: Tech, name: string): boolean 
   );
   if (shapes.length === 0 || !shapes.every(isRectilinear)) return false;
   const { x0, y0, x1, y1 } = extentOf(shapes);
-  return x1 - x0 <= MAX_EXTENT && y1 - y0 <= MAX_EXTENT;
+  return x1 - x0 <= MOST_WIDTH && y1 - y0 <= MOST_HEIGHT;
 }
 
 /**

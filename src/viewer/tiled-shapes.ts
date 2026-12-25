@@ -1,23 +1,44 @@
 import type { Box } from "./drawings";
 import {
-  bitsOf,
   centerOf,
   firstPeriodOf,
+  MOST_NETS,
+  NET_SHIFT,
   TILE_BITS,
   TILE_SIZE,
+  WIRE_END,
   type LayerGrid,
+  type Repeat,
   type TileArea,
 } from "./loose-layers";
 import { tilesAt } from "./macros";
 import type { SortedShapes } from "./sorter";
 import type { StoredTiles } from "./stored-layout";
 
-/** The highest bit of a wire's start and end has another meaning. */
-const POSITION = 0x7fffffff;
+/** The highest bit of a wire's start has another meaning. */
+const WIRE_START = 0x7fffffff;
+const RUN = 2 ** 31;
 /** Shapes of more boxes than this aren't put together. */
 const MOST_BOXES = 2000;
+/** Looking at more bins than this for each track takes longer than searching the track. */
+const MOST_BINS = 4;
 
-type Visit = (box: Box) => void;
+/** Also gets the number of the net that the box is part of, as in `NET_SHIFT`. */
+type Visit = (box: Box, net: number) => void;
+
+/**
+ * Gets a wire, a whole run of wires or a piece of a box as it is stored. The number at `at` in the list
+ * has its net.
+ */
+export type VisitStored = (
+  x0: number,
+  y0: number,
+  x1: number,
+  y1: number,
+  list: Uint32Array,
+  at: number,
+  isRun: boolean,
+) => void;
 
 /** Finds the shapes of a design or macro in the page's memory by where they are. */
 export class TiledShapes {
@@ -36,16 +57,47 @@ export class TiledShapes {
    * They are cut along tiles, and boxes along bins as well. Some can come twice.
    */
   find(layer: number, box: Box, visit: Visit): void {
+    const tracks = this.layers.get(layer)?.grid.tracks;
+    const along = tracks?.tracks.direction === "vertical" ? 1 : 0;
+    this.findStored(layer, box, (x0, y0, x1, y1, list, at, isRun) => {
+      const net = (list[at] >>> NET_SHIFT) & MOST_NETS;
+      if (!isRun) return visit([x0, y0, x1, y1], net);
+      // Every shape of a run is one of its own.
+      const { length, step } = tracks!.repeat!;
+      const [start, end] = along === 0 ? [x0, x1] : [y0, y1];
+      const before = Math.max(Math.floor((box[along] - start - length) / step) + 1, 0);
+      const last = Math.min(box[along + 2] - 1, end - length);
+      for (let from = start + before * step; from <= last; from += step) {
+        visit(along === 0 ? [from, y0, from + length, y1] : [x0, from, x1, from + length], net);
+      }
+    });
+  }
+
+  /** The same for what is stored. Of a run, the box can also overlap just a gap. */
+  findStored(layer: number, box: Box, visit: VisitStored): void {
     const own = this.layers.get(layer);
     if (!own) return;
     const { grid, tiles } = own;
     for (const tile of tilesAt(box, this.area)) {
-      const { wires, boxes } = tiles.get(tile) ?? {};
+      const lists = tiles.get(tile);
+      if (!lists) continue;
       const column = this.area.x + (tile % this.area.columns);
       const row = this.area.y + Math.floor(tile / this.area.columns);
-      if (wires) findWires(grid, wires, [column, row], box, visit);
-      if (boxes) findPieces(grid.binBits, boxes, [column, row], box, visit);
+      if (lists.wires) findWires(grid, lists.wires, [column, row], box, visit);
+      if (lists.boxes) findPieces(grid.binBits, lists.boxes, [column, row], box, visit);
     }
+  }
+
+  /** Whether there are any shapes on a layer. */
+  has(layer: number): boolean {
+    return (this.layers.get(layer)?.tiles.size ?? 0) > 0;
+  }
+
+  /** What the runs of a layer repeat, and the axis that they run along. Null if it has none. */
+  runsOn(layer: number): (Repeat & { along: 0 | 1 }) | null {
+    const tracks = this.layers.get(layer)?.grid.tracks;
+    if (!tracks?.repeat) return null;
+    return { ...tracks.repeat, along: tracks.tracks.direction === "horizontal" ? 0 : 1 };
   }
 
   /**
@@ -130,41 +182,65 @@ export function contains(outer: Box, inner: Box): boolean {
 }
 
 function findWires(
-  { tracks: inTiles }: LayerGrid,
-  { starts, wires }: NonNullable<SortedShapes<Uint32Array>["wires"]>,
+  { tracks: inTiles, binBits }: LayerGrid,
+  { marks, starts, wires }: NonNullable<SortedShapes<Uint32Array>["wires"]>,
   tile: [column: number, row: number],
   box: Box,
-  visit: Visit,
+  visit: VisitStored,
 ): void {
-  const { tracks, origin, perTile, repeat } = inTiles!;
+  const { tracks, origin, perTile } = inTiles!;
   const { direction, width, period, offsets } = tracks;
-  const along = direction === "horizontal" ? 0 : 1;
-  const across = 1 - along;
+  const isUpright = direction === "vertical";
+  const [along, across] = isUpright ? [1, 0] : [0, 1];
   const [from, to] = [box[along], box[along + 2]];
   const corner = tile[along] * TILE_SIZE;
+  const edge = tile[across] * TILE_SIZE;
   const first = firstPeriodOf(inTiles!, tile[across]) * offsets.length;
   const periodAt = (position: number) => Math.floor((position - origin) / period);
   const lowest = periodAt(box[across] - width / 2) * offsets.length - first;
   const highest = (periodAt(box[across + 2] + width / 2) + 1) * offsets.length - first;
-  for (let track = Math.max(lowest, 0); track < Math.min(highest, perTile); track++) {
+  // The maps tell where there is nothing on many tracks at once.
+  const lastBin = 2 ** (TILE_BITS - binBits) - 1;
+  const binAt = (position: number) => Math.min(Math.max(position, 0) >> binBits, lastBin);
+  const [firstBin, endBin] = [binAt(from - corner), binAt(to - 1 - corner)];
+  const isShort = marks.length > 0 && endBin - firstBin < MOST_BINS;
+  const isMarked = (bin: number) => {
+    for (let other = firstBin; other <= endBin; other++) {
+      const [column, row] = isUpright ? [bin, other] : [other, bin];
+      if ((marks[((row * (lastBin + 1)) >> 5) + (column >> 5)] >>> (column & 31)) & 1) return true;
+    }
+    return false;
+  };
+  let [knownBin, isKnown] = [-1, true];
+  const end = Math.min(highest, perTile);
+  for (let track = Math.max(lowest, 0); track < end; track++) {
+    const [next, last] = [starts[track] - starts[0], starts[track + 1] - starts[0]];
+    if (next === last) continue;
     const low = origin + centerOf(tracks, first + track) - width / 2;
     if (low >= box[across + 2] || low + width <= box[across]) continue;
-    const report = (start: number, end: number) =>
-      visit(along === 0 ? [start, low, end, low + width] : [low, start, low + width, end]);
-    const [next, end] = [starts[track] - starts[0], starts[track + 1] - starts[0]];
-    const endOf = (i: number) => corner + (wires[i * 2 + 1] & POSITION);
-    for (let i = firstWhere(next, end, (i) => endOf(i) > from); i < end; i++) {
-      const start = corner + (wires[i * 2] & POSITION);
+    if (isShort) {
+      // Tracks can reach into two bins, but both are marked then.
+      const bin = binAt(low - edge);
+      if (bin !== knownBin) [knownBin, isKnown] = [bin, isMarked(bin)];
+      if (!isKnown) continue;
+    }
+    // Find the first wire that ends behind the start of the box.
+    let [i, count] = [next, last - next];
+    while (count > 0) {
+      const half = count >> 1;
+      if (corner + (wires[(i + half) * 2 + 1] & WIRE_END) <= from) {
+        i += half + 1;
+        count -= half + 1;
+      } else count = half;
+    }
+    for (; i < last; i++) {
+      const start = corner + (wires[i * 2] & WIRE_START);
       if (start >= to) break;
-      if (wires[i * 2 + 1] <= POSITION) {
-        report(start, endOf(i));
-        continue;
-      }
-      // Every shape of a run is one of its own.
-      const { length, step } = repeat!;
-      const before = Math.max(Math.floor((from - start - length) / step) + 1, 0);
-      const last = Math.min(to - 1, endOf(i) - length);
-      for (let at = start + before * step; at <= last; at += step) report(at, at + length);
+      const at = i * 2 + 1;
+      const stop = corner + (wires[at] & WIRE_END);
+      const isRun = wires[at] >= RUN;
+      if (isUpright) visit(low, start, low + width, stop, wires, at, isRun);
+      else visit(start, low, stop, low + width, wires, at, isRun);
     }
   }
 }
@@ -174,28 +250,44 @@ function findPieces(
   { starts, pieces }: NonNullable<SortedShapes<Uint32Array>["boxes"]>,
   [tileX, tileY]: [column: number, row: number],
   box: Box,
-  visit: Visit,
+  visit: VisitStored,
 ): void {
-  const size = 2 ** binBits;
-  const columnBit = 4 * binBits + 1;
   const [left, bottom] = [tileX * TILE_SIZE, tileY * TILE_SIZE];
   const last = 2 ** (TILE_BITS - binBits) - 1;
-  const binAt = (position: number) => Math.min(Math.max(Math.floor(position / size), 0), last);
-  const columnOf = (i: number) =>
-    bitsOf(pieces[i * 2], pieces[i * 2 + 1], columnBit, 64 - columnBit);
+  const binAt = (position: number) => Math.min(Math.max(position, 0) >> binBits, last);
   const [firstColumn, lastColumn] = [binAt(box[0] - left), binAt(box[2] - left)];
-  for (let row = binAt(box[1] - bottom); row <= binAt(box[3] - bottom); row++) {
-    const [next, end] = [starts[row] - starts[0], starts[row + 1] - starts[0]];
-    for (let i = firstWhere(next, end, (i) => columnOf(i) >= firstColumn); i < end; i++) {
-      const column = columnOf(i);
-      if (column > lastColumn) break;
-      const [x, y] = [left + column * size, bottom + row * size];
+  const [firstRow, lastRow] = [binAt(box[1] - bottom), binAt(box[3] - bottom)];
+  // This is where the search spends most of its time, so it takes the numbers apart itself. Bins have
+  // 9 to 12 bits, so each number is where these shifts expect it.
+  const columnShift = 4 * binBits + 1 - 32;
+  const mask = 2 ** binBits - 1;
+  for (let row = firstRow; row <= lastRow; row++) {
+    const end = starts[row + 1] - starts[0];
+    let i = starts[row] - starts[0];
+    let count = end - i;
+    while (count > 0) {
+      const half = count >> 1;
+      if (((pieces[(i + half) * 2 + 1] >>> columnShift) & last) < firstColumn) {
+        i += half + 1;
+        count -= half + 1;
+      } else count = half;
+    }
+    for (; i < end; i++) {
       const [low, high] = [pieces[i * 2], pieces[i * 2 + 1]];
-      const x0 = x + bitsOf(low, high, 0, binBits);
-      const y0 = y + bitsOf(low, high, binBits, binBits);
-      const x1 = x + bitsOf(low, high, 2 * binBits, binBits) + 1;
-      const y1 = y + bitsOf(low, high, 3 * binBits, binBits) + 1;
-      if (x0 < box[2] && x1 > box[0] && y0 < box[3] && y1 > box[1]) visit([x0, y0, x1, y1]);
+      const column = (high >>> columnShift) & last;
+      if (column > lastColumn) break;
+      const x = left + (column << binBits);
+      const x0 = x + (low & mask);
+      const x1 = x + (((low >>> (2 * binBits)) | (high << (32 - 2 * binBits))) & mask) + 1;
+      if (x0 >= box[2] || x1 <= box[0]) continue;
+      const y = bottom + (row << binBits);
+      const y0 = y + ((low >>> binBits) & mask);
+      const upper =
+        3 * binBits < 32
+          ? (low >>> (3 * binBits)) | (high << (32 - 3 * binBits))
+          : high >>> (3 * binBits - 32);
+      const y1 = y + (upper & mask) + 1;
+      if (y0 < box[3] && y1 > box[1]) visit(x0, y0, x1, y1, pieces, i * 2 + 1, false);
     }
   }
 }
