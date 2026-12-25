@@ -28,6 +28,23 @@ fn phaseOf(tile: i32, origin: i32, period: i32) -> i32 {
 }
 `;
 
+/** Mirrors and turns points. The same as `turn` and `turnBack` in `walk.ts`. */
+export const TURN_BACK = /* wgsl */ `
+// The lowest two bits of an orientation have the number of quarter turns, and the next one is set
+// if the y axis is mirrored before that.
+fn turn(orientation: i32, point: vec2i) -> vec2i {
+  let mirrored = vec2i(point.x, select(point.y, -point.y, (orientation & 4) != 0));
+  let turned = select(mirrored, vec2i(-mirrored.y, mirrored.x), (orientation & 1) != 0);
+  return select(turned, -turned, (orientation & 2) != 0);
+}
+
+fn turnBack(orientation: i32, point: vec2i) -> vec2i {
+  let half = select(point, -point, (orientation & 2) != 0);
+  let turned = select(half, vec2i(half.y, -half.x), (orientation & 1) != 0);
+  return vec2i(turned.x, select(turned.y, -turned.y, (orientation & 4) != 0));
+}
+`;
+
 const BLOCK_INDEX = /* wgsl */ `
 fn blockIndex(workgroup: vec3u) -> u32 { return workgroup.y * ${DISPATCH_WIDTH} + workgroup.x; }
 `;

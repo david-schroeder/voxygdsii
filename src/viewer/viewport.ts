@@ -11,6 +11,7 @@ import { DesignLoader, type LoadedDesign } from "./load-design";
 import { pageMemoryInUse, pageMemoryOf, type GpuMemory, type PageMemory } from "./memory";
 import { Raytracer } from "./raytracer";
 import { Smoothing } from "./smoothing";
+import type { StoredLayout, StoredTiles } from "./stored-layout";
 
 const MAX_PIXEL_RATIO = 2;
 /** Size of the block of random cells. */
@@ -46,7 +47,7 @@ export interface View {
   hidden: ReadonlySet<number>;
   /** What the layout takes in the page's memory. */
   memory: PageMemory;
-  /** How many tiles have shapes outside the cells. */
+  /** How many tiles have shapes outside the cells, with those of macros. */
   tileCount: number;
   /**
    * How long it took to read the file and sort what is in it, in ms. Null if the layout doesn't
@@ -211,7 +212,7 @@ export class Viewport {
       ...{ pdk, content, layout, hidden, readTime, sortTime },
       cellNames: [...library.cells.keys()],
       memory: pageMemoryOf(stored),
-      tileCount: new Set(stored.loose.flatMap(({ tiles }) => [...tiles.keys()])).size,
+      tileCount: tileCountOf(stored),
     };
   }
 
@@ -407,4 +408,13 @@ export class Viewport {
     cancelAnimationFrame(this.frame);
     this.resizeObserver.disconnect();
   }
+}
+
+function tileCountOf({ loose, macros }: StoredLayout): number {
+  const count = (layers: StoredTiles[]) =>
+    new Set(layers.flatMap((tiles) => [...tiles.keys()])).size;
+  return macros.reduce(
+    (sum, { layers }) => sum + count(layers),
+    count(loose.map(({ tiles }) => tiles)),
+  );
 }

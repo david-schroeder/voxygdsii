@@ -1,7 +1,11 @@
-import type { StoredLayout } from "./stored-layout";
+import type { LayerGrid, TileArea } from "./loose-layers";
+import { boxInTile, boxOfCopy, COPY_NUMBERS, CopyMap, tilesAt, type Macro } from "./macros";
+import type { StoredLayout, StoredTiles } from "./stored-layout";
 
 /** Numbers per layer at the start of a tile. The shader's struct `Lists` has them. */
 export const TILE_HEADER = 8;
+/** Numbers per macro. The shader's struct `Macro` has them. */
+export const MACRO_NUMBERS = 10;
 /**
  * What the table has for a tile that isn't loaded, and for one without shapes. No tile can start
  * there, because of the table.
@@ -15,28 +19,55 @@ interface Stretch {
   size: number;
 }
 
+/** What a layer has in the tiles of the design or of a macro. */
+interface TiledLayer {
+  tiles: StoredTiles;
+  tracks: LayerGrid["tracks"];
+}
+
+/** Where rays find the copies of macros in the buffer. The shader's struct `Copies` has the same. */
+export interface CopyLists {
+  /** Where the grid of squares starts that finds them, from the corner of the first site. */
+  corner: [x: number, y: number];
+  /** Number of squares. There are none without macros. */
+  size: [columns: number, rows: number];
+  /** The squares are 2 ** bits units wide. */
+  bits: number;
+  /** Where the list of each square starts, followed by all of these lists. */
+  starts: number;
+  listed: number;
+  /** COPY_NUMBERS + 1 numbers per copy: those in `Macro.copies`, and the index of the macro. */
+  copies: number;
+  /** MACRO_NUMBERS for each macro. */
+  macros: number;
+  /** One bit for each layer that the design has outside of macros, by its place in a tile. */
+  ownLayers: number;
+}
+
 /**
  * Keeps the tiles that rays need in GPU memory, and drops others when there is no more room.
  *
  * All of them are in one buffer. After an unused number, it has a table that tells where each tile
- * is. A tile starts with a few numbers per layer, which tell where its lists are.
+ * is, first those of the design and then those of each macro. After that, it has the lists that find
+ * copies of macros. A tile starts with a few numbers per layer, which tell where its lists are.
  */
 export class TileCache {
   /** The tiles in the buffer. Those that rays needed last are at the end. */
   private readonly loaded = new Map<number, Stretch>();
   private readonly room: Room;
 
-  /** `sizes` has how many numbers each tile takes, or 0 if it has no shapes. */
   private constructor(
     private readonly device: GPUDevice,
-    private readonly stored: StoredLayout,
-    private readonly sizes: Uint32Array,
+    private readonly source: TileSource,
     readonly buffer: GPUBuffer,
   ) {
-    const table = new Uint32Array(1 + sizes.length);
-    sizes.forEach((size, tile) => (table[1 + tile] = size > 0 ? NOT_LOADED : EMPTY));
-    device.queue.writeBuffer(buffer, 0, table);
-    this.room = new Room(table.length, buffer.size / 4 - table.length);
+    const { fixed } = source;
+    device.queue.writeBuffer(buffer, 0, fixed);
+    this.room = new Room(fixed.length, buffer.size / 4 - fixed.length);
+  }
+
+  get copyLists(): CopyLists {
+    return this.source.copyLists;
   }
 
   /** Takes up to so much memory. If the GPU has less, it makes do with that. */
@@ -45,8 +76,9 @@ export class TileCache {
     stored: StoredLayout,
     mostBytes: number,
   ): Promise<TileCache> {
-    const sizes = sizesOf(stored);
-    const table = (1 + sizes.length) * 4;
+    const source = new TileSource(stored);
+    const { sizes } = source;
+    const table = source.fixed.length * 4;
     const { maxStorageBufferBindingSize, maxBufferSize } = device.limits;
     const allowed = Math.min(mostBytes, maxStorageBufferBindingSize, maxBufferSize);
     const total = sizes.reduce((sum, size) => sum + size * 4, table);
@@ -60,7 +92,7 @@ export class TileCache {
         usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
       });
       const error = await device.popErrorScope();
-      if (!error) return new TileCache(device, stored, sizes, buffer);
+      if (!error) return new TileCache(device, source, buffer);
       buffer.destroy();
       if (size === least) throw new Error("The GPU doesn't have enough memory for this layout");
       size = Math.max(Math.floor(size / 8) * 4, least);
@@ -72,10 +104,12 @@ export class TileCache {
   }
 
   /**
-   * Loads tiles in the given order, up to about as many bytes as given. Returns whether that is
-   * all that can be done: either they are all there, or there is no room for more.
+   * Loads tiles of the design in the given order, and those of macros that are in them, up to about
+   * as many bytes as given. Returns whether that is all that can be done: either they are all there,
+   * or there is no room for more.
    */
-  load(wanted: number[], mostBytes: number): boolean {
+  load(tiles: number[], mostBytes: number): boolean {
+    const wanted = this.source.withMacros(tiles);
     const ranks = new Map(wanted.map((tile, rank) => [tile, rank]));
     for (const tile of wanted) {
       const stretch = this.loaded.get(tile);
@@ -85,13 +119,13 @@ export class TileCache {
     }
     let left = mostBytes;
     for (const [rank, tile] of wanted.entries()) {
-      const size = this.sizes[tile];
+      const size = this.source.sizes[tile];
       if (size === 0 || this.loaded.has(tile)) continue;
       if (left <= 0) return false;
       const at = this.makeRoom(size, ranks, rank);
       if (at === null) return true;
       this.loaded.set(tile, { at, size });
-      this.device.queue.writeBuffer(this.buffer, at * 4, this.assemble(tile, at));
+      this.device.queue.writeBuffer(this.buffer, at * 4, this.source.assemble(tile, at));
       this.writeTable(tile, at);
       left -= size * 4;
     }
@@ -123,19 +157,117 @@ export class TileCache {
   private writeTable(tile: number, value: number): void {
     this.device.queue.writeBuffer(this.buffer, (1 + tile) * 4, Uint32Array.of(value));
   }
+}
+
+/**
+ * All tiles of a layout, in the form that the GPU needs. They are numbered: first those of the
+ * design, and then those of each macro.
+ */
+class TileSource {
+  /** How many numbers each tile takes, or 0 if it has no shapes. */
+  readonly sizes: Uint32Array;
+  /** What the buffer starts with: the table, and the lists that find copies of macros. */
+  readonly fixed: Uint32Array<ArrayBuffer>;
+  readonly copyLists: CopyLists;
+  /** The design and its macros, with the number of their first tile. */
+  private readonly groups: { first: number; layers: TiledLayer[] }[] = [];
+  /** The tiles of macros that rays need in each tile of the design. */
+  private readonly inMacros = new Map<number, Set<number>>();
+
+  constructor({ layout, tiles, loose, macros }: StoredLayout) {
+    let count = 0;
+    const add = (tileCount: number, layers: TiledLayer[]) => {
+      this.groups.push({ first: count, layers });
+      count += tileCount;
+      return count - tileCount;
+    };
+    add(
+      tiles.columns * tiles.rows,
+      loose.map(({ tiles }, i) => ({ tiles, tracks: layout.loose[i].tracks })),
+    );
+    const firstTiles = macros.map(({ tiles, layers }, macro) => {
+      const grids = new Map(layout.macros[macro].layers.map((grid) => [grid.layer, grid]));
+      const own = layers.map((tiles, i) => {
+        return { tiles, tracks: grids.get(layout.loose[i].layer)?.tracks ?? null };
+      });
+      return add(tiles.columns * tiles.rows, own);
+    });
+    this.sizes = new Uint32Array(count);
+    for (const { first, layers } of this.groups) {
+      for (const { tiles } of layers) {
+        for (const [tile, { wires, boxes }] of tiles) {
+          const at = first + tile;
+          if (!this.sizes[at]) this.sizes[at] = layers.length * TILE_HEADER;
+          for (const list of [...Object.values(wires ?? {}), ...Object.values(boxes ?? {})]) {
+            this.sizes[at] += list.length;
+          }
+        }
+      }
+    }
+
+    const { map, macroOf, placeOf, count: copyCount } = new CopyMap(layout.macros);
+    // Without copies, there is nothing to find.
+    const [firsts, list] = copyCount > 0 ? [map.starts, map.listed] : [[], []];
+    const starts = 1 + count;
+    const listed = starts + firsts.length;
+    const copies = listed + list.length;
+    const macroNumbers = copies + copyCount * (COPY_NUMBERS + 1);
+    this.copyLists = {
+      ...{ corner: [map.x, map.y], bits: map.bits, starts, listed, copies, macros: macroNumbers },
+      size: copyCount > 0 ? [map.columns, map.rows] : [0, 0],
+      ownLayers: layersIn(loose.map(({ tiles }) => tiles)),
+    };
+    this.fixed = new Uint32Array(macroNumbers + macros.length * MACRO_NUMBERS);
+    const signed = new Int32Array(this.fixed.buffer);
+    this.sizes.forEach((size, i) => (this.fixed[1 + i] = size > 0 ? NOT_LOADED : EMPTY));
+    this.fixed.set(firsts, starts);
+    this.fixed.set(list, listed);
+    macroOf.forEach((macro, i) => {
+      const place = layout.macros[macro].copies.subarray(placeOf[i], placeOf[i] + COPY_NUMBERS);
+      signed.set([...place, macro], copies + i * (COPY_NUMBERS + 1));
+    });
+    for (const [i, { extent }] of layout.macros.entries()) {
+      const { x, y, columns, rows } = macros[i].tiles;
+      const { layers } = macros[i];
+      const numbers = [...extent, x, y, columns, rows, 1 + firstTiles[i], layersIn(layers)];
+      signed.set(numbers, macroNumbers + i * MACRO_NUMBERS);
+      this.findTiles(tiles, layout.macros[i], macros[i].tiles, firstTiles[i]);
+    }
+  }
+
+  /** Finds out in which tiles of the design the tiles of a macro are. */
+  private findTiles(area: TileArea, macro: Macro, own: TileArea, first: number): void {
+    for (let i = 0; i < own.columns * own.rows; i++) {
+      if (this.sizes[first + i] === 0) continue;
+      const box = boxInTile(macro, own, i);
+      for (let at = 0; at < macro.copies.length; at += COPY_NUMBERS) {
+        for (const tile of tilesAt(boxOfCopy(box, macro.copies, at), area)) {
+          const known = this.inMacros.get(tile);
+          if (known) known.add(first + i);
+          else this.inMacros.set(tile, new Set([first + i]));
+        }
+      }
+    }
+  }
+
+  /** Adds the tiles of macros that are in some tiles of the design. */
+  withMacros(tiles: number[]): number[] {
+    if (this.inMacros.size === 0) return tiles;
+    return [...new Set(tiles.flatMap((tile) => [tile, ...(this.inMacros.get(tile) ?? [])]))];
+  }
 
   /** Puts all lists of a tile together, for a certain place in the buffer. */
-  private assemble(tile: number, at: number): Uint32Array<ArrayBuffer> {
-    const { loose } = this.stored;
+  assemble(tile: number, at: number): Uint32Array<ArrayBuffer> {
+    const { first, layers } = this.groups.findLast(({ first }) => first <= tile)!;
     const numbers = new Uint32Array(this.sizes[tile]);
-    let next = loose.length * TILE_HEADER;
+    let next = layers.length * TILE_HEADER;
     const add = (list: Uint32Array) => {
       numbers.set(list, next);
       next += list.length;
       return at + next - list.length;
     };
-    for (const [index, { tiles }] of loose.entries()) {
-      const { wires, boxes } = tiles.get(tile) ?? {};
+    for (const [index, { tiles, tracks }] of layers.entries()) {
+      const { wires, boxes } = tiles.get(tile - first) ?? {};
       const header = index * TILE_HEADER;
       const marks = [wires, boxes].flatMap((lists) => (lists ? [lists.marks] : []));
       if (marks.length > 0) numbers[header] = add(interleave(marks));
@@ -143,6 +275,8 @@ export class TileCache {
       if (wires) {
         const [starts, shapes] = [wires.starts, wires.wires].map(add);
         numbers.set([starts, shapes - wires.starts[0] * 2], header + 1);
+        const { origin, repeat } = tracks!;
+        numbers.set([origin, repeat?.length ?? 0, repeat?.step ?? 0], header + 5);
       }
       if (boxes) {
         const [starts, shapes] = [boxes.starts, boxes.pieces].map(add);
@@ -151,20 +285,6 @@ export class TileCache {
     }
     return numbers;
   }
-}
-
-/** How many numbers each tile takes. */
-function sizesOf({ tiles, loose }: StoredLayout): Uint32Array {
-  const sizes = new Uint32Array(tiles.columns * tiles.rows);
-  for (const { tiles } of loose) {
-    for (const [tile, { wires, boxes }] of tiles) {
-      if (!sizes[tile]) sizes[tile] = loose.length * TILE_HEADER;
-      for (const list of [...Object.values(wires ?? {}), ...Object.values(boxes ?? {})]) {
-        sizes[tile] += list.length;
-      }
-    }
-  }
-  return sizes;
 }
 
 /** Takes numbers from lists of the same length in turns, so that one read gets those of all. */
@@ -214,4 +334,9 @@ export class Room {
     }
     free.splice(first, count, given);
   }
+}
+
+/** One bit for each layer that has any tiles. */
+function layersIn(layers: StoredTiles[]): number {
+  return layers.reduce((bits, tiles, i) => (tiles.size > 0 ? bits | (1 << i) : bits), 0) >>> 0;
 }

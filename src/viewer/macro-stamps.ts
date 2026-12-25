@@ -1,0 +1,232 @@
+import type { CoverageMapper, CoveragePlan, Drawing } from "./coverage";
+import { BLOCK, WORKGROUP_BLOCKS } from "./coverage.wgsl";
+import { TILE_BITS, TILE_SIZE, type LayerGrid, type TileArea } from "./loose-layers";
+import { boxInTile, boxOfCopy, COPY_NUMBERS, tilesAt, type Macro } from "./macros";
+import type { SortedBatch } from "./sorter";
+
+/** The most squares to add up at once, along x and along y. Each takes 4 bytes. */
+const REGION_SQUARES = 4096;
+/** The most workgroups in one direction. */
+const MOST_GROUPS = 65535;
+
+/** What a macro has on a layer in some of its tiles. */
+interface Stamp {
+  macro: Pick<Macro, "extent" | "copies">;
+  grid: LayerGrid;
+  shapes: SortedBatch;
+  /** The macro's box in each of these tiles. */
+  boxes: ReturnType<typeof boxInTile>[];
+}
+
+/**
+ * Draws macros on the maps of a design, at all of their places. Sorted shapes only know their own
+ * tile, so this adds up which share of each square the design and every copy cover, before the
+ * squares are stored. Where a copy overlaps something else, the overlap counts twice.
+ */
+export class MacroStamps {
+  private readonly stamps = new Map<number, Stamp[]>();
+  /** By layer, a 1 for every tile of the design that has a copy in it and isn't drawn yet. */
+  private readonly missing = new Map<number, Uint8Array>();
+  /** Squares are added up in regions of this many tiles in both directions. */
+  private readonly regionTiles: number;
+  private readonly squaresPerTile: number;
+  private readonly sums: GPUBuffer;
+
+  constructor(
+    private readonly device: GPUDevice,
+    private readonly mapper: CoverageMapper,
+    private readonly plan: CoveragePlan,
+    private readonly area: TileArea,
+    private readonly macros: Pick<Macro, "extent" | "copies">[],
+  ) {
+    this.squaresPerTile = 2 ** (TILE_BITS - plan.squareBits);
+    this.regionTiles = Math.max(Math.floor(REGION_SQUARES / this.squaresPerTile), 1);
+    this.sums = device.createBuffer({
+      size: (this.regionTiles * this.squaresPerTile) ** 2 * 4,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+    });
+  }
+
+  /** Adds some tiles of a macro. This has to come before drawing its layer. Keeps the shapes. */
+  add(index: number, grid: LayerGrid, tiles: Int32Array, shapes: SortedBatch): void {
+    const { layer } = grid;
+    const macro = this.macros[index];
+    const boxes = Array.from({ length: tiles.length / 2 }, (_, i) =>
+      boxInTile(macro, { x: tiles[i * 2], y: tiles[i * 2 + 1], columns: 1, rows: 1 }, 0),
+    );
+    this.stamps.set(layer, [...(this.stamps.get(layer) ?? []), { macro, grid, shapes, boxes }]);
+    const { columns, rows } = this.area;
+    const missing = this.missing.get(layer) ?? new Uint8Array(columns * rows);
+    this.missing.set(layer, missing);
+    for (let at = 0; at < macro.copies.length; at += COPY_NUMBERS) {
+      for (const box of boxes) {
+        for (const tile of tilesAt(boxOfCopy(box, macro.copies, at), this.area)) missing[tile] = 1;
+      }
+    }
+  }
+
+  /** Draws those tiles of a batch again that have copies in them. */
+  drawOver(map: Drawing, grid: LayerGrid, tiles: Int32Array, shapes: SortedBatch): void {
+    const { x, y, columns } = this.area;
+    const missing = this.missing.get(grid.layer);
+    if (!missing) return;
+    const regions = new Map<number, number[]>();
+    for (let i = 0; i < tiles.length / 2; i++) {
+      const tile = (tiles[i * 2 + 1] - y) * columns + tiles[i * 2] - x;
+      if (missing[tile] === 0) continue;
+      missing[tile] = 0;
+      this.addTo(regions, tile, i);
+    }
+    for (const [region, places] of regions) {
+      const own = places.flatMap((i) => [tiles[i * 2], tiles[i * 2 + 1], i, 0]);
+      this.draw(map, grid.layer, region, Int32Array.from(own), { grid, shapes });
+    }
+  }
+
+  /** Draws all tiles where a layer has nothing but copies of macros. */
+  drawRest(map: Drawing, layer: number): void {
+    const { x, y, columns } = this.area;
+    const regions = new Map<number, number[]>();
+    this.missing.get(layer)?.forEach((isMissing, tile) => {
+      if (isMissing) this.addTo(regions, tile, tile);
+    });
+    for (const [region, tiles] of regions) {
+      const own = tiles.flatMap((i) => [x + (i % columns), y + Math.floor(i / columns), 0, 0]);
+      this.draw(map, layer, region, Int32Array.from(own), null);
+    }
+  }
+
+  free(): void {
+    this.sums.destroy();
+    for (const { shapes } of [...this.stamps.values()].flat()) shapes.free();
+  }
+
+  /** Adds a number to the region that a tile is in. */
+  private addTo(regions: Map<number, number[]>, tile: number, value: number): void {
+    const { regionTiles } = this;
+    const { columns } = this.area;
+    const row = Math.floor(Math.floor(tile / columns) / regionTiles);
+    const region = row * columns + Math.floor((tile % columns) / regionTiles);
+    const known = regions.get(region);
+    if (known) known.push(value);
+    else regions.set(region, [value]);
+  }
+
+  /**
+   * Draws some tiles of a region, given as x, y and their number in the batch. `source` is the batch
+   * with what the design has in them itself.
+   */
+  private draw(
+    { coarser, data }: Drawing,
+    layer: number,
+    region: number,
+    tiles: Int32Array<ArrayBuffer>,
+    source: { grid: LayerGrid; shapes: SortedBatch } | null,
+  ): void {
+    const { device, mapper, plan, area, regionTiles, squaresPerTile, sums } = this;
+    const firstX = area.x + (region % area.columns) * regionTiles;
+    const firstY = area.y + Math.floor(region / area.columns) * regionTiles;
+    const square = 2 ** plan.squareBits;
+    const size = regionTiles * squaresPerTile;
+    const [left, bottom] = [firstX, firstY].map(
+      (tile, axis) => (tile * TILE_SIZE - plan.corner[axis]) / square,
+    );
+    const options = {
+      plan,
+      region: [left, bottom, size, size] as [number, number, number, number],
+    };
+
+    const encoder = device.createCommandEncoder();
+    const free: (() => void)[] = [];
+    const upload = (numbers: Int32Array<ArrayBuffer>) => {
+      const buffer = device.createBuffer({
+        size: numbers.byteLength,
+        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+      });
+      device.queue.writeBuffer(buffer, 0, numbers);
+      free.push(() => buffer.destroy());
+      return buffer;
+    };
+    encoder.clearBuffer(sums);
+    const listed = upload(tiles);
+    const count = tiles.length / 4;
+    if (source) {
+      const groups = Math.ceil(squaresPerTile / WORKGROUP_BLOCKS);
+      const step = mapper.run(encoder, "addTiles", {
+        ...{ ...options, ...source },
+        buffers: [
+          [9, sums],
+          [10, listed],
+        ],
+        groups: [groups, groups, count],
+      });
+      free.push(step);
+    }
+    const window = [firstX, firstY, firstX + regionTiles, firstY + regionTiles].map(
+      (v) => v * TILE_SIZE,
+    );
+    for (const { grid, shapes, ...stamp } of this.stamps.get(layer) ?? []) {
+      for (const { places, width, height } of placesIn(stamp, window)) {
+        // One square more, because copies can start anywhere in one.
+        const groups = [width, height].map((v) =>
+          Math.ceil((Math.ceil(v / square) + 1) / WORKGROUP_BLOCKS),
+        );
+        const step = mapper.run(encoder, "addCopies", {
+          ...{ ...options, grid, shapes },
+          buffers: [
+            [9, sums],
+            [10, upload(places)],
+          ],
+          groups: [groups[0], groups[1], places.length / PLACE_NUMBERS],
+        });
+        free.push(step);
+      }
+    }
+    const blocks = Math.ceil(squaresPerTile / BLOCK / WORKGROUP_BLOCKS);
+    const step = mapper.run(encoder, "pack", {
+      ...options,
+      buffers: [
+        [6, coarser],
+        [7, data],
+        [9, sums],
+        [10, listed],
+      ],
+      groups: [blocks, blocks, count],
+    });
+    free.push(step);
+    device.queue.submit([encoder.finish()]);
+    free.forEach((run) => run());
+  }
+}
+
+/** Numbers per tile of a copy: the place of the copy, the tile, and the box in it. */
+const PLACE_NUMBERS = 8;
+
+/** Lists the tiles of all copies that reach into a window, and how large they are at most. */
+function* placesIn(
+  { macro: { copies }, boxes }: Pick<Stamp, "macro" | "boxes">,
+  window: number[],
+): Generator<{ places: Int32Array<ArrayBuffer>; width: number; height: number }> {
+  let numbers: number[] = [];
+  let [width, height] = [0, 0];
+  const take = () => {
+    const taken = { places: Int32Array.from(numbers), width, height };
+    numbers = [];
+    [width, height] = [0, 0];
+    return taken;
+  };
+  // Those that are turned by 90 degrees have another width and height.
+  for (const isTurned of [0, 1]) {
+    for (let at = 0; at < copies.length; at += COPY_NUMBERS) {
+      if (copies[at + 2] % 2 !== isTurned) continue;
+      for (const [tile, box] of boxes.entries()) {
+        const [x0, y0, x1, y1] = boxOfCopy(box, copies, at);
+        if (x0 >= window[2] || y0 >= window[3] || x1 <= window[0] || y1 <= window[1]) continue;
+        numbers.push(copies[at], copies[at + 1], copies[at + 2], tile, ...box);
+        [width, height] = [Math.max(width, x1 - x0), Math.max(height, y1 - y0)];
+        if (numbers.length === MOST_GROUPS * PLACE_NUMBERS) yield take();
+      }
+    }
+    if (numbers.length > 0) yield take();
+  }
+}

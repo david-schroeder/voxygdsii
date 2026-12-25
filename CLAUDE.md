@@ -31,6 +31,9 @@ To launch the app and look at it, use the `run-viewer` skill.
   - `drawings.ts` has helpers for what a cell draws at all its places.
   - `masks.ts` finds what keeps or cuts a layer outside the standard cells, like gates cut S/D epi.
     `clip-layer.ts` applies that before the layer is packed.
+  - `macros.ts` chooses large cells that repeat, like SRAMs, and finds their copies.
+    `changed-copies.ts` finds copies that look different, because something outside cuts them.
+    `box-map.ts` finds boxes by where they are.
   - `layout.ts` packs placed cells, in any order. It also makes rows of random cells.
   - `loose-layers.ts` cuts wires and boxes into square tiles, and packs them into batches for the GPU.
   - `cell-cover.ts` finds shapes that cells hide, like the lowest power rails.
@@ -40,7 +43,7 @@ To launch the app and look at it, use the `run-viewer` skill.
   - `tile-cache.ts` copies tiles to the GPU and drops them again. `tiles-in-view.ts` finds out which
     ones the camera needs.
   - `coverage.ts` draws maps of how much of each layer is covered, for distant views.
-    `coverage.wgsl.ts` has the shaders.
+    `macro-stamps.ts` adds the copies of macros to them. `coverage.wgsl.ts` has the shaders.
   - `raytracer.ts` uploads layouts and runs the passes. `raytracer.wgsl.ts` has the shaders.
   - `smoothing.ts` decides how many extra rays edges get while the camera moves.
   - `gpu-timer.ts` measures how long each pass takes, `frame-history.ts` remembers it for the latest
@@ -78,12 +81,28 @@ To launch the app and look at it, use the `run-viewer` skill.
 - **Everything outside the cells is "loose".** Each layer has two lists: wires, which fill a track
   from side to side, and boxes for all else. Keep it at two. Every list that a ray has to search
   costs time, even an empty one.
+- **Large cells that repeat are macros, and stored once.** `chooseMacros` picks those that save the
+  most shapes, at any level of the file. A macro is like a small design with its own corner, tiles and
+  tracks. There is only one level: everything in it is flattened, also cells that are macros elsewhere.
+  Its standard cells are in the rows of the design.
+- **Rays search the design first, and then the copies that they hit.** `intersectOutside` finds those in
+  a grid of squares, turns the ray instead of the shapes, and searches the macro's tiles with the same
+  code. `Frame` has which tiles that are. Positions stay exact, because copies are moved and turned as
+  whole numbers. Keep it at one call of `intersectLoose`: a second one is compiled in again, and made
+  everything up to a third slower.
+- **Layouts without macros have pipelines without them** (`HAS_MACROS`), so that they cost nothing.
+- **Copies that differ are stored flat.** Where a mask from outside, or from another macro, changes a
+  copy, `findChangedCopies` takes that copy out of the macro.
+- **Images are the same with and without macros.** To check that, compare a design with one where every
+  copy has a cell with a name of its own. Rays that just touch an edge can differ, in a few pixels per
+  million. So can the shapes that cells hide: a macro only drops those that all copies hide.
 - **Only tiles near the camera are on the GPU.** Everything outside the cells is cut into tiles of
   65.5 µm. The page's memory has all of them, and `TileCache` one buffer for those that rays need.
   Where one is missing, rays read the maps, so images are blurred there but have no holes. Don't add
   buffers for all shapes of a design.
 - **The GPU sorts one batch at a time**, because that takes several times the memory of its shapes.
-  Every tile is in one batch per layer. Its map is drawn right after sorting it.
+  Every tile is in one batch per layer. Its map is drawn right after sorting it. Macros come first,
+  because the maps of the design need them. Their lists stay on the GPU until all maps are done.
 - **Buffers can be larger than what is in them,** because bindings have a smallest size. Don't take the
   number of tiles or shapes from it.
 - **Wires are (start, end) pairs** within a tile, sorted along their track, and they never overlap.
@@ -112,8 +131,8 @@ To launch the app and look at it, use the `run-viewer` skill.
   outside can cut them. After changing it, compare the layers with KLayout's boolean operations.
 - **Never drop shapes silently.** Count what can't be drawn in `Layout.skipped`. The panel
   with statistics shows it.
-- **All loose shapes share one buffer**, the one with the tiles. The trace pass uses all 8 storage
-  buffers that WebGPU guarantees per stage.
+- **All loose shapes share one buffer**, the one with the tiles. It also has the lists that find copies
+  of macros. The trace pass uses all 8 storage buffers that WebGPU guarantees per stage.
 - **Check WGSL on a GPU.** Type checks and unit tests don't compile the shaders. `move` and `from`
   are reserved words, and `a < b, c > d` is read as a template.
 - **Shader coordinates are relative to a site and row near the camera.** 32-bit floats are too coarse
@@ -134,7 +153,8 @@ To launch the app and look at it, use the `run-viewer` skill.
   All maps together stay below `MAX_BYTES`, so large layouts get wider squares. The page's memory has
   the maps of all layers, and the GPU those of the visible ones.
 - **Coverage is exact.** `measure` counts overlapping shapes once. SRAM cells overlap a lot, and
-  counting them twice changes their colors.
+  counting them twice changes their colors. Only where a macro overlaps something outside of it, that
+  counts twice, because `MacroStamps` adds up the shares of each.
 - **Compare columns with the real shapes after changing either.** Average many rays per pixel with
   and without columns. From above, the colors should match within about 4 of 255 at any angle. The
   same goes for maps.

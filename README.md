@@ -39,6 +39,7 @@ that are in no other, it shows the largest.
 
 The whole design has to fit into the browser's memory, but not into the GPU's. The GPU only gets the
 shapes near the camera. Moving on can look blurred for a moment, until those there are loaded.
+Large cells that repeat, like SRAMs, are only stored once.
 
 Without a file of your own, you can look at the PDKs' standard cells, or [add an
 example](#example-design).

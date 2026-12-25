@@ -70,12 +70,22 @@ export function placeCells(
           continue;
         }
         // The outermost cell isn't moved, so its lists don't have to be copied.
-        const places = name === top ? [...inner.chunks()] : movePlaces(inner, outer);
+        const places = name === top ? [...inner.chunks()] : movePlaces(inner.chunks(), outer);
         addPlaces(names[index], combine(outer, orientation), places);
       }
     }
   }
   return { placed, skipped };
+}
+
+/** Takes what is placed inside a cell to all places of that cell. */
+export function placeInside(inner: PlacedCell[], outer: PlacedCell[]): PlacedCell[] {
+  return outer.flatMap((cell) =>
+    inner.map((own) => ({
+      ...{ ...own, ...combine(cell, own), count: own.count * cell.count },
+      places: movePlaces(own.places, cell),
+    })),
+  );
 }
 
 /** All places of the cells inside a cell, by cell and orientation. Takes grids apart. */
@@ -100,9 +110,9 @@ function* placesIn({ references }: GdsCell): Generator<[bits: number, places: Re
 }
 
 /** Moves places inside a cell to every place of the cell itself. */
-function movePlaces(inner: RecordList, outer: PlacedCell): Int32Array[] {
+function movePlaces(inner: Iterable<Int32Array>, outer: PlacedCell): Int32Array[] {
   const moved = new RecordList();
-  for (const chunk of inner.chunks()) {
+  for (const chunk of inner) {
     for (let i = 0; i < chunk.length; i += 2) {
       const [x, y] = turn(outer, chunk[i], chunk[i + 1]);
       for (const places of outer.places) {
@@ -118,7 +128,7 @@ function movePlaces(inner: RecordList, outer: PlacedCell): Int32Array[] {
 }
 
 /** How often a cell places others, by the index of their name. */
-function copiesIn({ references: { single, grids } }: GdsCell): Map<number, number> {
+export function copiesIn({ references: { single, grids } }: GdsCell): Map<number, number> {
   const copies = new Map<number, number>();
   const add = (bits: number, count: number) => {
     const { name } = unpackReference(bits);
@@ -178,4 +188,14 @@ export function turn(
   if (quarterTurns === 1) return [-up, x];
   if (quarterTurns === 2) return [-x, -up];
   return [up, -x];
+}
+
+/** The reverse of `turn`. */
+export function turnBack(
+  { mirrored, quarterTurns }: Orientation,
+  x: number,
+  y: number,
+): [x: number, y: number] {
+  const [across, up] = turn({ mirrored: false, quarterTurns: (4 - quarterTurns) % 4 }, x, y);
+  return [across, mirrored ? -up : up];
 }

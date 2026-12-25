@@ -37,7 +37,11 @@ export function clipJob(job: LayerJob): { job: LayerJob; slantedCount: number } 
   };
 }
 
-/** Lists the rectangles at all places. */
+/** Lists the rectangles at all places, widened on the left and right. Leaves out slanted shapes. */
+export function rectsOf(drawings: Drawing[], growX = 0): Int32Array {
+  return flatten(withoutOutlines(drawings).drawings, growX);
+}
+
 function flatten(drawings: Drawing[], growX: number): Int32Array {
   const all = new Int32Array(countRects(drawings) * 4);
   let next = 0;

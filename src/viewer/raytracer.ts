@@ -13,13 +13,15 @@ import type { GpuMemory } from "./memory";
 import { LEVEL_MIX, MAX_LOOSE_LAYERS, RAYTRACER_WGSL, SQUARE_PIXELS } from "./raytracer.wgsl";
 import { Sorter } from "./sorter";
 import { DesignSorter, storeCells, visibleMaps, type StoredLayout } from "./stored-layout";
-import { TileCache } from "./tile-cache";
+import { TileCache, type CopyLists } from "./tile-cache";
 import { tilesInView, type Eye } from "./tiles-in-view";
 
 const CAMERA_BYTES = 96;
 // Size of the WGSL struct `LooseLayer`, and where its list starts in `LooseLayers`.
-const LOOSE_LAYER_BYTES = 128;
-const LOOSE_LIST_OFFSET = 32;
+const LOOSE_LAYER_BYTES = 112;
+const LOOSE_LIST_OFFSET = 80;
+// Where the struct `Copies` is in it.
+const COPIES_OFFSET = 32;
 // The same for `CoveredLayer` and `Coverage`.
 const COVERED_LAYER_BYTES = 32;
 const COVERED_LIST_OFFSET = 32;
@@ -51,6 +53,14 @@ interface Scene {
   rows: GPUBuffer;
   cells: GPUBuffer;
   tiles: TileCache;
+  tracing: TracingPipelines;
+}
+
+/** The passes that trace rays: one ray per pixel, and then colors, with more rays or without. */
+interface TracingPipelines {
+  trace: GPUComputePipeline;
+  smooth: GPURenderPipeline;
+  plain: GPURenderPipeline;
 }
 
 /** What rays need to know about the visible layers of the scene. */
@@ -106,10 +116,11 @@ export class Raytracer {
   private readonly shapesLayout: GPUBindGroupLayout;
   private readonly sceneLayout: GPUBindGroupLayout;
   private readonly bakePipeline: GPUComputePipeline;
-  private readonly tracePipeline: GPUComputePipeline;
-  private readonly smoothPipeline: GPURenderPipeline;
-  private readonly plainPipeline: GPURenderPipeline;
+  private readonly createTracing: (hasMacros: boolean) => TracingPipelines;
+  /** Those for layouts with macros and without, once one of them has been shown. */
+  private readonly tracing = new Map<boolean, TracingPipelines>();
   private readonly showPipeline: GPURenderPipeline;
+  private readonly hitsLayouts: Record<"write" | "read", GPUBindGroupLayout>;
   private readonly sorter: Sorter;
   private readonly mapper: CoverageMapper;
   private readonly sampler: GPUSampler;
@@ -183,11 +194,8 @@ export class Raytracer {
       }),
       compute: { module: shader, entryPoint: "bakeMain" },
     });
-    this.tracePipeline = device.createComputePipeline({
-      layout: device.createPipelineLayout({
-        bindGroupLayouts: [cameraLayout, this.shapesLayout, this.sceneLayout, writeHits],
-      }),
-      compute: { module: shader, entryPoint: "traceMain" },
+    const traceLayout = device.createPipelineLayout({
+      bindGroupLayouts: [cameraLayout, this.shapesLayout, this.sceneLayout, writeHits],
     });
     const vertex = { module: shader, entryPoint: "fullScreen" };
     const shadeLayout = device.createPipelineLayout({
@@ -195,19 +203,28 @@ export class Raytracer {
     });
     // Mixes the new frame into the average, in proportion to the blend constant.
     const mix = { srcFactor: "constant", dstFactor: "one-minus-constant" } as const;
-    const createShadePipeline = (isSmoothed: boolean) =>
-      device.createRenderPipeline({
-        layout: shadeLayout,
-        vertex,
-        fragment: {
-          module: shader,
-          entryPoint: "shadeMain",
-          targets: [{ format: "rgba16float", blend: { color: mix, alpha: mix } }],
-          constants: { IS_SMOOTHED: isSmoothed ? 1 : 0 },
-        },
-      });
-    this.smoothPipeline = createShadePipeline(true);
-    this.plainPipeline = createShadePipeline(false);
+    this.createTracing = (hasMacros) => {
+      const HAS_MACROS = hasMacros ? 1 : 0;
+      const createShadePipeline = (isSmoothed: boolean) =>
+        device.createRenderPipeline({
+          layout: shadeLayout,
+          vertex,
+          fragment: {
+            module: shader,
+            entryPoint: "shadeMain",
+            targets: [{ format: "rgba16float", blend: { color: mix, alpha: mix } }],
+            constants: { HAS_MACROS, IS_SMOOTHED: isSmoothed ? 1 : 0 },
+          },
+        });
+      return {
+        trace: device.createComputePipeline({
+          layout: traceLayout,
+          compute: { module: shader, entryPoint: "traceMain", constants: { HAS_MACROS } },
+        }),
+        ...{ smooth: createShadePipeline(true), plain: createShadePipeline(false) },
+      };
+    };
+    this.hitsLayouts = { write: writeHits, read: readHits };
     this.showPipeline = device.createRenderPipeline({
       layout: "auto",
       vertex,
@@ -279,9 +296,12 @@ export class Raytracer {
     this.freeScene();
     const tiles = await TileCache.create(this.device, stored, this.tileMemory);
     if (this.latestShow !== request) return tiles.destroy();
-    const { min, max } = stored.layout;
+    const { min, max, macros } = stored.layout;
+    const hasMacros = macros.length > 0;
+    const tracing = this.tracing.get(hasMacros) ?? this.createTracing(hasMacros);
+    this.tracing.set(hasMacros, tracing);
     this.scene = {
-      stored,
+      ...{ stored, tracing },
       center: new Vector3(...min).add(new Vector3(...max)).multiplyScalar(0.5),
       rows: this.createBuffer("rows", stored.rows as Uint32Array<ArrayBuffer>),
       cells: this.createBuffer("placed cells", stored.cells as Uint32Array<ArrayBuffer>),
@@ -357,17 +377,17 @@ export class Raytracer {
       });
     const hits = createTexture("rg32uint", GPUTextureUsage.STORAGE_BINDING);
     const average = createTexture("rgba16float", GPUTextureUsage.RENDER_ATTACHMENT);
-    const createGroup = (pipeline: GPUPipelineBase, index: number, texture: GPUTexture) =>
+    const createGroup = (layout: GPUBindGroupLayout, texture: GPUTexture) =>
       this.device.createBindGroup({
-        layout: pipeline.getBindGroupLayout(index),
+        layout,
         entries: [{ binding: 0, resource: texture.createView() }],
       });
     this.image = {
       textures: [hits, average],
-      writeHits: createGroup(this.tracePipeline, 3, hits),
-      readHits: createGroup(this.plainPipeline, 3, hits),
+      writeHits: createGroup(this.hitsLayouts.write, hits),
+      readHits: createGroup(this.hitsLayouts.read, hits),
       average: average.createView(),
-      readAverage: createGroup(this.showPipeline, 0, average),
+      readAverage: createGroup(this.showPipeline.getBindGroupLayout(0), average),
     };
     this.restart();
   }
@@ -409,7 +429,7 @@ export class Raytracer {
       );
 
     const trace = encoder.beginComputePass({ timestampWrites: timer?.pass(TRACE) });
-    trace.setPipeline(this.tracePipeline);
+    trace.setPipeline(scene.tracing.trace);
     setGroups(trace, image.writeHits);
     trace.dispatchWorkgroups(
       Math.ceil(this.canvas.width / WORKGROUP_SIZE),
@@ -421,7 +441,7 @@ export class Raytracer {
       colorAttachments: [{ view: image.average, loadOp: "load", storeOp: "store" }],
       timestampWrites: timer?.pass(SHADE),
     });
-    shade.setPipeline(edgeRays > 0 ? this.smoothPipeline : this.plainPipeline);
+    shade.setPipeline(edgeRays > 0 ? scene.tracing.smooth : scene.tracing.plain);
     setGroups(shade, image.readHits);
     shade.setBlendConstant([share, share, share, share]);
     shade.draw(3);
@@ -463,7 +483,11 @@ export class Raytracer {
     const { UNIFORM } = GPUBufferUsage;
     const hasCells = !library.used.isSubsetOf(hidden);
     const block = this.createBuffer("block", blockData(layout, hasCells), UNIFORM);
-    const looseLayers = this.createBuffer("loose layers", looseLayerData(stored, hidden), UNIFORM);
+    const looseLayers = this.createBuffer(
+      "loose layers",
+      looseLayerData(stored, tiles.copyLists, hidden),
+      UNIFORM,
+    );
     const covered = this.createBuffer(
       "coverage",
       coverageData(plan, mapped, layout, hidden),
@@ -646,16 +670,29 @@ function coverageData(
 /** The WGSL struct `LooseLayers`, with all layers that aren't hidden. */
 function looseLayerData(
   { layout: { loose, library }, tiles }: StoredLayout,
+  { corner, size, bits, starts, listed, copies, macros, ownLayers }: CopyLists,
   hidden: ReadonlySet<number>,
 ): ArrayBuffer {
   const buffer = new ArrayBuffer(LOOSE_LIST_OFFSET + MAX_LOOSE_LAYERS * LOOSE_LAYER_BYTES);
   const data = new DataView(buffer);
   let count = 0;
+  let [bottom, top] = [Infinity, -Infinity];
   for (const [place, layer] of loose.entries()) {
     if (hidden.has(layer.layer)) continue;
     const offset = LOOSE_LIST_OFFSET + count++ * LOOSE_LAYER_BYTES;
     writeLooseLayer(new DataView(buffer, offset), layer, library, place);
+    const { bottom: low, thickness } = library.tech.layers[layer.layer];
+    [bottom, top] = [Math.min(bottom, low), Math.max(top, low + thickness)];
   }
+  // Without visible layers, rays don't look for copies.
+  const squares = count > 0 ? size : [0, 0];
+  [...corner, ...squares, bits, starts, listed, copies, macros].forEach((v, i) =>
+    data.setInt32(COPIES_OFFSET + i * 4, v, true),
+  );
+  [bottom, top].forEach((v, i) =>
+    data.setFloat32(COPIES_OFFSET + 36 + i * 4, v / library.nmPerUnit, true),
+  );
+  data.setUint32(COPIES_OFFSET + 44, ownLayers, true);
   data.setUint32(0, count, true);
   [tiles.x, tiles.y, tiles.columns, tiles.rows].forEach((v, i) =>
     data.setInt32(8 + i * 4, v, true),
@@ -674,18 +711,15 @@ function writeLooseLayer(
   data.setFloat32(0, bottom / nmPerUnit, true);
   data.setFloat32(4, (bottom + thickness) / nmPerUnit, true);
   data.setUint32(8, layer, true);
-  data.setUint32(44, binBits, true);
-  data.setUint32(48, place, true);
+  data.setUint32(32, binBits, true);
+  data.setUint32(36, place, true);
   if (!inTiles) return;
-  const { tracks, origin, perTile, repeat } = inTiles;
+  const { tracks, perTile } = inTiles;
   const { direction, width, period, offsets } = tracks;
   data.setUint32(12, direction === "horizontal" ? 0 : 1, true);
-  data.setInt32(16, origin, true);
-  data.setInt32(20, period, true);
-  data.setFloat32(24, width / 2, true);
-  data.setInt32(28, offsets.length, true);
-  data.setInt32(32, perTile, true);
-  data.setInt32(36, repeat?.length ?? 0, true);
-  data.setInt32(40, repeat?.step ?? 0, true);
-  offsets.forEach((offset, i) => data.setInt32(64 + i * 4, offset, true));
+  data.setInt32(16, period, true);
+  data.setFloat32(20, width / 2, true);
+  data.setInt32(24, offsets.length, true);
+  data.setInt32(28, perTile, true);
+  offsets.forEach((offset, i) => data.setInt32(48 + i * 4, offset, true));
 }

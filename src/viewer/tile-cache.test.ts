@@ -1,7 +1,8 @@
 import { beforeAll, describe, expect, test, vi } from "vitest";
 
+import { TILE_SIZE } from "./loose-layers";
 import type { StoredLayout } from "./stored-layout";
-import { EMPTY, NOT_LOADED, Room, TILE_HEADER, TileCache } from "./tile-cache";
+import { EMPTY, MACRO_NUMBERS, NOT_LOADED, Room, TILE_HEADER, TileCache } from "./tile-cache";
 
 describe("Room", () => {
   test("finds the first place that is large enough", () => {
@@ -49,7 +50,16 @@ describe("TileCache", () => {
     starts: Uint32Array.of(5, 6),
     pieces: Uint32Array.of(31, 32),
   };
+  const tracks = { origin: -7, repeat: { length: 2, step: 5 } };
   const stored = {
+    layout: {
+      loose: [
+        { layer: 3, tracks },
+        { layer: 4, tracks },
+      ],
+      macros: [],
+    },
+    macros: [],
     tiles: { x: 0, y: 0, columns: 4, rows: 1 },
     loose: [
       { tiles: new Map([0, 2].map((tile) => [tile, { wires: wiresOf(tile), boxes: null }])) },
@@ -66,7 +76,7 @@ describe("TileCache", () => {
   const TABLE = 1 + 4;
 
   /** The cache may take so many numbers, and the GPU has so many. */
-  async function create(numbers: number, available = Infinity) {
+  async function create(numbers: number, available = Infinity, shown = stored) {
     let memory = new Uint32Array();
     let isTooLarge = false;
     const device = {
@@ -82,7 +92,7 @@ describe("TileCache", () => {
         writeBuffer: (_: unknown, at: number, data: Uint32Array) => memory.set(data, at / 4),
       },
     } as unknown as GPUDevice;
-    const cache = await TileCache.create(device, stored, numbers * 4);
+    const cache = await TileCache.create(device, shown, numbers * 4);
     /** Reads a layer of a tile like the shader. */
     const read = (tile: number, layer: number) => {
       const start = memory[1 + tile];
@@ -100,7 +110,7 @@ describe("TileCache", () => {
       };
     };
     const loaded = () => [0, 1, 2, 3].filter((tile) => memory[1 + tile] > EMPTY);
-    return { cache, read, loaded };
+    return { cache, read, loaded, memory: () => memory };
   }
 
   test("puts all lists of a tile where the shader finds them", async () => {
@@ -115,6 +125,55 @@ describe("TileCache", () => {
     expect(read(1, 0)).toEqual({ marks: 0, wires: 0, pieces: 0 });
     expect(read(1, 1)).toEqual({ marks: [200], wires: 0, pieces: [31, 32] });
     expect(read(2, 0)).toEqual({ marks: [102], wires: [21, 22, 23, 24], pieces: 0 });
+  });
+
+  test("has the tiles of macros, and loads them where copies need them", async () => {
+    // Two tiles, of which the right one is in the last tile of the design.
+    const extent = [0, 0, TILE_SIZE + 100, 100];
+    const copies = Int32Array.of(2 * TILE_SIZE - 50, 500, 0, 40, 900, 1);
+    const [first] = stored.layout.loose;
+    const own = [
+      { wires: wiresOf(0), boxes: null },
+      { wires: null, boxes },
+    ];
+    const withMacro = {
+      ...{ ...stored, layout: { ...stored.layout, macros: [{ extent, copies, layers: [first] }] } },
+      macros: [
+        {
+          tiles: { x: 0, y: 0, columns: 2, rows: 1 },
+          layers: [new Map(own.map((lists, tile) => [tile, lists])), new Map()],
+        },
+      ],
+    } as unknown as StoredLayout;
+    const { cache, memory } = await create(1000, Infinity, withMacro);
+    const { starts, listed, copies: list, macros, ownLayers, size } = cache.copyLists;
+    expect(ownLayers).toBe(0b11);
+    expect(Math.min(...size)).toBeGreaterThan(0);
+    const numbers = () => new Int32Array(memory().buffer);
+    // The table has the tiles of the design, and then those of the macro.
+    expect(starts).toBe(1 + 4 + 2);
+    expect([...memory().subarray(1, starts)]).toEqual(
+      [0, 0, 0, 1, 0, 0].map((isEmpty) => (isEmpty ? EMPTY : NOT_LOADED)),
+    );
+    expect(memory()[listed - 1]).toBe(list - listed);
+    expect([...numbers().subarray(list, macros)]).toEqual([
+      ...[...copies.subarray(0, 3), 0],
+      ...[...copies.subarray(3), 0],
+    ]);
+    expect([...numbers().subarray(macros, macros + MACRO_NUMBERS)]).toEqual([
+      ...[...extent, 0, 0, 2, 1],
+      ...[1 + 4, 0b01],
+    ]);
+
+    const loaded = () => [0, 1, 2, 3, 4, 5].filter((tile) => memory()[1 + tile] > EMPTY);
+    // The copy that is turned by 90 degrees is in the first tile, and in one that doesn't exist.
+    expect(cache.load([0], 1e6)).toBe(true);
+    expect(loaded()).toEqual([0, 4]);
+    expect(cache.load([3], 1e6)).toBe(true);
+    expect(loaded()).toEqual([0, 4, 5]);
+    // Where its tracks are, and how long its runs are.
+    const start = memory()[1 + 4];
+    expect([...numbers().subarray(start + 5, start + 8)]).toEqual([-7, 2, 5]);
   });
 
   test("loads some tiles at once, the first ones first", async () => {

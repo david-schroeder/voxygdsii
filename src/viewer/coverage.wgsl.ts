@@ -1,5 +1,5 @@
 import { TILE_BITS } from "./loose-layers";
-import { BITS_OF, PHASE_OF } from "./sorter.wgsl";
+import { BITS_OF, PHASE_OF, TURN_BACK } from "./sorter.wgsl";
 
 /** Side of the blocks of squares that compressed textures consist of. */
 export const BLOCK = 4;
@@ -43,6 +43,8 @@ struct Sizes {
   repeatStep: i32,
   // The lower edges of the tracks in a period.
   @align(16) edges: array<vec4i, 4>,
+  // The squares that are being added up: the first one, from the map's corner, and how many there are.
+  region: vec4i,
 }
 @group(0) @binding(0) var<uniform> sizes: Sizes;
 // The sorted wires and boxes of the tiles. SortedWires and SortedBoxes have the format.
@@ -55,8 +57,16 @@ struct Sizes {
 @group(0) @binding(6) var<storage, read_write> coarser: array<u32>;
 @group(0) @binding(7) var<storage, read_write> texture: array<u32>;
 @group(0) @binding(8) var<storage, read> tiles: array<vec2i>;
+// Which share of each square in the region is covered, where FULL is all of it.
+@group(0) @binding(9) var<storage, read_write> sums: array<atomic<u32>>;
+const FULL = 16777216.0;
+// For addTiles and pack: where each tile is, and its number in the lists. For addCopies, two for each
+// tile of a copy: where the macro's corner is, how it is turned and the number of the tile, and then
+// the box that the macro has in the tile, from the macro's corner.
+@group(0) @binding(10) var<storage, read> places: array<vec4i>;
 ${BITS_OF}
 ${PHASE_OF}
+${TURN_BACK}
 // The tile that is being drawn: its number, and where its first period of tracks begins.
 var<private> tile: u32;
 var<private> phase: i32;
@@ -201,17 +211,83 @@ fn measure(@builtin(global_invocation_id) id: vec3u) {
   let block = (tiles[id.z] << vec2u(blockBits)) - sizes.corner + vec2i(id.xy);
   if (any(id.xy >= vec2u(1u << blockBits)) || any(block < vec2i(0))
       || any(vec2u(block) >= sizes.blocks)) { return; }
-  tile = id.z;
-  if (sizes.hasWires != 0) {
-    phase = phaseOf(tiles[tile][1 - sizes.along], sizes.origin, sizes.period);
-  }
-  let size = f32(1u << sizes.squareBits);
+  startTile(id.z);
   var shares: array<f32, 16>;
   for (var i = 0u; i < 16; i++) {
     let square = id.xy * ${BLOCK} + vec2u(i % ${BLOCK}, i / ${BLOCK});
     let low = vec2i(square << vec2u(sizes.squareBits));
     let high = low + (1i << sizes.squareBits);
-    shares[i] = min((areaOfWires(low, high) + areaOfBoxes(low, high)) / (size * size), 1);
+    shares[i] = min(shareOf(low, high), 1);
+  }
+  store(vec2u(block), &shares);
+}
+
+fn startTile(number: u32) {
+  tile = number;
+  if (sizes.hasWires != 0) {
+    phase = phaseOf(tiles[tile][1 - sizes.along], sizes.origin, sizes.period);
+  }
+}
+
+// How much of a square the shapes cover that are in a part of it.
+fn shareOf(low: vec2i, high: vec2i) -> f32 {
+  let size = f32(1u << sizes.squareBits);
+  return (areaOfWires(low, high) + areaOfBoxes(low, high)) / (size * size);
+}
+
+fn addShare(square: vec2i, share: f32) {
+  let at = square - sizes.region.xy;
+  if (any(at < vec2i(0)) || any(at >= sizes.region.zw)) { return; }
+  atomicAdd(&sums[at.y * sizes.region.z + at.x], u32(share * FULL + 0.5));
+}
+
+// Adds what the design has in some tiles. The number of the place is z.
+@compute @workgroup_size(${WORKGROUP_BLOCKS}, ${WORKGROUP_BLOCKS})
+fn addTiles(@builtin(global_invocation_id) id: vec3u) {
+  let tileBits = vec2u(${TILE_BITS} - sizes.squareBits);
+  if (any(id.xy >= vec2u(1) << tileBits)) { return; }
+  let place = places[id.z];
+  startTile(u32(place.z));
+  let low = vec2i(id.xy << vec2u(sizes.squareBits));
+  let square = (place.xy << tileBits) - sizes.corner * ${BLOCK} + vec2i(id.xy);
+  addShare(square, shareOf(low, low + (1i << sizes.squareBits)));
+}
+
+// Adds what copies of a macro have in some of its tiles. The number of the place is z.
+@compute @workgroup_size(${WORKGROUP_BLOCKS}, ${WORKGROUP_BLOCKS})
+fn addCopies(@builtin(global_invocation_id) id: vec3u) {
+  let copy = places[id.z * 2];
+  let part = places[id.z * 2 + 1];
+  let bits = vec2u(sizes.squareBits);
+  let mapCorner = (sizes.corner * ${BLOCK}) << bits;
+  // The box in the design.
+  let a = turn(copy.z, part.xy) + copy.xy;
+  let b = turn(copy.z, part.zw) + copy.xy;
+  let square = ((min(a, b) - mapCorner) >> bits) + vec2i(id.xy);
+  let corner = mapCorner + (square << bits);
+  if (any(corner >= max(a, b))) { return; }
+  // The square, as seen from the macro.
+  let c = turnBack(copy.z, corner - copy.xy);
+  let d = turnBack(copy.z, corner + (1i << sizes.squareBits) - copy.xy);
+  startTile(u32(copy.w));
+  let tileCorner = tiles[tile] << vec2u(${TILE_BITS});
+  let low = max(min(c, d), part.xy) - tileCorner;
+  let high = min(max(c, d), part.zw) - tileCorner;
+  if (any(low >= high)) { return; }
+  addShare(square, shareOf(low, high));
+}
+
+// Stores the sums as the blocks of some tiles. The number of the place is z.
+@compute @workgroup_size(${WORKGROUP_BLOCKS}, ${WORKGROUP_BLOCKS})
+fn pack(@builtin(global_invocation_id) id: vec3u) {
+  let blockBits = ${TILE_BITS - Math.log2(BLOCK)} - sizes.squareBits;
+  let block = (places[id.z].xy << vec2u(blockBits)) - sizes.corner + vec2i(id.xy);
+  if (any(id.xy >= vec2u(1u << blockBits)) || any(block < vec2i(0))
+      || any(vec2u(block) >= sizes.blocks)) { return; }
+  var shares: array<f32, 16>;
+  for (var i = 0; i < 16; i++) {
+    let at = block * ${BLOCK} + vec2i(i % ${BLOCK}, i / ${BLOCK}) - sizes.region.xy;
+    shares[i] = min(f32(atomicLoad(&sums[at.y * sizes.region.z + at.x])) / FULL, 1);
   }
   store(vec2u(block), &shares);
 }

@@ -1,5 +1,6 @@
 import type { CellInfo, CellLibrary } from "./cell-library";
 import { NumberList, type LooseLayer } from "./loose-layers";
+import type { Macro } from "./macros";
 
 // How a placed cell fits into 32 bits. The site comes first, so sorting the numbers
 // sorts the cells by x.
@@ -29,9 +30,14 @@ export interface Layout {
   layers: Set<number>;
   /** Two numbers per cell: flipX | flipY << 1 | cell << 2 | site << 14, and the row. */
   cells: Uint32Array<ArrayBuffer>;
-  /** The layers that have shapes outside the cells, from the lowest to the highest. */
+  /**
+   * The layers that have shapes outside the cells or in macros, from the lowest to the highest. The
+   * grid is that of the shapes outside of macros.
+   */
   loose: LooseLayer[];
-  /** Number of shapes outside the cells. */
+  /** Large cells that are placed several times. Only the copies tell where their shapes are. */
+  macros: Macro[];
+  /** Number of shapes outside the cells, with those of all copies of macros. */
   looseCount: number;
   /** How many more there are that nobody can see, because cells have metal all around them. */
   hiddenCount: number;
@@ -117,7 +123,7 @@ export class LayoutBuilder {
   }
 
   /** Takes the layers of what is outside the cells, in any order. */
-  finish(looseLayers: LooseLayer[] = []): Layout {
+  finish(looseLayers: LooseLayer[] = [], macros: Macro[] = []): Layout {
     if (this.cells.length + looseLayers.length === 0) throw new Error("There is nothing to show");
     const { library, low, high } = this;
     const { layers } = library.tech;
@@ -145,7 +151,7 @@ export class LayoutBuilder {
         ...loose.map(({ layer }) => layer),
       ]),
       cells: new Uint32Array(this.cells.values),
-      loose,
+      ...{ loose, macros },
       looseCount: loose.reduce((sum, { count }) => sum + count, 0),
       hiddenCount: this.hiddenCount,
       skipped: this.skipped,

@@ -21,12 +21,15 @@ export class MaskFinder {
   /** What standard cells draw, by their name and the key of the layer. */
   private readonly inCells = new Map<string, Map<number, Int32Array>>();
 
-  /** `near` has the shapes that need masks. Of the standard cells, only those next to them count. */
+  /**
+   * `near` has the shapes that need masks. Of the standard cells, only those next to them count. If
+   * it is null, all do.
+   */
   constructor(
     private readonly gds: GdsFile,
     private readonly loose: PlacedCell[],
     private readonly standardCells: PlacedCell[],
-    private readonly near: ShapeMap,
+    private readonly near: ShapeMap | null,
   ) {}
 
   find({ gds: [layer, datatype], growX = 0 }: LayerRule): Mask {
@@ -44,7 +47,7 @@ export class MaskFinder {
       if (rects.length === 0) continue;
       const drawing = { rects: [rects], outlines: [], isFill: false, orientation };
       const [x0, y0, x1, y1] = boundsOf({ ...drawing, places: [] });
-      const near = this.near.placesNear(places, [x0 - grow, y0, x1 + grow, y1]);
+      const near = this.near?.placesNear(places, [x0 - grow, y0, x1 + grow, y1]) ?? places;
       if (near.length > 0) drawings.push({ ...drawing, places: near });
     }
     return { drawings, growX: grow };

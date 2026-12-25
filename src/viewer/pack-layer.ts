@@ -16,9 +16,9 @@ import {
 } from "./drawings";
 import {
   binBitsFor,
-  describeLayer,
   extentOfTiles,
   HELD_SHAPES,
+  joinStats,
   LayerPacker,
   RepeatFinder,
   TileEstimate,
@@ -26,7 +26,6 @@ import {
   tileTracks,
   type Extent,
   type LayerGrid,
-  type LooseLayer,
   type Repeat,
   type ShapeBatch,
   type ShapeSink,
@@ -80,18 +79,12 @@ export interface SplitLayer {
 export interface PackedPart {
   grid: LayerGrid;
   stats: ShapeStats;
-  /** As in `PackedLayer`. */
-  slantedCount: number;
-}
-
-export interface PackedLayer {
-  /** Null if there is nothing to see. */
-  layer: LooseLayer | null;
-  /** Number of shapes that can't be seen, because standard cells hide them. */
-  hiddenCount: number;
   /** Number of shapes that can't be drawn, because they have slanted edges. */
   slantedCount: number;
 }
+
+/** The same as for a part, for all of a layer. */
+export type PackedLayer = PackedPart;
 
 /** Boxes of the same size, one step apart along the tracks. The step can be negative. */
 interface Row {
@@ -177,15 +170,16 @@ export function countShapes({ drawings, keepInside, cutBy }: LayerJob): number {
 
 /** Puts together what is known about all parts of a layer. */
 export function joinParts(parts: PackedPart[], slantedCount = 0): PackedLayer {
-  const [{ grid }] = parts;
   return {
-    layer: describeLayer(
-      grid,
-      parts.map(({ stats }) => stats),
-    ),
-    hiddenCount: parts.reduce((sum, { stats }) => sum + stats.hiddenCount, 0),
+    grid: parts[0].grid,
+    stats: joinStats(parts.map(({ stats }) => stats)),
     slantedCount: parts.reduce((sum, part) => sum + part.slantedCount, slantedCount),
   };
+}
+
+/** How the tiles of a layer are arranged, without looking for hidden shapes. */
+export function gridOf(job: LayerJob): LayerGrid {
+  return new LayerSource(job, { canSkipCover: true }).grid;
 }
 
 /** What can be handed over to another thread without copying it. */

@@ -2,7 +2,9 @@ import type { Tech, TechLayer } from "@/pdk/tech";
 
 import type { CellLibrary } from "./cell-library";
 import { BLOCK, COVERAGE_WGSL, WORKGROUP_BLOCKS } from "./coverage.wgsl";
-import { TILE_BITS, type Extent, type LayerGrid } from "./loose-layers";
+import { TILE_BITS, type Extent, type LayerGrid, type TileArea } from "./loose-layers";
+import { MacroStamps } from "./macro-stamps";
+import type { Macro } from "./macros";
 import { checkSize, edgesOf, trackNumbers, type SortedBatch } from "./sorter";
 
 /** Most memory that the maps of a layout may take. Larger layouts get coarser ones. */
@@ -14,7 +16,7 @@ const SIZE_STEP = BLOCK * 2 ** (LEVELS - 1);
 /** Rows of texture data have to start at multiples of this many bytes. */
 const ROW_BYTES = 256;
 /** Size of the shader's struct `Sizes`. */
-const SIZES_BYTES = 144;
+const SIZES_BYTES = 160;
 
 // Ends of a via that metal covers.
 const COVERED_TOP = 1;
@@ -128,10 +130,26 @@ interface MapLevel {
 export type StoredMap = MapLevel[];
 
 /** A map that is being drawn. */
-interface Drawing {
+export interface Drawing {
   /** The shares of squares in the next coarser version, and the finest version's texture. */
   coarser: GPUBuffer;
   data: GPUBuffer;
+}
+
+/** The shader's entry points. */
+type Step = "measure" | "halve" | "addTiles" | "addCopies" | "pack";
+
+interface StepOptions {
+  plan: CoveragePlan;
+  /** The shapes that it needs, if any, and how their tiles are arranged. */
+  grid?: LayerGrid;
+  shapes?: SortedBatch;
+  /** The first square, and the number of squares side by side and on top of each other. */
+  region?: [x: number, y: number, width: number, height: number];
+  /** By the number of their binding. */
+  buffers: [number, GPUBuffer][];
+  /** How many workgroups to run. */
+  groups: [x: number, y: number, z: number];
 }
 
 /** Draws the maps on the GPU, from sorted shapes. */
@@ -139,20 +157,23 @@ export class CoverageMapper {
   /** Bytes per square. Compressed textures take half as much, but not every GPU has them. */
   private readonly bytesPerSquare: number;
   private readonly format: GPUTextureFormat;
-  private readonly measure: GPUComputePipeline;
-  private readonly halve: GPUComputePipeline;
+  private readonly pipelines: Record<Step, GPUComputePipeline>;
 
   constructor(private readonly device: GPUDevice) {
     const isCompressed = device.features.has("texture-compression-bc");
     this.bytesPerSquare = isCompressed ? 0.5 : 1;
     this.format = isCompressed ? "bc4-r-unorm" : "r8unorm";
     const shader = device.createShaderModule({ code: COVERAGE_WGSL });
-    [this.measure, this.halve] = ["measure", "halve"].map((entryPoint) =>
+    const constants = { COMPRESSED: isCompressed ? 1 : 0 };
+    const create = (entryPoint: Step) =>
       device.createComputePipeline({
         layout: "auto",
-        compute: { module: shader, entryPoint, constants: { COMPRESSED: isCompressed ? 1 : 0 } },
-      }),
-    );
+        compute: { module: shader, entryPoint, constants },
+      });
+    this.pipelines = {
+      ...{ measure: create("measure"), halve: create("halve") },
+      ...{ addTiles: create("addTiles"), addCopies: create("addCopies"), pack: create("pack") },
+    };
   }
 
   plan(
@@ -174,40 +195,62 @@ export class CoverageMapper {
     };
   }
 
+  /** Gets ready to draw macros at all their places. `area` has the tiles of the design. */
+  stampMacros(
+    plan: CoveragePlan,
+    area: TileArea,
+    macros: Pick<Macro, "extent" | "copies">[],
+  ): MacroStamps {
+    return new MacroStamps(this.device, this, plan, area, macros);
+  }
+
   /** Draws some tiles on the finest version of a map. */
   draw({ coarser, data }: Drawing, plan: CoveragePlan, grid: LayerGrid, shapes: SortedBatch): void {
-    const { device } = this;
-    const { wires, boxes } = shapes.onGpu;
-    const encoder = device.createCommandEncoder();
-    const sizes = this.createSizes(plan, 0, [
-      ...plan.corner.map((v) => v / (BLOCK * 2 ** plan.squareBits)),
-      ...[grid.binBits, wires ? 1 : 0, boxes ? 1 : 0],
-      ...shapeNumbers(grid),
-    ]);
-    // Stands in for the lists that the tiles don't have.
-    const nothing = this.createBuffer(16, GPUBufferUsage.STORAGE);
-    const lists = [wires?.starts, wires?.wires, boxes?.starts, boxes?.pieces];
-    const pass = encoder.beginComputePass();
-    pass.setPipeline(this.measure);
-    pass.setBindGroup(
-      0,
-      this.createGroup(this.measure, [
-        [0, sizes],
-        ...lists.map((list, i) => [i + 1, list ?? nothing] as [number, GPUBuffer]),
-        ...([
-          [6, coarser],
-          [7, data],
-          [8, shapes.tiles],
-        ] as [number, GPUBuffer][]),
-      ]),
-    );
+    const encoder = this.device.createCommandEncoder();
     const blocks = 2 ** (TILE_BITS - plan.squareBits) / BLOCK;
     const groups = Math.ceil(blocks / WORKGROUP_BLOCKS);
-    pass.dispatchWorkgroups(groups, groups, shapes.tileCount);
+    const free = this.run(encoder, "measure", {
+      ...{ plan, grid, shapes },
+      buffers: [
+        [6, coarser],
+        [7, data],
+      ],
+      groups: [groups, groups, shapes.tileCount],
+    });
+    this.device.queue.submit([encoder.finish()]);
+    free();
+  }
+
+  /**
+   * Runs a step for the finest version of a map. `region` has the squares to add up. Returns what
+   * frees its memory, once the work is submitted.
+   */
+  run(encoder: GPUCommandEncoder, step: Step, options: StepOptions): () => void {
+    const { plan, grid, shapes, region = [0, 0, 0, 0], buffers, groups } = options;
+    const { wires, boxes } = shapes?.onGpu ?? { wires: null, boxes: null };
+    const tracks = grid ? shapeNumbers(grid) : [];
+    const numbers = [
+      ...plan.corner.map((v) => v / (BLOCK * 2 ** plan.squareBits)),
+      ...[grid?.binBits ?? 0, wires ? 1 : 0, boxes ? 1 : 0],
+      ...tracks,
+    ];
+    const sizes = this.createSizes(plan, 0, numbers, region);
+    // Stands in for the lists that the tiles don't have.
+    const nothing = this.createBuffer(16, GPUBufferUsage.STORAGE);
+    const own: [number, GPUBuffer][] = [[0, sizes]];
+    if (shapes) {
+      const lists = [wires?.starts, wires?.wires, boxes?.starts, boxes?.pieces];
+      lists.forEach((list, i) => own.push([i + 1, list ?? nothing]));
+      own.push([8, shapes.tiles]);
+    }
+    const pipeline = this.pipelines[step];
+    const pass = encoder.beginComputePass();
+    pass.setPipeline(pipeline);
+    pass.setBindGroup(0, this.createGroup(pipeline, [...own, ...buffers]));
+    pass.dispatchWorkgroups(...groups);
     pass.end();
-    device.queue.submit([encoder.finish()]);
     // Work that was submitted still finishes.
-    [sizes, nothing].forEach((buffer) => buffer.destroy());
+    return () => [sizes, nothing].forEach((buffer) => buffer.destroy());
   }
 
   /** Makes the coarser versions of a map, and moves all of it to the page's memory. */
@@ -229,10 +272,10 @@ export class CoverageMapper {
         data = this.createBuffer(bytesPerRow * lines, STORAGE | COPY_SRC);
         temporary.push(sizes, coarser, data);
         const pass = encoder.beginComputePass();
-        pass.setPipeline(this.halve);
+        pass.setPipeline(this.pipelines.halve);
         pass.setBindGroup(
           0,
-          this.createGroup(this.halve, [
+          this.createGroup(this.pipelines.halve, [
             [0, sizes],
             [5, finer],
             [6, coarser],
@@ -297,10 +340,16 @@ export class CoverageMapper {
   }
 
   /** Creates the shader's `Sizes`. */
-  private createSizes(plan: CoveragePlan, level: number, others: number[]): GPUBuffer {
+  private createSizes(
+    plan: CoveragePlan,
+    level: number,
+    others: number[],
+    region: number[] = [],
+  ): GPUBuffer {
     const { columns, rows, bytesPerRow } = this.levelOf(plan, level);
     const sizes = new Int32Array(SIZES_BYTES / 4);
     sizes.set([columns, rows, bytesPerRow / 4, plan.squareBits, ...others]);
+    sizes.set(region, SIZES_BYTES / 4 - 4);
     const { UNIFORM, COPY_DST } = GPUBufferUsage;
     const buffer = this.createBuffer(sizes.byteLength, UNIFORM | COPY_DST);
     this.device.queue.writeBuffer(buffer, 0, sizes);

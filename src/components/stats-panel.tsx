@@ -1,6 +1,7 @@
 import { useSyncExternalStore, type ReactNode } from "react";
 
 import type { Layout } from "@/viewer/layout";
+import { COPY_NUMBERS } from "@/viewer/macros";
 import type { LooseMemory } from "@/viewer/memory";
 import type { Stats, View, Viewport } from "@/viewer/viewport";
 import { MOST_EDGE_RAYS } from "@/viewer/smoothing";
@@ -168,9 +169,11 @@ function Memory({ title, total, parts, children }: MemoryProps) {
 
 /** What is in the file. */
 function Contents({ view: { layout, content, pdk } }: { view: View }) {
-  const { cellCount, rowCount, boxCount, looseCount, hiddenCount, library, min, max } = layout;
+  const { cellCount, rowCount, boxCount, looseCount, hiddenCount, library, macros, min, max } =
+    layout;
   const [width, height] = [0, 1].map((axis) => formatLength(max[axis] - min[axis]));
   const missing = missingIn(layout);
+  const copyCount = macros.reduce((sum, { copies }) => sum + copies.length / COPY_NUMBERS, 0);
   return (
     <section>
       <h2>Layout</h2>
@@ -189,6 +192,14 @@ function Contents({ view: { layout, content, pdk } }: { view: View }) {
           </>
         )}
         {looseCount > 0 && <Fact name="Shapes outside cells">{formatCount(looseCount)}</Fact>}
+        {macros.length > 0 && (
+          <Fact
+            name="Repeated blocks"
+            hint={`Stored only once: ${macros.map(({ name }) => name).join(", ")}`}
+          >
+            {formatCount(copyCount)} copies of {formatCount(macros.length)}
+          </Fact>
+        )}
         {hiddenCount > 0 && (
           <Fact name="Hidden by cells" hint="Left out, because cells have metal all around them">
             {formatCount(hiddenCount)}

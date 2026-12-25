@@ -671,12 +671,27 @@ export function unionOf(a: Extent, b: Extent): Extent {
   ] as Extent;
 }
 
-/** Describes a layer, given all of its parts. Null if there are no shapes. */
-export function describeLayer(grid: LayerGrid, parts: ShapeStats[]): LooseLayer | null {
-  const count = parts.reduce((sum, part) => sum + part.count, 0);
+/** Puts together what is known about some shapes of a layer and others. */
+export function joinStats(parts: ShapeStats[]): ShapeStats {
+  const total = (numberOf: (part: ShapeStats) => number) =>
+    parts.reduce((sum, part) => sum + numberOf(part), 0);
+  return {
+    count: total(({ count }) => count),
+    hiddenCount: total(({ hiddenCount }) => hiddenCount),
+    extent: parts.map(({ extent }) => extent).reduce(unionOf),
+    sums: [
+      total(({ sums }) => sums[0]),
+      total(({ sums }) => sums[1]),
+      total(({ sums }) => sums[2]),
+    ],
+  };
+}
+
+/** Describes a layer. Null if it has no shapes. */
+export function describeLayer(grid: LayerGrid, stats: ShapeStats): LooseLayer | null {
+  const { count, extent, sums } = stats;
   if (count === 0) return null;
-  const [area, x, y] = [0, 1, 2].map((i) => parts.reduce((sum, { sums }) => sum + sums[i], 0));
-  const extent = parts.map((part) => part.extent).reduce(unionOf);
+  const [area, x, y] = sums;
   return { ...grid, count, extent, walls: [y / area, x / area] };
 }
 

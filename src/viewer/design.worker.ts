@@ -1,10 +1,11 @@
 import { loadGds } from "@/gds/load";
 import type { Tech } from "@/pdk/tech";
 
-import { sortDesign, techOf } from "./design";
+import { sortDesign, techOf, type SortedMacro } from "./design";
 import type { Layout } from "./layout";
 import { unionOf, type Extent } from "./loose-layers";
-import { buffersOf, extentOf, type LayerBatch } from "./pack-layer";
+import { boxOfCopy, COPY_NUMBERS, type Macro } from "./macros";
+import { buffersOf, extentOf, type LayerBatch, type PackedLayer } from "./pack-layer";
 import { packLayers } from "./pack-layers";
 
 export type DesignRequest =
@@ -24,16 +25,21 @@ export interface DesignPlan {
   /** Index of the PDK that the design is made with. */
   tech: number;
   nmPerUnit: number;
-  /** The layers with shapes outside the cells, in any order. Some may turn out to be empty. */
+  /**
+   * The layers with shapes outside the cells or in macros, in any order. Some may turn out to be
+   * empty.
+   */
   layers: { layer: number; binBits: number }[];
   /** Has all shapes outside the cells in it, from the corner of the first site. */
   extent: Extent | null;
+  macros: Pick<Macro, "extent" | "copies">[];
 }
 
-/** The plan comes first, then all batches, and then the layout. */
+/** The plan comes first, then all batches, and then the layout. Batches of macros come first. */
 export type DesignReply =
   | { kind: "plan"; plan: DesignPlan }
-  | { kind: "batch"; number: number; batch: LayerBatch }
+  /** Belongs to the macro with this index, or to the design itself if it is null. */
+  | { kind: "batch"; number: number; macro: number | null; batch: LayerBatch }
   | { kind: "layout"; layout: Layout }
   | { kind: "error"; error: string };
 
@@ -69,20 +75,43 @@ async function read(source: string | File, techs: Tech[]): Promise<Layout> {
     const names = techs.map(({ name }) => name).join(" or ");
     throw new Error(`It has nothing on the layers of ${names}`);
   }
-  const { jobs, finish } = sortDesign(gds, tech);
+  const { jobs, macros, finish } = sortDesign(gds, tech);
   // The jobs have what is needed from here on.
   gds.cells.clear();
-  const extents = jobs.map(extentOf);
+  const inMacros = macros.flatMap(({ jobs }, macro) => jobs.map((job) => ({ macro, job })));
+  const extents = [...jobs.map(extentOf), ...macros.map(extentOfCopies)];
+  const binBits = [...jobs, ...inMacros.map(({ job }) => job)].map(
+    ({ layer, binBits }) => [layer, binBits] as const,
+  );
   const plan: DesignPlan = {
     ...{ tech: techs.indexOf(tech), nmPerUnit: gds.nmPerUnit },
-    layers: jobs.map(({ layer, binBits }) => ({ layer, binBits })),
+    layers: [...new Map(binBits)].map(([layer, binBits]) => ({ layer, binBits })),
     extent: extents.length > 0 ? extents.reduce(unionOf) : null,
+    macros: macros.map(({ extent, copies }) => ({ extent, copies })),
   };
   post({ kind: "plan", plan });
-  const layers = await packLayers(jobs, (_, batch) => {
+  const send = (macro: number | null, batch: LayerBatch): Promise<void> => {
     const number = batchCount++;
-    post({ kind: "batch", number, batch }, buffersOf(batch));
+    post({ kind: "batch", number, macro, batch }, buffersOf(batch));
     return new Promise((resolve) => taken.set(number, resolve));
-  });
-  return finish(layers);
+  };
+  // The maps of the design need the macros.
+  const packed = await packLayers(
+    inMacros.map(({ job }) => job),
+    (index, batch) => send(inMacros[index].macro, batch),
+  );
+  const layers = await packLayers(jobs, (_, batch) => send(null, batch));
+  const layersOf = (index: number): PackedLayer[] =>
+    packed.filter((_, i) => inMacros[i].macro === index);
+  return finish(
+    layers,
+    macros.map((_, index) => layersOf(index)),
+  );
+}
+
+function extentOfCopies({ extent, copies }: SortedMacro): Extent {
+  const boxes = Array.from({ length: copies.length / COPY_NUMBERS }, (_, i) =>
+    boxOfCopy(extent, copies, i * COPY_NUMBERS),
+  );
+  return boxes.reduce(unionOf);
 }

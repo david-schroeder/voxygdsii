@@ -2,7 +2,7 @@ import { expect, test } from "vitest";
 
 import { parseGds, type GdsFile, type Orientation } from "./parse";
 import { gdsFile, rect, reference } from "./test-file";
-import { placeCells, topCells, turn } from "./walk";
+import { placeCells, placeInside, topCells, turn, turnBack } from "./walk";
 
 /** Every cell has a rectangle that starts at (1, 2). */
 const gdsOf = (cells: Record<string, number[][]>) =>
@@ -91,4 +91,37 @@ test("sorts cells that are in no other by what they draw", () => {
     medium: [reference("a", 0, 0), reference("a", 9, 9)],
   });
   expect(topCells(gds)).toEqual(["large", "medium", "small"]);
+});
+
+test("turns points back", () => {
+  for (const mirrored of [false, true]) {
+    for (const quarterTurns of [0, 1, 2, 3]) {
+      const orientation = { mirrored, quarterTurns };
+      expect(turnBack(orientation, ...(turn(orientation, 3, 7) as [number, number]))).toEqual([
+        3, 7,
+      ]);
+    }
+  }
+});
+
+test("takes the places in a cell to all places of that cell", () => {
+  const inner = [reference("a", 5, 7, { angle: 90 }), reference("a", 30, 0, { mirrored: true })];
+  const outer = [
+    reference("block", 100, 0, { grid: [3, 2, 50, 60] }),
+    reference("block", -40, 9, { angle: 270, mirrored: true }),
+  ];
+  const gds = gdsOf({ a: [], block: inner, top: outer });
+  const isBlock = (name: string) => name === "block";
+  const placesOf = (cells: ReturnType<typeof placeInside>) =>
+    cells
+      .filter(({ name }) => name === "a")
+      .flatMap(({ places, mirrored, quarterTurns }) =>
+        placesIn([...places]).map((place) => [...place, mirrored, quarterTurns].join()),
+      )
+      .sort();
+  const blocks = placeCells(gds, "top", isBlock).placed.filter(({ name }) => isBlock(name));
+  const inBlock = placeCells(gds, "block").placed;
+  const all = placesOf(placeCells(gds, "top").placed);
+  expect(all).toHaveLength(14);
+  expect(placesOf(placeInside(inBlock, blocks))).toEqual(all);
 });

@@ -38,16 +38,16 @@ export class DesignLoader {
     const worker = new Worker(new URL("./design.worker.ts", import.meta.url), { type: "module" });
     const start = performance.now();
     const post = (request: DesignRequest) => worker.postMessage(request);
+    let sorter: DesignSorter | null = null;
     const loaded = new Promise<LoadedDesign>((resolve, reject) => {
       let pdk = pdks[0];
-      let sorter: DesignSorter | null = null;
       const handle = async (reply: DesignReply) => {
         if (reply.kind === "error") throw new Error(reply.error);
         if (reply.kind === "plan") {
           pdk = pdks[reply.plan.tech];
           sorter = this.startSorting(reply.plan, pdk.tech);
         } else if (reply.kind === "batch") {
-          await sorter!.add(reply.batch);
+          await sorter!.add(reply.batch, reply.macro);
           post({ kind: "taken", batch: reply.number });
         } else {
           const stored = await sorter!.finish(reply.layout);
@@ -61,6 +61,7 @@ export class DesignLoader {
         reject(new Error(`Could not read ${name} (${message || "the worker failed"})`));
       post({ kind: "read", name, source, techs: pdks.map(({ tech }) => tech) });
     });
+    loaded.catch(() => sorter?.free());
     return loaded.finally(() => worker.terminate());
   }
 }

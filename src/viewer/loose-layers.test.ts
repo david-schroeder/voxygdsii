@@ -7,6 +7,7 @@ import {
   bitsOf,
   centerOf,
   describeLayer,
+  joinStats,
   firstPeriodOf,
   extentOfTiles,
   LayerPacker,
@@ -60,10 +61,7 @@ function pack(tracks: Tracks | null, add: (sink: ShapeSink) => void, options: Op
   });
   return {
     ...{ grid, parts, batches: packed.flatMap(({ batches }) => batches) },
-    layer: describeLayer(
-      grid,
-      packed.map(({ stats }) => stats),
-    )!,
+    layer: describeLayer(grid, joinStats(packed.map(({ stats }) => stats)))!,
     hiddenCount: packed.reduce((sum, { stats }) => sum + stats.hiddenCount, 0),
   };
 }

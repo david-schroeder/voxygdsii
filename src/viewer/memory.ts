@@ -1,4 +1,4 @@
-import type { StoredLayer, StoredLayout } from "./stored-layout";
+import type { StoredLayer, StoredLayout, StoredTiles } from "./stored-layout";
 
 /** What a layout takes in GPU memory, in bytes. The image isn't part of it. */
 export interface GpuMemory {
@@ -33,18 +33,21 @@ export interface PageMemory {
 }
 
 /** All of the layout stays in the page's memory, and the GPU gets what it needs from there. */
-export function pageMemoryOf({ layout, cells, rows, loose }: StoredLayout): PageMemory {
+export function pageMemoryOf({ layout, cells, rows, loose, macros }: StoredLayout): PageMemory {
   const { layerData, cellData, runData, rectData } = layout.library;
   return {
-    loose: loose.map(looseMemoryOf),
+    loose: loose.map(({ tiles, map }, i) =>
+      looseMemoryOf([tiles, ...macros.map(({ layers }) => layers[i])], map),
+    ),
     cells: cells.byteLength + rows.byteLength,
     library: totalOf([layerData, cellData, runData, rectData]),
   };
 }
 
-function looseMemoryOf({ tiles, map }: StoredLayer): LooseMemory {
+/** Takes the tiles of the design and those of each macro. */
+function looseMemoryOf(all: StoredTiles[], map: StoredLayer["map"]): LooseMemory {
   const memory = { wires: 0, boxes: 0, search: 0, map: totalOf(map.map(({ data }) => data)) };
-  for (const { wires, boxes } of tiles.values()) {
+  for (const { wires, boxes } of all.flatMap((tiles) => [...tiles.values()])) {
     memory.wires += wires?.wires.byteLength ?? 0;
     memory.boxes += boxes?.pieces.byteLength ?? 0;
     memory.search += totalOf(

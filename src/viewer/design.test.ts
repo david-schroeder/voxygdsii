@@ -10,6 +10,8 @@ import { clipJob } from "./clip-layer";
 import { readDesign, sortDesign, techOf } from "./design";
 import { unpackCell, type Layout } from "./layout";
 import { unpackWire, type ShapeBatch } from "./loose-layers";
+import { COPY_NUMBERS } from "./macros";
+import type { LayerJob } from "./pack-layer";
 
 const [{ tech, cells, designs }] = PDKS;
 const load = (url: string) => parseGds(gunzipSync(readFileSync(`public${url}`)));
@@ -184,6 +186,105 @@ describe("readDesign", () => {
     // The one that is turned around ends where the cell is placed.
     expect(rows[1].start - rows[0].start).toBe(nm(500 - 342));
     expect(looseCount).toBe(30 + 1);
+  });
+
+  describe("large cells that repeat", () => {
+    /** Fins with a gate, active areas and a via, 100 x 30 times, next to some inverters. */
+    const part = [
+      ...[rect(2, 0, 0, 108, 7), rect(2, 0, 27, 108, 34), rect(11, 10, -5, 90, 45)],
+      ...[rect(7, 44, -10, 64, 80), rect(12, 0, -20, 108, 100), rect(16, 20, 0, 38, 60)],
+      ...[rect(21, 0, 0, 18, 18), rect(20, 0, 0, 90, 18)],
+    ];
+    const pitch = [108, 108].map(nm);
+    const block = [
+      reference("part", 0, 0, { grid: [100, 30, pitch[0], pitch[1]] }),
+      ...[cell(0, -540), cell(162, -540), rect(19, 0, -549, 100, -531), rect(10, 540, 0, 580, 900)],
+    ];
+    const orientations = [{}, { mirrored: true }, { angle: 180 }, { angle: 180, mirrored: true }];
+    const places = Array.from({ length: 8 }, (_, i) => {
+      return [(i % 3) * 27_000, Math.floor(i / 3) * 10_800, orientations[i % 4]] as const;
+    });
+    /** Places blocks, either all of the same cell, or each with a cell of its own. */
+    const designOf = (isRepeated: boolean, others: number[][] = [], at = places) => {
+      const nameOf = (i: number) => (isRepeated ? "block" : `block${i}`);
+      const blocks = Object.fromEntries(at.map((_, i) => [nameOf(i), block]));
+      const placed = at.map(([x, y, options], i) => cell(x, y, options, nameOf(i)));
+      return design([...placed, cell(0, 80_190)], others, { part, ...blocks });
+    };
+    /** Which area each layer covers after cutting it, with all copies. */
+    const areasOf = (isRepeated: boolean, ...others: [number[][]?, typeof places?]) => {
+      const { jobs, macros } = sortDesign(designOf(isRepeated, ...others), tech);
+      const areas: Record<string, number> = {};
+      const add = (jobs: LayerJob[], copies: number) => {
+        for (const job of jobs) {
+          const { layer, name } = { ...job, name: tech.layers[job.layer].name };
+          for (const { rects, places } of clipJob(job).job.drawings) {
+            const count = places.reduce((sum, { length }) => sum + length / 2, 0);
+            for (const list of rects) {
+              for (let i = 0; i < list.length; i += 4) {
+                const area = (list[i + 2] - list[i]) * (list[i + 3] - list[i + 1]);
+                areas[name] = (areas[name] ?? 0) + area * count * copies;
+              }
+            }
+          }
+          expect(layer).toBeGreaterThanOrEqual(0);
+        }
+      };
+      add(jobs, 1);
+      macros.forEach(({ jobs, copies }) => add(jobs, copies.length / COPY_NUMBERS));
+      return { areas, copies: macros.map(({ copies }) => copies.length / COPY_NUMBERS) };
+    };
+
+    test("are stored once, and count as often as they are placed", () => {
+      const strap = [rect(50, 0, 0, 24, 9000)];
+      const [apart, copies] = [false, true].map((isRepeated) =>
+        readDesign(designOf(isRepeated, strap), tech),
+      );
+      expect(apart.layout.macros).toHaveLength(0);
+      expect(copies.layout.macros).toHaveLength(1);
+      const [macro] = copies.layout.macros;
+      expect(macro.name).toBe("block");
+      expect(macro.copies).toHaveLength(8 * COPY_NUMBERS);
+      // The design only has the strap itself.
+      const own = [...copies.batches].filter(([, batches]) => batches.length > 0);
+      expect(own.map(([layer]) => tech.layers[layer].name)).toEqual(["M5"]);
+
+      const summary = ({ layout }: Design) => ({
+        ...{ min: layout.min, max: layout.max, rowCount: layout.rowCount },
+        // They can be in any order.
+        cells: Array.from({ length: layout.cells.length / 2 }, (_, i) =>
+          layout.cells.slice(i * 2, i * 2 + 2).join(),
+        ).sort(),
+        ...{ hidden: layout.hiddenCount, skipped: layout.skipped, count: layout.looseCount },
+        layers: layout.loose.map(({ layer }) => layer).sort((a, b) => a - b),
+      });
+      expect(summary(copies)).toEqual(summary(apart));
+      // Each block has a rail that its inverters hide.
+      expect(copies.layout.hiddenCount).toBe(8);
+    });
+
+    test("cut and keep layers like shapes that are placed one by one", () => {
+      expect(areasOf(true).copies).toEqual([8]);
+      expect(areasOf(true).areas).toEqual(areasOf(false).areas);
+    });
+
+    test("are stored on their own where something outside cuts them", () => {
+      const cut = [rect(10, 300, 10, 400, 70)];
+      const { areas, copies } = areasOf(true, cut);
+      expect(copies).toEqual([7]);
+      expect(areas).toEqual(areasOf(false, cut).areas);
+      expect(areas.Gate).toBeLessThan(areasOf(true).areas.Gate);
+      // Where there is nothing to cut, copies stay the same.
+      expect(areasOf(true, [rect(10, 300, -400, 400, -300)]).copies).toEqual([8]);
+    });
+
+    test("are stored on their own where they cut each other", () => {
+      // The second block reaches into the first one, and their gates and gate cuts overlap.
+      const at = places.with(1, [9990, 0, {}]);
+      const { areas, copies } = areasOf(true, [], at);
+      expect(copies).toEqual([6]);
+      expect(areas).toEqual(areasOf(false, [], at).areas);
+    });
   });
 
   test("drops shapes that the cells hide", () => {

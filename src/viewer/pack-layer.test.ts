@@ -47,7 +47,7 @@ function pack(job: LayerJob, mostHeld?: number) {
   });
   const { tracks, binBits } = packed[0].grid;
   return {
-    ...{ count: packed.length, layer: joinParts(packed, split?.slantedCount) },
+    ...{ count: packed.length, packed: joinParts(packed, split?.slantedCount) },
     contents: contentsOf(batches, tracks?.perTile ?? 1, binBits),
   };
 }
@@ -58,14 +58,12 @@ describe("packLayer", () => {
     for (const job of jobs) {
       const [whole, cut] = [pack(job), pack(job, mostHeld)];
       expect(whole.count).toBe(1);
-      const { layer, ...others } = cut.layer;
-      expect(others).toEqual({
-        ...{ hiddenCount: whole.layer.hiddenCount, slantedCount: whole.layer.slantedCount },
-      });
-      expect(layer).toMatchObject({ count: whole.layer.layer!.count });
-      expect(layer!.extent).toEqual(whole.layer.layer!.extent);
-      for (const i of [0, 1]) {
-        expect(layer!.walls[i]).toBeCloseTo(whole.layer.layer!.walls[i], 12);
+      expect(cut.packed.slantedCount).toBe(whole.packed.slantedCount);
+      const { sums, ...counts } = cut.packed.stats;
+      expect(whole.packed.stats).toMatchObject(counts);
+      // Large numbers that are added up in another order.
+      for (const i of [0, 1, 2]) {
+        expect(sums[i] / whole.packed.stats.sums[i]).toBeCloseTo(1, 12);
       }
       expect(cut.contents).toEqual(whole.contents);
       most = Math.max(most, cut.count);
