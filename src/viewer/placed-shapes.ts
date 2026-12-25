@@ -59,6 +59,11 @@ export class PlacedShapes {
   /** Visits everything on a layer that overlaps a box, first what is outside of standard cells. */
   find(layer: number, box: Box, visit: VisitPlaced): void {
     this.findOutside(layer, box, visit);
+    this.findInCells(layer, box, visit);
+  }
+
+  /** The same with nothing but standard cells. */
+  findInCells(layer: number, box: Box, visit: VisitPlaced): void {
     this.findCells(box, (index, row) => {
       for (const found of this.rectsOf(index, row, layer)) {
         if (overlaps(found, box)) visit(found, { cell: { index, row } }, 0);

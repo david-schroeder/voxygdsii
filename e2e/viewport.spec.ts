@@ -1,10 +1,10 @@
-import { existsSync } from "node:fs";
-import { gzipSync } from "node:zlib";
-
+import { existsSync, readFileSync } from "node:fs";
+import { gunzipSync, gzipSync } from "node:zlib";
 import { expect, test, type Page } from "@playwright/test";
 
 import {
   cellStart,
+  cellEnd,
   END,
   gdsFile,
   label,
@@ -108,6 +108,13 @@ const statistics = (page: Page) => page.getByRole("complementary", { name: "Stat
 function fact(page: Page, name: string, part = statistics(page)) {
   const term = page.getByRole("term").filter({ hasText: new RegExp(`^${name}$`) });
   return part.locator("dl > div", { has: term }).getByRole("definition");
+}
+
+/** Clicks with a key held down, which selects a net or a cell. */
+async function select(page: Page, key: "Control" | "Alt", x = CENTER.x, y = CENTER.y) {
+  await page.keyboard.down(key);
+  await page.mouse.click(x, y);
+  await page.keyboard.up(key);
 }
 
 async function drag(page: Page, button: "left" | "right", dx: number, dy: number) {
@@ -373,12 +380,15 @@ test("tells what a clicked shape is, and highlights it until it is deselected", 
   await page.evaluate(async () => {
     window.savedFrame = await window.readFrame();
   });
-  const selected = page.getByRole("region", { name: "Selected shape" });
+  const selected = page.getByRole("region", { name: "Selection" });
   const known = (name: string) => fact(page, name, selected);
-  const hint = selected.getByText("Click a shape to see what it is.");
+  const hint = selected.getByText("click to select a shape with its net");
   await expect(hint).toBeVisible();
 
+  // Without a key, clicks don't select anything.
   await page.mouse.click(CENTER.x, CENTER.y);
+  await expect(hint).toBeVisible();
+  await select(page, "Control");
   await expect(known("Layer")).toHaveText("M5");
   await expect(known("Net")).toHaveText("clk");
   await expect(known("Size")).toHaveText("8 µm × 8 µm");
@@ -387,25 +397,30 @@ test("tells what a clicked shape is, and highlights it until it is deselected", 
   // The highlight is drawn although the image was finished before.
   await expect.poll(() => differenceFromSaved(page)).toBeGreaterThan(1);
 
+  await page.mouse.click(CENTER.x, CENTER.y);
+  await expect(known("Layer")).toHaveText("M5");
   await page.keyboard.press("Escape");
   await expect(hint).toBeVisible();
-  expect(await differenceFromSaved(page)).toBe(0);
-
+  await settle(page);
+  // The first image after loading can start with maps, so a few values can be off by one.
+  expect(await differenceFromSaved(page)).toBeLessThan(0.0001);
   // Without M5, the same place has M4. Hiding that as well leaves nothing to select.
   const layer = (name: string) => page.getByRole("checkbox", { name, exact: true });
   await layer("M5").uncheck();
-  await page.mouse.click(CENTER.x, CENTER.y);
+  await select(page, "Control");
   await expect(known("Net")).toHaveText("data[3]");
   await layer("M4").uncheck();
   await expect(hint).toBeVisible();
-  await page.mouse.click(CENTER.x, CENTER.y);
+  await select(page, "Control");
   await expect(hint).toBeVisible();
-
   // Moving the camera is not a click, and keeps what is selected.
   await page.getByRole("button", { name: "Show all" }).click();
   await drag(page, "left", 60, 0);
+  await page.keyboard.down("Control");
+  await drag(page, "left", 60, 0);
+  await page.keyboard.up("Control");
   await expect(hint).toBeVisible();
-  await page.mouse.click(CENTER.x, CENTER.y);
+  await select(page, "Control");
   await expect(known("Layer")).toHaveText("M5");
   await drag(page, "left", 60, 0);
   await expect(known("Layer")).toHaveText("M5");
@@ -432,15 +447,34 @@ test("highlights the whole net of a clicked shape", async ({ page }) => {
   await page.evaluate(async () => {
     window.savedFrame = await window.readFrame();
   });
-  const selected = page.getByRole("region", { name: "Selected shape" });
+  const selected = page.getByRole("region", { name: "Selection" });
 
-  await page.mouse.click(CENTER.x, CENTER.y);
+  // It is highlighted as soon as the key is pressed, and a click selects it.
+  await page.mouse.move(CENTER.x, CENTER.y);
+  await page.keyboard.down("Control");
+  await expect.poll(async () => (await compareWithSaved(page)).darker).toBeGreaterThan(5000);
+  await settle(page);
+  const pointedAt = await compareWithSaved(page);
+  await expect(fact(page, "Net", selected)).toHaveCount(0);
+  await page.mouse.move(CENTER.x + 290, CENTER.y + 194);
+  // The other plate is what was darker before.
+  await expect
+    .poll(async () => (await compareWithSaved(page)).same)
+    .toBeGreaterThan(pointedAt.darker * 0.8);
+  await page.mouse.move(CENTER.x, CENTER.y);
+  await page.keyboard.up("Control");
+  await expect.poll(async () => (await compareWithSaved(page)).darker).toBe(0);
+
+  await select(page, "Control");
   await expect(fact(page, "Net", selected)).toHaveText("clk");
   await settle(page);
   const { same, darker } = await compareWithSaved(page);
   // The plate on M4 stays as it is, and the other one gets darker.
   expect(same).toBeGreaterThan(5000);
   expect(darker).toBeGreaterThan(5000);
+  // Only the shape that was clicked looks different now.
+  expect(darker).toBeGreaterThan(pointedAt.darker * 0.95);
+  expect(same).toBeLessThan(pointedAt.same);
 
   // Without the layer of the other plate, there is only what is selected.
   const m4 = page.getByRole("checkbox", { name: "M4", exact: true });
@@ -453,6 +487,71 @@ test("highlights the whole net of a clicked shape", async ({ page }) => {
   await page.keyboard.press("Escape");
   await settle(page);
   // The first image after loading can start with maps, so a few values can be off by one.
+  expect(await differenceFromSaved(page)).toBeLessThan(0.0001);
+});
+
+test("finds standard cells below other shapes", async ({ page }) => {
+  await warmUpGpu(page);
+  await captureFrames(page);
+  await page.goto("/");
+  await expect(fact(page, "Standard cells")).toBeVisible();
+  // Rows of ASAP7's inverters, copied from the library, below a plate of M4.
+  const inverter = "INVx1_ASAP7_75t_R";
+  const library = gunzipSync(readFileSync("public/pdks/asap7/cells.gds.gz"));
+  const start = library.indexOf(Buffer.from(cellStart(inverter)));
+  const cell = library.subarray(start, library.indexOf(Buffer.from(cellEnd), start));
+  const cells = Array.from({ length: 240 }, (_, i) => {
+    const [x, row] = [(i % 20) * 648, Math.floor(i / 20)];
+    const isFlipped = row % 2 === 1;
+    const y = (row + (isFlipped ? 1 : 0)) * 1080;
+    return named(`u_${i}`, reference(inverter, x, y, { mirrored: isFlipped }));
+  });
+  const plate = named("clk", rect(40, -2000, -2000, 15_000, 15_000));
+  const top = gdsFile({ top: [...cells, plate] }, 0.25);
+  const end = gdsFile({}).length - END.length;
+  const buffer = Buffer.concat([top.slice(0, end), cell, top.slice(end)]);
+  await page.getByLabel("GDSII file").setInputFiles({ name: "cells.gds", mimeType: "", buffer });
+  await expect(fact(page, "Standard cells")).toHaveText("240");
+  await settle(page);
+  await page.evaluate(async () => {
+    window.savedFrame = await window.readFrame();
+  });
+  const selected = page.getByRole("region", { name: "Selection" });
+  const known = (name: string) => fact(page, name, selected);
+
+  // With Ctrl, that is the plate.
+  await select(page, "Control");
+  await expect(known("Net")).toHaveText("clk");
+  await expect(known("Layer")).toHaveText("M4");
+  await page.keyboard.press("Escape");
+  await settle(page);
+  expect(await differenceFromSaved(page)).toBeLessThan(0.0001);
+
+  await page.mouse.move(CENTER.x, CENTER.y);
+  await page.keyboard.down("Alt");
+  await expect.poll(async () => (await compareWithSaved(page)).darker).toBeGreaterThan(50_000);
+  await expect(known("Standard cell")).toHaveCount(0);
+  await page.mouse.down();
+  await page.mouse.up();
+  await expect(known("Standard cell")).toHaveText(inverter);
+  await expect(known("Size")).toHaveText("162 nm × 270 nm");
+  const name = await known("Instance").innerText();
+  expect(name).toMatch(/^u_\d+$/);
+
+  // The next cell is close, and pointing at it doesn't select it.
+  await page.mouse.move(CENTER.x + 60, CENTER.y);
+  await expect(known("Instance")).toHaveText(name);
+  await page.mouse.click(CENTER.x + 60, CENTER.y);
+  await expect(known("Instance")).not.toHaveText(name);
+  await page.keyboard.up("Alt");
+
+  // Without the shape that was clicked, the cell is still there.
+  const layer = await known("Layer").innerText();
+  await page.getByRole("checkbox", { name: layer, exact: true }).uncheck();
+  await expect(known("Standard cell")).toHaveText(inverter);
+  await page.getByRole("checkbox", { name: layer, exact: true }).check();
+  await page.keyboard.press("Escape");
+  await settle(page);
   expect(await differenceFromSaved(page)).toBeLessThan(0.0001);
 });
 
@@ -476,7 +575,7 @@ test("highlights a whole supply, which is too large to follow, near and far", as
   const buffer = Buffer.from(gdsFile({ plates }));
   await page.getByLabel("GDSII file").setInputFiles({ name: "supply.gds", mimeType: "", buffer });
   await expect(fact(page, "Shapes outside cells")).toHaveText("8,004");
-  const selected = page.getByRole("region", { name: "Selected shape" });
+  const selected = page.getByRole("region", { name: "Selection" });
   const m5 = page.getByRole("checkbox", { name: "M5", exact: true });
   const maps = statistics(page)
     .getByRole("row", { name: /^Distant views/ })
@@ -496,7 +595,7 @@ test("highlights a whole supply, which is too large to follow, near and far", as
     await page.evaluate(async () => {
       window.savedFrame = await window.readFrame();
     });
-    await page.mouse.click(CENTER.x, CENTER.y);
+    await select(page, "Control");
     await expect(fact(page, "Net", selected)).toHaveText("VDD");
     await expect(selected.getByRole("paragraph")).toHaveCount(0);
     await expect.poll(async () => (await compareWithSaved(page, 6)).darker).toBeGreaterThan(area);
@@ -505,7 +604,7 @@ test("highlights a whole supply, which is too large to follow, near and far", as
     expect(same).toBeGreaterThan(area);
 
     // The other supply is what was darker before.
-    await page.mouse.click(CENTER.x + other[0], CENTER.y + other[1]);
+    await select(page, "Control", CENTER.x + other[0], CENTER.y + other[1]);
     await expect(fact(page, "Net", selected)).toHaveText("VSS");
     await expect
       .poll(async () => (await compareWithSaved(page, 6)).same)
@@ -651,8 +750,8 @@ test("reads large files in several parts, with the names in them", async ({ page
   await expect(fact(page, "Shapes outside cells")).toHaveText("250,000");
   await settle(page);
   await expect.poll(() => statistics(page).getByText("Names", { exact: true }).count()).toBe(1);
-  await page.mouse.click(CENTER.x, CENTER.y);
-  const selected = page.getByRole("region", { name: "Selected shape" });
+  await select(page, "Control");
+  const selected = page.getByRole("region", { name: "Selection" });
   await expect(fact(page, "Net", selected)).toHaveText(/^net\d+$/);
 });
 

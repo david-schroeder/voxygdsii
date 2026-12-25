@@ -1,16 +1,18 @@
+import { targetOf, type Aim } from "./hover";
+
 /** How far the mouse can move during a click, in CSS pixels. Hands aren't steady. */
 const MOST_MOVEMENT = 4;
 
-/** Tells clicks from drags, which move the camera. */
+/** Finds clicks that select something. Dragging moves the camera, also with the same keys. */
 export class Clicks {
   /** Where the button was pressed. Null if this can't be a click any more. */
-  private start: { x: number; y: number } | null = null;
+  private start: Aim | null = null;
   private readonly listeners: ["pointerdown" | "pointermove" | "pointerup", typeof this.press][];
 
-  /** `onClick` gets the position from the upper left corner of the page. */
+  /** `onClick` gets what was highlighted when the button was pressed. */
   constructor(
     private readonly canvas: HTMLElement,
-    private readonly onClick: (x: number, y: number) => void,
+    private readonly onClick: (aim: Aim) => void,
   ) {
     this.listeners = [
       ["pointerdown", this.press],
@@ -24,9 +26,11 @@ export class Clicks {
     for (const [type, listener] of this.listeners) this.canvas.removeEventListener(type, listener);
   }
 
-  private readonly press = ({ button, isPrimary, clientX, clientY }: PointerEvent): void => {
+  private readonly press = (event: PointerEvent): void => {
+    const target = targetOf(event);
     // A second finger zooms.
-    this.start = button === 0 && isPrimary ? { x: clientX, y: clientY } : null;
+    const isClick = event.button === 0 && event.isPrimary && target;
+    this.start = isClick ? { x: event.clientX, y: event.clientY, target } : null;
   };
 
   private readonly move = ({ clientX, clientY }: PointerEvent): void => {
@@ -37,7 +41,7 @@ export class Clicks {
 
   private readonly release = (event: PointerEvent): void => {
     this.move(event);
-    if (this.start) this.onClick(event.clientX, event.clientY);
+    if (this.start) this.onClick(this.start);
     this.start = null;
   };
 }

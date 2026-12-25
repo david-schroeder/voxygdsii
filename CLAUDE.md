@@ -50,10 +50,11 @@ To launch the app and look at it, use the `run-viewer` skill.
   - `near-maps.ts` draws finer maps of what is near the camera, block by block, while it moves.
     `near-maps.wgsl.ts` has the shaders. `areas.wgsl.ts` has the part that both kinds of maps share.
   - `map-blocks.ts` cuts the finest maps of the whole layout into the same blocks, in the page's memory.
-  - `clicks.ts` tells clicks from drags. `shape-finder.ts` finds the shape that was clicked, and
-    `net-finder.ts` everything that is connected to it. `placed-shapes.ts` finds the shapes at a place
-    for both, with `tiled-shapes.ts` for what is outside the cells. `shape-names.ts` finds the names of
-    nets and instances. `store-for-test.ts` sorts layouts without a GPU, so that tests can use them.
+  - `hover.ts` tells what the mouse points at while Ctrl or Alt is held down, and `clicks.ts` tells
+    clicks from drags. `shape-finder.ts` finds the shape or standard cell there, and `net-finder.ts`
+    everything that is connected to it. `placed-shapes.ts` finds the shapes at a place for both, with
+    `tiled-shapes.ts` for what is outside the cells. `shape-names.ts` finds the names of nets and
+    instances. `store-for-test.ts` sorts layouts without a GPU, so that tests can use them.
   - `large-nets.ts` finds nets like those of power once, after a layout is shown, and numbers their
     shapes. `islands.ts` finds what is connected within the design or a macro, and `cell-nets.ts` within
     a standard cell. `net-maps.ts` draws maps of such a net when it is selected.
@@ -225,6 +226,13 @@ To launch the app and look at it, use the `run-viewer` skill.
   gets worse with every frame. What single rays have hit stays exact.
 - **Rays in moving images are in a random order** (`movingOffset`). With a fixed step between frames,
   rays can hit the same places again and again, because the camera also moves by the same step.
+- **Ctrl is for nets, and Alt for standard cells.** `Hover` finds what a click would select, and that is
+  highlighted like the selection, but without an outline. Clicks without a key don't select anything.
+- **Pointing at something has to be fast,** because it happens in every frame. `ShapeFinder.findOn` may
+  take a few ms at most. Names take longer in large designs, so they are `lazy`, and only looked up when
+  the panel shows them. Images only change if there is another net or cell (`isSameGroup`).
+- **Images wait for the GPU while the camera rests** (`isBehind`). Otherwise, more and more of them were
+  waiting, and what was highlighted came up to a second behind the mouse.
 - **Clicks search the page's memory, not the GPU.** That has all shapes, so it works from any distance,
   where the GPU only has maps. `ShapeFinder` has to find the same shapes as the shaders. To check that,
   compare it with what the rays of the second resting frame hit. The first one can use maps.
@@ -236,10 +244,10 @@ To launch the app and look at it, use the `run-viewer` skill.
   like all else, and moving images can use them. Their boxes come from the page's memory, so nets are
   sharp where rays only read maps. Hits have bits for what is part of the net, and for what of it is
   covered. All else gets darker by `Camera.others`, which is 1 without a net.
-- **Small nets are searched on each click**, and nothing is stored for them. Two layers touch if one starts
-  where the other ends in height. The search ends at transistors, because only metal and polysilicon
-  conduct. What is connected inside a standard cell is found once per kind of cell.
-- **Power isn't followed on a click.** It goes nearly everywhere. `findLargeNets` starts at the rails of
+- **Small nets are searched when the mouse gets to them**, and only the latest one is kept. Two layers
+  touch if one starts where the other ends in height. The search ends at transistors, because only metal
+  and polysilicon conduct. What is connected inside a standard cell is found once per kind of cell.
+- **Power isn't followed like that.** It goes nearly everywhere. `findLargeNets` starts at the rails of
   standard cells, and at names like VDD. It runs in short steps on the page's thread, because a worker
   would need a copy of all shapes. Until it is done, a net is power if it gets to a rail, so the lowest
   layers come first in `NetFinder`. To check either search, compare it with the names in a design from
@@ -251,6 +259,9 @@ To launch the app and look at it, use the `run-viewer` skill.
   net.
 - **Runs can have vias on several nets.** `splitRuns` takes them apart, so tiles can grow a bit.
   `TileCache` has spare room for that, and only copies tiles again if a net needs their numbers.
+- **Large nets come a moment later** (`LARGE_NET_DELAY`), because their maps take up to half a second, and
+  the mouse may just be passing over. Until then, there is only the shape. `Raytracer.netMaps` keeps the
+  maps of the latest two.
 - **From afar, a large net has maps and columns of its own**, next to those of all shapes, until it is
   deselected. Rays blend by both shares. Columns have four versions: with none, one or both of the rails
   in the net. Compare them with the real shapes like the others.

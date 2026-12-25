@@ -154,7 +154,8 @@ export function Viewer({ designs }: Props) {
             />
             <footer className={styles.bar}>
               <span>
-                Drag to orbit · Right-drag or arrow keys to pan · Scroll to zoom · Click to select
+                Drag to orbit · Right-drag or arrow keys to pan · Scroll to zoom · Ctrl+click to
+                select a net · Alt+click to select a cell
               </span>
               <button type="button" onClick={() => viewport.resetView()}>
                 Reset view

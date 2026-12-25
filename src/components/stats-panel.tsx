@@ -45,39 +45,44 @@ function Sections({ viewport, view }: { viewport: Viewport; view: View }) {
   );
 }
 
-/** What is known about the shape that was clicked. */
+/** What is known about the shape or the standard cell that was clicked. */
 function Selection({ viewport, view }: { viewport: Viewport; view: View }) {
   const shape = useSyncExternalStore(viewport.onSelection, viewport.getSelection);
   if (!shape) {
     return (
-      <section aria-label="Selected shape">
-        <h2>Selected shape</h2>
-        <p>Click a shape to see what it is.</p>
+      <section aria-label="Selection">
+        <h2>Selection</h2>
+        <p>
+          Hold <kbd>Ctrl</kbd> and click to select a shape with its net, or hold <kbd>Alt</kbd> for
+          a standard cell.
+        </p>
       </section>
     );
   }
-  const { cell, blocks, instance, net, layer: index } = shape;
+  const { cell, blocks, instance, net, wholeCell, layer: index } = shape;
   const layer = view.layout.library.tech.layers[index];
-  const { size, position } = placeOf(shape, view.layout);
+  const { size, position } = placeOf(wholeCell ? [wholeCell.space] : shape.boxes, view.layout);
   return (
-    <section className={styles.selection} aria-label="Selected shape">
+    <section className={styles.selection} aria-label="Selection">
       <h2>
-        Selected shape
+        {wholeCell ? "Selected cell" : "Selected shape"}
         <button type="button" onClick={() => viewport.select(null)}>
           Deselect
         </button>
       </h2>
       <dl>
-        <Fact name="Layer">
+        <Fact name="Layer" hint={wholeCell ? "Of the shape that was clicked" : undefined}>
           <span className={styles.swatch} style={{ background: layer.color }} />
           {layer.name}
         </Fact>
         <Fact name="Size" hint="Along x and along y">
           {size.map(formatExactLength).join(" × ")}
         </Fact>
-        <Fact name="Height" hint="Where the layer is, from the silicon">
-          {[layer.bottom, layer.bottom + layer.thickness].map(formatExactLength).join(" to ")}
-        </Fact>
+        {!wholeCell && (
+          <Fact name="Height" hint="Where the layer is, from the silicon">
+            {[layer.bottom, layer.bottom + layer.thickness].map(formatExactLength).join(" to ")}
+          </Fact>
+        )}
         <Fact name="Position" hint="Of the lower left corner in the file, along x and along y">
           {position.map(formatExactLength).join(", ")}
         </Fact>
@@ -105,8 +110,8 @@ function Selection({ viewport, view }: { viewport: Viewport; view: View }) {
   );
 }
 
-/** How large a shape is, and where its lower left corner is in the file. Both are in nm. */
-function placeOf({ boxes }: FoundShape, { origin, library }: Layout) {
+/** How large something is, and where its lower left corner is in the file. Both are in nm. */
+function placeOf(boxes: FoundShape["boxes"], { origin, library }: Layout) {
   const low = [0, 1].map((axis) => Math.min(...boxes.map((box) => box[axis])));
   const high = [2, 3].map((axis) => Math.max(...boxes.map((box) => box[axis])));
   return {

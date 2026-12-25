@@ -54,30 +54,36 @@ example](#example-design).
 The list on the left shows and hides layers. Point at a layer and choose _only_ to hide all others.
 Hidden layers stay hidden in other layouts of the same PDK, until you reload the page.
 
-### Selecting a shape
+### Selecting nets and cells
 
-Click a shape to highlight it. The panel on the right tells its layer, size and position in the file,
-and the standard cell or repeated block that it is in. If the file has names of nets and instances, as
-those from OpenROAD do, it shows them as well. Labels on metal count as names of nets.
-This also highlights the whole net: everything that is connected through metal, vias and standard cells,
-up to the transistors. All else gets darker, and the net shines through what covers it.
+Hold **Ctrl** and point at a shape to highlight its whole net: everything that is connected through metal,
+vias and standard cells, up to the transistors. All else gets darker, and the net shines through what
+covers it. A click selects the shape and its net, so that they stay highlighted. Everything on the same
+layer that is connected counts as one shape.
 
-Power nets are too large to be followed on a click. So the viewer searches them once after opening a
-file, starting at the power rails of standard cells and at names like VDD or VSS. That takes a second to
-some 20 seconds, while you can look around already. Afterwards, a click highlights the whole supply at
-once, but it doesn't shine through what covers it. Other nets with more than 20,000 shapes aren't
-followed, so only the shape itself is highlighted.
-Everything on the same layer that is connected counts as one shape.
+Hold **Alt** and point anywhere to highlight a standard cell. This looks through all metal and everything
+else that isn't part of a standard cell. A click selects the cell, with the shape in it that you see there.
+
+The panel on the right tells the layer, size and position in the file, and which standard cell or repeated
+block it is. If the file has names of nets and instances, as those from OpenROAD do, it shows them as well.
+Labels on metal count as names of nets.
+
+Power nets are too large to be followed right away. So the viewer searches them once after opening a file,
+starting at the power rails of standard cells and at names like VDD or VSS. That takes a second to some 20
+seconds, while you can look around already. Afterwards, the whole supply is highlighted a moment after the
+shape that you point at, but it doesn't shine through what covers it. Other nets with more than 20,000
+shapes aren't followed, so only the shape itself is highlighted.
 
 ### Controls
 
-| Input                    | Action                  |
-| ------------------------ | ----------------------- |
-| Drag                     | Orbit                   |
-| Right-drag or arrow keys | Pan                     |
-| Scroll                   | Zoom towards the cursor |
-| Click                    | Select a shape          |
-| Escape                   | Deselect                |
+| Input                    | Action                     |
+| ------------------------ | -------------------------- |
+| Drag                     | Orbit                      |
+| Right-drag or arrow keys | Pan                        |
+| Scroll                   | Zoom towards the cursor    |
+| Ctrl + click             | Select a shape and its net |
+| Alt + click              | Select a standard cell     |
+| Escape                   | Deselect                   |
 
 Arrow keys work once you have clicked the viewport. The panel on the right shows which GPU is in
 use, how fast it draws, and what takes memory. The viewer asks for the discrete GPU, but browsers

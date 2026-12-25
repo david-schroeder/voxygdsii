@@ -1,14 +1,15 @@
 import { NO_RAIL, touches, type CellNets } from "./cell-nets";
 import type { Box } from "./drawings";
 import type { LargeNets } from "./large-nets";
+import { lazy } from "./lazy";
 import type { Owner, PlacedShapes } from "./placed-shapes";
 import type { NameFinder } from "./shape-names";
 import { contains } from "./tiled-shapes";
 
 /** Everything that is connected to a shape. */
 export interface FoundNet {
-  /** What the file calls it. Null if it doesn't tell. */
-  name: string | null;
+  /** What the file calls it. Null if it doesn't tell. This is looked up on the first use. */
+  readonly name: string | null;
   /**
    * Nets that are too large aren't followed to their ends. Those of power have shapes nearly
    * everywhere. While `LargeNets` aren't known, they are "unknown". Later, they are "large" if they
@@ -152,24 +153,40 @@ export class NetFinder {
     };
     while (!isPower && number === 0 && count <= mostBoxes && follow());
     if (large && number > 0) {
-      const [name, cellCount] = [large.nameOf(number), large.cellCountOf(number)];
-      return { name, size: "large", number, boxes: new Map(), cellCount };
+      const cellCount = large.cellCountOf(number);
+      return withName(() => large.nameOf(number), {
+        ...{ size: "large", number, boxes: new Map(), cellCount },
+      });
     }
     const isLarge = isPower || count > mostBoxes;
     const size = !isLarge ? "whole" : large ? "too large" : "unknown";
-    let name = isTooLarge ? before.name : (this.names?.netOf(boxes) ?? null);
-    if (this.names && isPower) {
-      // The names are on the metal above the cells, so go up from here.
-      for (const more of MORE_OF_POWER) {
-        if (name !== null) break;
-        for (const end = count + more; count <= end && follow(););
-        name = this.names.netOf(boxes);
+    const { names } = this;
+    const findName = () => {
+      let name = isTooLarge ? before.name : (names?.netOf(boxes) ?? null);
+      if (names && isPower) {
+        // The names are on the metal above the cells, so go up from here.
+        for (const more of MORE_OF_POWER) {
+          if (name !== null) break;
+          for (const end = count + more; count <= end && follow(););
+          name = names.netOf(boxes);
+        }
       }
-    }
-    return { name, size, number, boxes, cellCount: cells.size };
+      return name;
+    };
+    return withName(findName, { size, number, boxes, cellCount: cells.size });
   }
 }
 
+/** Looking up names can take longer than the search, and nobody needs them while the mouse moves. */
+function withName(findName: () => string | null, net: Omit<FoundNet, "name">): FoundNet {
+  const name = lazy(findName);
+  return {
+    ...net,
+    get name() {
+      return name();
+    },
+  };
+}
 function countBoxes({ boxes }: FoundNet): number {
   return [...boxes.values()].reduce((sum, own) => sum + own.length, 0);
 }

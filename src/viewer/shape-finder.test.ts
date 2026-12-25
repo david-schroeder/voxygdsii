@@ -11,7 +11,8 @@ import { PDKS } from "@/pdk";
 import { rectsOn } from "./cell-library";
 import { readDesign } from "./design";
 import { turnBox, type Box } from "./drawings";
-import { ShapeFinder, type SightLine } from "./shape-finder";
+import type { Target } from "./hover";
+import { groupOf, isSameGroup, ShapeFinder, type SightLine } from "./shape-finder";
 import { storeForTest } from "./store-for-test";
 
 const [{ tech, cells }] = PDKS;
@@ -309,12 +310,12 @@ describe("names", () => {
   };
   const { finder, layout } = finderOf(load(chip));
   const hide = (...names: string[]) => new Set(names.map(layerOf));
-  const at = (x: number, y: number, hidden = show) =>
+  const at = (x: number, y: number, hidden = show, target?: Target) =>
     finder.findOn(
       { origin: [x - layout.origin[0], y - layout.origin[1], 9000], direction: [0, 0, -1] },
       hidden,
+      target,
     );
-
   test("come with those of the cells around them", () => {
     expect(at(1000, 180)).toMatchObject({ net: { name: "left/a" }, cell: null, instance: null });
     expect(at(1000, 324)).toMatchObject({ net: { name: "left/b" } });
@@ -335,6 +336,48 @@ describe("names", () => {
     const bent = at(6450, 800)!;
     expect(bent).toMatchObject({ layer: layerOf("M3"), net: { name: "left/bent" } });
     expect(bent.boxes).toHaveLength(2);
+  });
+
+  test("are those of cells below other shapes, if cells are asked for", () => {
+    const [x, y] = [50_000 * 216, 2 * 1080];
+    expect(at(136, 180)!.cell).toBeNull();
+    for (const [place, instance, corner] of [
+      [[136, 180], "left/u_a", [0, 0]],
+      [[x + 1296 + 324, y - 1620], "right/u_b", [x + 1296, y - 2160]],
+    ] as const) {
+      const found = at(place[0], place[1], show, "cell")!;
+      expect(found).toMatchObject({ cell: INVERTER, instance, net: null });
+      const [left, bottom] = [0, 1].map((axis) => corner[axis] - layout.origin[axis]);
+      const { space, boxes } = found.wholeCell!;
+      expect(space).toEqual([left, bottom, left + 648, bottom + 1080]);
+      // All of its layers, also those that weren't hit.
+      const { boxCount, layers } = layout.library.cells.get(INVERTER)!;
+      expect([...boxes.values()].flat()).toHaveLength(boxCount);
+      expect(new Set(boxes.keys())).toEqual(layers);
+      expect(boxes.get(found.layer)).toContainEqual(found.boxes[0]);
+      expect(groupOf(found)).toBe(boxes);
+    }
+    // Hidden layers are never hit, and there are no cells everywhere.
+    const gate = at(136, 180, hide("M1", "V0", "LISD", "LIG"), "cell")!;
+    expect(["M1", "V0", "LISD", "LIG"].map(layerOf)).not.toContain(gate.layer);
+    expect(at(200, 3000, show, "cell")).toBeNull();
+  });
+
+  test("tells what is highlighted together", () => {
+    const [a, b] = [at(1000, 180)!, at(1000, 324)!];
+    expect(isSameGroup(a, at(3000, 180)!)).toBe(false);
+    expect(isSameGroup(at(1000, 180)!, at(3000, 180)!)).toBe(true);
+    expect(isSameGroup(a, b)).toBe(false);
+    // The via and the metal above it are on the same net.
+    const wire = at(136, 1000, hide("M7"))!;
+    expect(wire.layer).toBe(layerOf("M3"));
+    expect(isSameGroup(wire, at(3000, 180)!)).toBe(true);
+    expect(groupOf(wire).size).toBeGreaterThan(2);
+
+    const cell = at(136, 180, show, "cell")!;
+    expect(isSameGroup(cell, at(500, 700, show, "cell")!)).toBe(true);
+    expect(isSameGroup(cell, at(648 + 324, 700, show, "cell")!)).toBe(false);
+    expect(isSameGroup(cell, at(136, 700, hide("M2", "M3"))!)).toBe(false);
   });
 
   test("are missing for cells that only fill gaps, and in files without names", () => {

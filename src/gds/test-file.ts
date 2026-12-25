@@ -37,6 +37,7 @@ export const END_OF_ELEMENT = record(0x1100);
 export const END = record(0x0400);
 
 export const xy = (...points: Points) => record(0x1003, ...integers(...points));
+export const cellEnd = record(0x0700);
 export const cellStart = (name: string) => record(0x0606, ...text(name));
 export const nameOf = (name: string) => record(0x1206, ...text(name));
 
