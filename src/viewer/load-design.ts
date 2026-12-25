@@ -10,6 +10,8 @@ export interface LoadedDesign {
   stored: StoredLayout;
   /** How long it took to read the file and sort what is in it, in ms. */
   readTime: number;
+  /** Ends once `Layout.names` is complete. That isn't needed to draw it. */
+  named: Promise<void>;
 }
 
 /** Reads designs in the background, and lets the GPU sort them at the same time. */
@@ -39,8 +41,14 @@ export class DesignLoader {
     const start = performance.now();
     const post = (request: DesignRequest) => worker.postMessage(request);
     let sorter: DesignSorter | null = null;
-    const loaded = new Promise<LoadedDesign>((resolve, reject) => {
+    let stored: StoredLayout | null = null;
+    const { promise: named, ...naming } = Promise.withResolvers<void>();
+    const loaded = new Promise<LoadedDesign>((resolve, fail) => {
       let pdk = pdks[0];
+      const reject = (error: unknown) => {
+        fail(error);
+        naming.reject(error);
+      };
       const handle = async (reply: DesignReply) => {
         if (reply.kind === "error") throw new Error(reply.error);
         if (reply.kind === "plan") {
@@ -49,9 +57,13 @@ export class DesignLoader {
         } else if (reply.kind === "batch") {
           await sorter!.add(reply.batch, reply.macro);
           post({ kind: "taken", batch: reply.number });
+        } else if (reply.kind === "layout") {
+          stored = await sorter!.finish(reply.layout);
+          resolve({ pdk, stored, readTime: performance.now() - start, named });
         } else {
-          const stored = await sorter!.finish(reply.layout);
-          resolve({ pdk, stored, readTime: performance.now() - start });
+          await loaded;
+          stored!.layout.names = reply.names;
+          naming.resolve();
         }
       };
       worker.onmessage = ({ data }: MessageEvent<DesignReply>) => {
@@ -62,7 +74,8 @@ export class DesignLoader {
       post({ kind: "read", name, source, techs: pdks.map(({ tech }) => tech) });
     });
     loaded.catch(() => sorter?.free());
-    return loaded.finally(() => worker.terminate());
+    named.catch(() => {}).finally(() => worker.terminate());
+    return loaded;
   }
 }
 

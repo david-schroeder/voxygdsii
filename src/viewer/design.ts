@@ -25,7 +25,7 @@ import {
   type Macro,
 } from "./macros";
 import { MaskFinder, ShapeMap } from "./masks";
-import { collectNames } from "./shape-names";
+import { collectNames, type LayoutNames } from "./shape-names";
 import {
   chooseBinBits,
   cutJob,
@@ -56,6 +56,8 @@ export interface SortedDesign {
   macros: SortedMacro[];
   /** Makes a layout of the packed layers, which have to be in the same order as the jobs. */
   finish: (layers: PackedLayer[], inMacros: PackedLayer[][]) => Layout;
+  /** What the file calls nets and instances. Null if it doesn't. */
+  names: (() => LayoutNames) | null;
 }
 
 /** A macro that is sorted by layer. Positions in its jobs count from its corner. */
@@ -86,7 +88,7 @@ export function readDesign(
   gds: GdsFile,
   tech: Tech,
 ): { layout: Layout; batches: Batches; inMacros: Batches[] } {
-  const { jobs, macros, finish } = sortDesign(gds, tech);
+  const { jobs, macros, finish, names } = sortDesign(gds, tech);
   const packAll = (jobs: LayerJob[]) => {
     const batches: Batches = new Map();
     const layers = jobs.map((job) => {
@@ -107,13 +109,12 @@ export function readDesign(
   };
   const inMacros = macros.map(({ jobs }) => packAll(jobs));
   const { batches, layers } = packAll(jobs);
-  return {
-    layout: finish(
-      layers,
-      inMacros.map(({ layers }) => layers),
-    ),
-    ...{ batches, inMacros: inMacros.map(({ batches }) => batches) },
-  };
+  const layout = finish(
+    layers,
+    inMacros.map(({ layers }) => layers),
+  );
+  layout.names = names?.() ?? null;
+  return { layout, batches, inMacros: inMacros.map(({ batches }) => batches) };
 }
 
 /** The first part of `readDesign`. Packing the layers takes the most time. */
@@ -166,10 +167,10 @@ export function sortDesign(gds: GdsFile, tech: Tech): SortedDesign {
   chooseBins([...jobs, ...used.flatMap(({ jobs }) => jobs)]);
 
   builder.origin = [origin.x, origin.y];
-  builder.names = collectNames(
+  const collected = collectNames(
     gds,
     [design, ...used].flatMap((block) => {
-      const named = block.loose.filter(({ cell }) => cell?.names);
+      const named = block.loose.filter(({ cell }) => cell?.names.length);
       return "placed" in block ? placeInside(named, block.placed) : named;
     }),
     origin,
@@ -219,7 +220,7 @@ export function sortDesign(gds: GdsFile, tech: Tech): SortedDesign {
     return builder.finish(described, finished);
   };
   return {
-    ...{ jobs, finish },
+    ...{ jobs, finish, names: collected },
     macros: used.map(({ name, corner, extent, copies, jobs }) => ({
       ...{ name, corner, extent, copies, jobs },
     })),

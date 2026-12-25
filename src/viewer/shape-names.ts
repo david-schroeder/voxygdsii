@@ -2,11 +2,10 @@ import {
   LAYER_TAG_BITS,
   layerKey,
   packReference,
-  unpackReference,
   type GdsFile,
   type Orientation,
 } from "@/gds/parse";
-import type { RecordList } from "@/gds/record-list";
+import { NameJoiner } from "@/gds/join-names";
 import { textAt, type Texts } from "@/gds/text-table";
 import { turn, turnBack, type PlacedCell } from "@/gds/walk";
 import { tracksOf, type Tech } from "@/pdk/tech";
@@ -19,7 +18,7 @@ import { boxInCopy, boxOfCopy, COPY_NUMBERS, packOrientation, unpackOrientation 
 export interface LayoutNames {
   /** All cells that have names in them. */
   cells: NamedCell[];
-  /** The layers of the shapes, as in `GdsFile.namedLayers`. */
+  /** The layers of the shapes, as made by `layerKey`. */
   layers: number[];
   /** The names of all cells that are placed, as in `GdsFile.names`. */
   placed: string[];
@@ -66,6 +65,9 @@ const STRETCH_BITS = 15;
 /**
  * Collects the names in some cells, given all of their places. `origin` is the corner of the first
  * site. Only keeps the names of standard cells, of macros, and of cells that have names in them.
+ *
+ * That takes a while if there are millions, and nobody needs them to draw a layout. So this only copies
+ * the places, and returns a function that does the rest. Returns null if there are no names.
  */
 export function collectNames(
   gds: GdsFile,
@@ -73,21 +75,17 @@ export function collectNames(
   origin: { x: number; y: number },
   tech: Tech,
   isKept: (name: string) => boolean,
-): LayoutNames | null {
+): (() => LayoutNames) | null {
   const groups = Map.groupBy(placed, ({ name }) => name);
   for (const [name, places] of groups) {
     const count = places.reduce((sum, { count }) => sum + count, 0);
     const isKnown = count <= MOST_COPIES || isKept(name);
-    if (!gds.cells.get(name)?.names || !isKnown) groups.delete(name);
+    if (!gds.cells.get(name)?.names.length || !isKnown) groups.delete(name);
   }
   if (groups.size === 0) return null;
   const isListed = gds.names.map((name) => isKept(name) || groups.has(name));
-  const isUpright = layersFor(gds.namedLayers, tech).map((index) => {
-    const layer = tech.layers[index];
-    return layer && !!layer.tracks && tracksOf(tech, layer)?.direction === "vertical";
-  });
-  const cells = [...groups].map(([name, places]): NamedCell => {
-    const { shapes, cells } = gds.cells.get(name)!.names!;
+  const named = [...groups].map(([name, places]) => {
+    const { names } = gds.cells.get(name)!;
     const copies = places.flatMap(({ places, ...orientation }) =>
       places.flatMap((list) =>
         Array.from({ length: list.length / 2 }, (_, i) => [
@@ -96,16 +94,24 @@ export function collectNames(
         ]),
       ),
     );
-    const points = neededOf(shapes, gds.texts.count, isUpright);
-    return {
-      ...{ name, shapes: points, extent: extentOf(points) },
-      cells: cellsIn(cells, isListed),
-      copies: Int32Array.from(copies.flat()),
-    };
+    return { name, names, copies: Int32Array.from(copies.flat()) };
   });
-  return { cells, layers: gds.namedLayers, placed: gds.names, texts: gds.texts.texts };
+  const { parts, names: kinds } = gds;
+  return () => {
+    const joiner = new NameJoiner(parts, kinds);
+    const isUpright = layersFor(joiner.layers, tech).map((index) => {
+      const layer = tech.layers[index];
+      return layer && !!layer.tracks && tracksOf(tech, layer)?.direction === "vertical";
+    });
+    const cells = named.map(({ name, names, copies }): NamedCell => {
+      const all = joiner.shapesOf(names);
+      const shapes = neededOf(all, joiner.textCount, isUpright);
+      const cells = joiner.cellsOf(names, isListed);
+      return { name, shapes, cells, extent: extentOf(shapes), copies };
+    });
+    return { cells, layers: joiner.layers, placed: kinds, texts: joiner.texts };
+  };
 }
-
 /**
  * The indices of layers, given by their keys, or -1 for those that aren't drawn. Labels often have a
  * datatype of their own, so all others with the number of a layer that conducts belong to it.
@@ -124,26 +130,15 @@ function layersFor(keys: number[], { layers }: Tech): number[] {
   });
 }
 
-function numbersOf(list: RecordList): Int32Array<ArrayBuffer> {
-  const numbers = new Int32Array(list.length);
-  let next = 0;
-  for (const chunk of list.chunks()) {
-    numbers.set(chunk, next);
-    next += chunk.length;
-  }
-  return numbers;
-}
-
 /**
- * Leaves out the shapes that aren't needed to find the names of nets. `isUpright` tells for each layer
- * whether its wires run along y, or undefined if it isn't drawn.
+ * Leaves out the shapes that aren't needed to find the names of nets, and writes over them. `isUpright`
+ * tells for each layer whether its wires run along y, or undefined if it isn't drawn.
  */
 function neededOf(
-  shapes: RecordList,
+  all: Int32Array<ArrayBuffer>,
   nameCount: number,
   isUpright: (boolean | undefined)[],
 ): Int32Array<ArrayBuffer> {
-  const all = numbersOf(shapes);
   const mask = 2 ** LAYER_TAG_BITS - 1;
   const layerAt = (i: number) => (all[i] & mask) | ((all[i + 1] & mask) << LAYER_TAG_BITS);
   const counts = new Uint32Array(nameCount);
@@ -170,18 +165,6 @@ function neededOf(
     }
     all.copyWithin(next, i, i + 3);
     next += 3;
-  }
-  return all.slice(0, next);
-}
-
-/** The cells that are listed, given for each name whether it is. */
-function cellsIn(cells: RecordList, isListed: boolean[]): Int32Array<ArrayBuffer> {
-  const all = numbersOf(cells);
-  let next = 0;
-  for (let i = 0; i < all.length; i += 4) {
-    if (!isListed[unpackReference(all[i]).name]) continue;
-    all.copyWithin(next, i, i + 4);
-    next += 4;
   }
   return all.slice(0, next);
 }

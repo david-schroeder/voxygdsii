@@ -13,6 +13,7 @@ import { loadCellLibrary } from "./load-library";
 import { pageMemoryInUse, pageMemoryOf, type GpuMemory, type PageMemory } from "./memory";
 import { Raytracer } from "./raytracer";
 import { OLD_FRAMES } from "./raytracer.wgsl";
+import { nameBuffers } from "./shape-names";
 import { ShapeFinder, type FoundShape, type Point, type SightLine } from "./shape-finder";
 import { SmoothZoom } from "./smooth-zoom";
 import type { StoredLayout, StoredTiles } from "./stored-layout";
@@ -81,6 +82,8 @@ export interface Stats {
   imageBytes: number;
   /** All memory that the page uses, in bytes. Null if the browser doesn't tell. */
   pageBytes: number | null;
+  /** What the names of nets and instances take of it. They come after the first image. */
+  nameBytes: number;
 }
 
 /**
@@ -114,6 +117,8 @@ export class Viewport {
   private readonly listeners = new Set<() => void>();
   private stats: Stats;
   private statsTime = 0;
+  /** What its names take in memory. */
+  private nameBytes = 0;
   /** Finds the shapes of the layout that is shown. */
   private finder: ShapeFinder | null = null;
   /** The shape that was clicked last. */
@@ -218,7 +223,7 @@ export class Viewport {
     });
     if (!loaded) return null;
     if (isOutdated()) return null;
-    const { pdk, stored, readTime } = loaded;
+    const { pdk, stored, readTime, named } = loaded;
     const { layout, sortTime } = stored;
     const hidden = this.hiddenLayers.get(pdk) ?? new Set();
     this.select(null);
@@ -227,7 +232,8 @@ export class Viewport {
     if (isOutdated()) return null;
     this.pdk = pdk;
     this.finder = new ShapeFinder(stored);
-    void this.findLargeNets(this.finder);
+    this.nameBytes = 0;
+    void this.findNets(this.finder, named);
     // Every file brings its own cells, so don't let them pile up.
     if (this.fileLibrary && this.fileLibrary !== layout.library) {
       this.raytracer.forget(this.fileLibrary);
@@ -266,7 +272,8 @@ export class Viewport {
       content.kind === "cell"
         ? singleCell(library, content.name)
         : randomRows(library, RANDOM_ROWS, RANDOM_CELLS_PER_ROW);
-    return { pdk, stored: await this.raytracer.storeCells(layout), readTime: null };
+    const stored = await this.raytracer.storeCells(layout);
+    return { pdk, stored, readTime: null, named: Promise.resolve() };
   }
 
   /**
@@ -346,6 +353,25 @@ export class Viewport {
     return distance;
   }
 
+  /** Finds out what nets there are and what they are called. `named` ends once all names are there. */
+  private async findNets(finder: ShapeFinder, named: Promise<void>): Promise<void> {
+    const isOutdated = () => this.stopped || this.finder !== finder;
+    try {
+      await named;
+    } catch (error) {
+      if (!isOutdated()) console.error("The names of nets and instances are missing.", error);
+    }
+    if (isOutdated()) return;
+    const { names } = finder.layout;
+    if (names) {
+      this.nameBytes = nameBuffers(names).reduce((sum, { byteLength }) => sum + byteLength, 0);
+      this.updateStats();
+      finder.takeNames();
+      if (this.selection) this.select(finder.update(this.selection, "names"));
+    }
+    await this.findLargeNets(finder);
+  }
+
   /**
    * Finds large nets step by step, so that the page stays responsive. It starts when there is an image.
    * Until it is done, these nets can't be highlighted.
@@ -366,7 +392,7 @@ export class Viewport {
         if (!done) continue;
         this.raytracer.takeNets(value);
         // Now there can be more to tell and to highlight.
-        if (this.selection) this.select(finder.update(this.selection));
+        if (this.selection) this.select(finder.update(this.selection, "nets"));
         return;
       }
     }
@@ -489,6 +515,7 @@ export class Viewport {
       ...{ frameRate: history.rate, frames: history.frames, frameTime: history.average },
       ...{ gpuMemory: raytracer.memory, imageBytes: raytracer.imageBytes },
       pageBytes: pageMemoryInUse(),
+      nameBytes: this.nameBytes,
     };
   }
 

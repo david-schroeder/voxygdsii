@@ -12,7 +12,17 @@ export class RecordList {
   /** Where to write the record that `reserve` made room for. */
   current = new Int32Array(0);
   private used = 0;
-  private readonly full: Int32Array[] = [];
+  private full: Int32Array<ArrayBuffer>[] = [];
+
+  /** Makes a list of what `trimmed` returned. It takes over the memory. */
+  static from(chunks: Int32Array<ArrayBuffer>[]): RecordList {
+    const list = new RecordList();
+    list.full = chunks.slice(0, -1);
+    list.current = chunks.at(-1) ?? list.current;
+    list.used = list.current.length;
+    list.length = chunks.reduce((sum, { length }) => sum + length, 0);
+    return list;
+  }
 
   /** Adds a record. Where every nanosecond counts, use `reserve` instead. */
   append(record: ArrayLike<number>): void {
@@ -21,6 +31,23 @@ export class RecordList {
     this.current.set(record, start);
   }
 
+  /**
+   * Adds all records of another list, and takes over the memory of its long chunks. Short ones are
+   * copied, because going through many of them takes longer.
+   */
+  appendList(other: RecordList): void {
+    for (const chunk of other.chunks()) {
+      if (chunk.length < CHUNK_LENGTH / 2) {
+        this.append(chunk);
+        continue;
+      }
+      if (this.used > 0) this.full.push(this.current.subarray(0, this.used));
+      this.current = new Int32Array(0);
+      this.used = 0;
+      this.full.push(chunk);
+      this.length += chunk.length;
+    }
+  }
   /** Makes room for a record in `current`, and returns where it starts. */
   reserve(size: number): number {
     if (this.used + size > this.current.length) this.grow(size);
@@ -31,9 +58,16 @@ export class RecordList {
   }
 
   /** The numbers in parts, each with whole records. */
-  *chunks(): Generator<Int32Array> {
+  *chunks(): Generator<Int32Array<ArrayBuffer>> {
     yield* this.full;
     if (this.used > 0) yield this.current.subarray(0, this.used);
+  }
+
+  /** The numbers in parts, each with memory of its own that has nothing else in it. */
+  trimmed(): Int32Array<ArrayBuffer>[] {
+    return [...this.chunks()].map((chunk) =>
+      chunk.length * chunk.BYTES_PER_ELEMENT === chunk.buffer.byteLength ? chunk : chunk.slice(),
+    );
   }
 
   private grow(size: number): void {

@@ -27,6 +27,29 @@ test("keeps records of any size whole and in order", () => {
   expect([record, length]).toEqual([40_000, expected]);
 });
 
+test("adds other lists in order, and copies the short ones", () => {
+  const numbersIn = (list: RecordList) => [...list.chunks()].flatMap((chunk) => [...chunk]);
+  const listOf = (first: number, count: number) => {
+    const list = new RecordList();
+    for (let i = first; i < first + count; i++) list.append([i, i * 2]);
+    return list;
+  };
+  const list = new RecordList();
+  const expected: number[] = [];
+  for (const count of [3, 0, 5, 20_000, 1, 60_000, 2, 2]) {
+    const first = expected.length / 2;
+    const other = RecordList.from(listOf(first, count).trimmed());
+    expect(other).toHaveLength(count * 2);
+    list.appendList(other);
+    for (let i = first; i < first + count; i++) expected.push(i, i * 2);
+  }
+  list.append([7, 8]);
+  expect(list).toHaveLength(expected.length + 2);
+  expect(numbersIn(list)).toEqual([...expected, 7, 8]);
+  // 3 and 5 records, 20,000, 1 record, 60,000 in three chunks, and the rest.
+  expect([...list.chunks()].length).toBeLessThanOrEqual(7);
+});
+
 test("adds records that need more room than there is", () => {
   const list = new RecordList();
   for (let i = 0; i < 20; i++) list.append([i, i, i]);

@@ -3,7 +3,7 @@ import { gzipSync } from "node:zlib";
 
 import { expect, test, type Page } from "@playwright/test";
 
-import { gdsFile, label, named, rect, reference } from "../src/gds/test-file";
+import { cellStart, END, gdsFile, label, named, rect, reference } from "../src/gds/test-file";
 import { captureFrames, warmUpGpu } from "./gpu";
 
 declare global {
@@ -523,6 +523,36 @@ test("opens designs with millions of shapes, which several workers read", async 
   await page.getByLabel("GDSII file").setInputFiles({ name: "vias.gds", mimeType: "", buffer });
   await expect(fact(page, "Shapes outside cells")).toHaveText("5,600,000");
   expect((await settledCell(page)).area).toBeGreaterThan(10_000);
+});
+
+test("reads large files in several parts, with the names in them", async ({ page }) => {
+  await warmUpGpu(page);
+  await captureFrames(page);
+  await page.goto("/");
+  await expect(fact(page, "Standard cells")).toBeVisible();
+  // Plates of M9, with 250 of them in each of 1000 cells. All have the same bytes, apart from their name.
+  const plates = Array.from({ length: 250 }, (_, i) =>
+    named(`net${i}`, rect(90, i * 400, 0, i * 400 + 380, 9900)),
+  );
+  const content = Buffer.from(plates.flat());
+  const cells = Array.from({ length: 1000 }, (_, i) => [
+    Buffer.from(cellStart(`part${i}`)),
+    content,
+  ]);
+  const places = cells.map((_, i) =>
+    reference(`part${i}`, (i % 25) * 100_000, Math.floor(i / 25) * 10_000),
+  );
+  const whole = gdsFile({ top: places });
+  const start = gdsFile({}).length - END.length;
+  const buffer = Buffer.concat([whole.slice(0, start), ...cells.flat(), whole.slice(start)]);
+  expect(buffer.length).toBeGreaterThan(17e6);
+  await page.getByLabel("GDSII file").setInputFiles({ name: "flat.gds", mimeType: "", buffer });
+  await expect(fact(page, "Shapes outside cells")).toHaveText("250,000");
+  await settle(page);
+  await expect.poll(() => statistics(page).getByText("Names", { exact: true }).count()).toBe(1);
+  await page.mouse.click(CENTER.x, CENTER.y);
+  const selected = page.getByRole("region", { name: "Selected shape" });
+  await expect(fact(page, "Net", selected)).toHaveText(/^net\d+$/);
 });
 
 for (const isNested of [false, true]) {

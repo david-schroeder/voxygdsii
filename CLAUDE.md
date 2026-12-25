@@ -65,7 +65,9 @@ To launch the app and look at it, use the `run-viewer` skill.
   - `gpu-timer.ts` measures how long each pass takes, `frame-history.ts` remembers it for the latest
     frames, and `memory.ts` describes what takes memory.
 - `src/gds/`: reading GDSII files.
-  - `load.ts` streams a file through `parse.ts`, which keeps it as plain numbers in `record-list.ts`.
+  - `load.ts` streams a file. `split.ts` cuts it into parts, which end with an element, and several
+    `part.worker.ts` read them with `parse.ts`. That keeps them as plain numbers in `record-list.ts`.
+  - `join-names.ts` gives the names in all parts the same numbers.
   - `text-table.ts` keeps texts that come many times, like the names of nets, as bytes.
   - `walk.ts` finds all places of nested cells, and `rects.ts` splits polygons into rectangles.
     `clip.ts` does boolean operations on millions of rectangles.
@@ -269,6 +271,10 @@ To launch the app and look at it, use the `run-viewer` skill.
   takes them in pieces, and shapes and places of cells go into `RecordList`s, 16 and 8 bytes each.
 - **Flat designs are the hard case.** Their top cell has nearly all shapes. Nested copies of a small
   cell hide problems with memory and speed, so measure with flat ones.
+- **Parts have their own numbers** for names, layers of names and cells that are placed. `joinParts`
+  replaces those of cells. A part can start in the middle of a cell, and belongs to the last one before it.
+- **Names come after the first image.** Nobody needs them to draw a layout, and joining millions takes a
+  while. So `Layout.names` is null at first, and the search for large nets waits for them.
 - **Reserve before writing.** `RecordList.reserve` can replace `current`, so get `current` afterwards.
 - **Standard cells come first,** and then one job per layer, because cells hide some of the shapes.
 - **Workers only get what they need.** `cutJob` copies the shapes and places near a part of a layer,

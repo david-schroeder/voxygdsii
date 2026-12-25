@@ -45,7 +45,7 @@ export interface Layout {
   /** How many more there are that nobody can see, because cells have metal all around them. */
   hiddenCount: number;
   skipped: Skipped;
-  /** What the file calls nets and instances. Null if it doesn't. */
+  /** What the file calls nets and instances. They come later. Null until then, or if it has none. */
   names: LayoutNames | null;
 }
 
@@ -80,7 +80,6 @@ export function unpackCell(bits: number) {
 export class LayoutBuilder {
   /** As in `Layout`. */
   origin: Layout["origin"] = [0, 0];
-  names: LayoutNames | null = null;
   readonly skipped: Skipped = {
     ...{ cells: 0, shapes: new Map(), other: 0, missing: new Map(), tops: 0 },
   };
@@ -146,7 +145,7 @@ export class LayoutBuilder {
     const top = Math.max(...used.map(({ max }) => max[2]));
     const above = loose.map(({ layer }) => layers[layer]);
     return {
-      ...{ library, origin: this.origin, names: this.names },
+      ...{ library, origin: this.origin, names: null },
       cellCount: this.cells.length / 2,
       boxCount: this.boxCount,
       rowCount: this.rowCount,

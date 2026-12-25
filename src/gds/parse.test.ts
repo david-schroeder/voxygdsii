@@ -1,7 +1,8 @@
 import { describe, expect, test } from "vitest";
 
-import { GdsParser, layerKey, parseGds, unpackReference, type GdsCell } from "./parse";
+import { GdsParser, joinParts, layerKey, parseGds, unpackReference, type GdsCell } from "./parse";
 import type { RecordList } from "./record-list";
+import { textAt } from "./text-table";
 import {
   bytesOf,
   cellStart,
@@ -158,7 +159,7 @@ test("reads files in pieces of any size", () => {
       parser.push(piece);
       piece.fill(0xff);
     }
-    const { nmPerUnit, cells, names } = parser.finish();
+    const { nmPerUnit, cells, names } = joinParts([parser.finish()]);
     expect({ nmPerUnit, names }).toEqual({ nmPerUnit: whole.nmPerUnit, names: whole.names });
     expect([...cells.keys()]).toEqual(["INV", "top"]);
     for (const [name, cell] of cells) {
@@ -203,10 +204,13 @@ test("keeps the names that OpenROAD gives to nets and instances", () => {
       none: [rect(20, 0, 0, 1, 1)],
     }),
   );
-  expect(gds.namedLayers).toEqual([layerKey(30, 0), layerKey(20, 0)]);
+  const [{ layers, texts, placed }] = gds.parts;
+  expect(layers).toEqual([layerKey(30, 0), layerKey(20, 0)]);
   const shapesIn = (cell: string) =>
-    numbersIn(gds.cells.get(cell)!.names!.shapes).map((v, i) => (i % 3 < 2 ? v : gds.texts.get(v)));
-  const { cells } = gds.cells.get("top")!.names!;
+    numbersIn(gds.cells.get(cell)!.names[0].shapes).map((v, i) =>
+      i % 3 < 2 ? v : textAt(texts, v),
+    );
+  const [{ cells }] = gds.cells.get("top")!.names;
   expect(shapesIn("top")).toEqual([
     ...[1 << 4, 5 << 4, "clk"],
     ...[(5 << 4) | 1, 0, "clk"],
@@ -214,23 +218,24 @@ test("keeps the names that OpenROAD gives to nets and instances", () => {
   ]);
   const [bits, x, y, name] = numbersIn(cells);
   expect(cells).toHaveLength(4);
-  expect([x, y, gds.texts.get(name)]).toEqual([7, -8, "u_1"]);
+  expect([x, y, textAt(texts, name)]).toEqual([7, -8, "u_1"]);
   expect(unpackReference(bits)).toEqual({
-    ...{ name: gds.names.indexOf("INV"), orientation: { mirrored: true, quarterTurns: 1 } },
+    ...{ name: placed.indexOf("INV"), orientation: { mirrored: true, quarterTurns: 1 } },
   });
   expect(shapesIn("other")).toEqual([1 << 4, 0, "clk"]);
-  expect(gds.cells.get("none")!.names).toBeNull();
+  expect(gds.cells.get("none")!.names).toEqual([]);
 });
 
 test("keeps labels as the names of what is below them", () => {
   const cell = [rect(20, 0, 0, 10, 8), label(20, 251, -7, 4, "VDD"), label(8, 25, 3, 5, "bit<0>")];
   const gds = parseGds(gdsFile({ cell }));
-  expect(gds.namedLayers).toEqual([layerKey(20, 251), layerKey(8, 25)]);
+  const [{ layers, texts }] = gds.parts;
+  expect(layers).toEqual([layerKey(20, 251), layerKey(8, 25)]);
   const { shapes, names } = gds.cells.get("cell")!;
   expect(shapes.size).toBe(1);
-  expect(names!.cells).toHaveLength(0);
-  const numbers = numbersIn(names!.shapes);
-  expect(numbers.map((v, i) => (i % 3 < 2 ? v : gds.texts.get(v)))).toEqual([
+  expect(names[0].cells).toHaveLength(0);
+  const numbers = numbersIn(names[0].shapes);
+  expect(numbers.map((v, i) => (i % 3 < 2 ? v : textAt(texts, v)))).toEqual([
     ...[-7 << 4, 4 << 4, "VDD"],
     ...[(3 << 4) | 1, 5 << 4, "bit<0>"],
   ]);

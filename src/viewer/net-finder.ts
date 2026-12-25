@@ -46,11 +46,10 @@ const MORE_OF_POWER = [300, 1500, 6000];
 export class NetFinder {
   /** Nets that don't have to be followed. Null until they are known. */
   large: LargeNets | null = null;
-
+  names: NameFinder | null = null;
   constructor(
     private readonly shapes: PlacedShapes,
     private readonly inCells: CellNets,
-    private readonly names: NameFinder | null,
   ) {}
 
   /**

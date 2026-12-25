@@ -33,7 +33,8 @@ function open(cells: Record<string, number[][]>) {
   const { layout } = read;
   const names = layout.names && new NameFinder(layout.names, tech);
   const inCells = new CellNets(shapes);
-  const nets = new NetFinder(shapes, inCells, names);
+  const nets = new NetFinder(shapes, inCells);
+  nets.names = names;
   const findLarge = () => {
     const search = findLargeNets(shapes, inCells, names);
     let step = search.next();

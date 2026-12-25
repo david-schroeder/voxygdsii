@@ -7,7 +7,7 @@ import { unionOf, type Extent } from "./loose-layers";
 import { boxOfCopy, COPY_NUMBERS, type Macro } from "./macros";
 import { buffersOf, extentOf, type LayerBatch, type PackedLayer } from "./pack-layer";
 import { packLayers } from "./pack-layers";
-import { nameBuffers } from "./shape-names";
+import { nameBuffers, type LayoutNames } from "./shape-names";
 
 export type DesignRequest =
   | {
@@ -36,12 +36,16 @@ export interface DesignPlan {
   macros: Pick<Macro, "extent" | "copies">[];
 }
 
-/** The plan comes first, then all batches, and then the layout. Batches of macros come first. */
+/**
+ * The plan comes first, then all batches, the layout, and what it calls things. Batches of macros come
+ * before those of the design.
+ */
 export type DesignReply =
   | { kind: "plan"; plan: DesignPlan }
   /** Belongs to the macro with this index, or to the design itself if it is null. */
   | { kind: "batch"; number: number; macro: number | null; batch: LayerBatch }
   | { kind: "layout"; layout: Layout }
+  | { kind: "names"; names: LayoutNames | null }
   | { kind: "error"; error: string };
 
 /** What to do once a batch has been taken, by its number. */
@@ -61,23 +65,24 @@ self.onmessage = async ({ data }: MessageEvent<DesignRequest>) => {
   }
   const { name, source, techs } = data;
   try {
-    const layout = await read(source, techs);
-    const { cells, names } = layout;
-    post({ kind: "layout", layout }, [cells.buffer, ...(names ? nameBuffers(names) : [])]);
+    const { layout, collectNames } = await read(source, techs);
+    post({ kind: "layout", layout }, [layout.cells.buffer]);
+    const names = collectNames?.() ?? null;
+    post({ kind: "names", names }, names ? nameBuffers(names) : []);
   } catch (error) {
     const reason = error instanceof Error ? error.message : String(error);
     post({ kind: "error", error: `Could not read ${name}: ${reason}` });
   }
 };
 
-async function read(source: string | File, techs: Tech[]): Promise<Layout> {
+async function read(source: string | File, techs: Tech[]) {
   const gds = await loadGds(source);
   const tech = techOf(gds, techs);
   if (!tech) {
     const names = techs.map(({ name }) => name).join(" or ");
     throw new Error(`It has nothing on the layers of ${names}`);
   }
-  const { jobs, macros, finish } = sortDesign(gds, tech);
+  const { jobs, macros, finish, names } = sortDesign(gds, tech);
   // The jobs have what is needed from here on.
   gds.cells.clear();
   const inMacros = macros.flatMap(({ jobs }, macro) => jobs.map((job) => ({ macro, job })));
@@ -105,10 +110,11 @@ async function read(source: string | File, techs: Tech[]): Promise<Layout> {
   const layers = await packLayers(jobs, (_, batch) => send(null, batch));
   const layersOf = (index: number): PackedLayer[] =>
     packed.filter((_, i) => inMacros[i].macro === index);
-  return finish(
+  const layout = finish(
     layers,
     macros.map((_, index) => layersOf(index)),
   );
+  return { layout, collectNames: names };
 }
 
 function extentOfCopies({ extent, copies }: SortedMacro): Extent {

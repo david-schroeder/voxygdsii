@@ -38,7 +38,7 @@ function Sections({ viewport, view }: { viewport: Viewport; view: View }) {
       <Selection viewport={viewport} view={view} />
       <Performance view={view} stats={stats} gpuName={viewport.gpuName} />
       <GpuMemory view={view} stats={stats} />
-      <PageMemory view={view} bytes={stats.pageBytes} />
+      <PageMemory view={view} stats={stats} />
       <Contents view={view} />
       <Layers view={view} />
     </div>
@@ -200,8 +200,9 @@ function GpuMemory({ view: { tileCount }, stats }: { view: View; stats: Stats })
 }
 
 /** `bytes` is what the browser says that the page uses, if it does. */
-function PageMemory({ view, bytes }: { view: View; bytes: number | null }) {
-  const { loose, cells, library, names } = view.memory;
+function PageMemory({ view, stats }: { view: View; stats: Stats }) {
+  const { loose, cells, library } = view.memory;
+  const { pageBytes: bytes, nameBytes: names } = stats;
   const sum = (amountOf: (layer: LooseMemory) => number) => sumOf(loose, amountOf);
   const parts: Part[] = [
     ["Wires and vias", sum(({ wires }) => wires), "Shapes that lie on tracks"],

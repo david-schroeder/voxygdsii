@@ -47,7 +47,7 @@ const STRIDE = 4096;
 /** Finds the shapes of a layout in the page's memory. The GPU only has some of them. */
 export class ShapeFinder {
   private readonly shapes: PlacedShapes;
-  private readonly names: NameFinder | null;
+  private names: NameFinder | null = null;
   private readonly inCells: CellNets;
   private readonly nets: NetFinder;
   /** Where the shapes were found. */
@@ -55,12 +55,17 @@ export class ShapeFinder {
 
   constructor(stored: StoredLayout) {
     this.shapes = new PlacedShapes(stored);
-    const { names, library } = stored.layout;
-    this.names = names && new NameFinder(names, library.tech);
     this.inCells = new CellNets(this.shapes);
-    this.nets = new NetFinder(this.shapes, this.inCells, this.names);
+    this.nets = new NetFinder(this.shapes, this.inCells);
+    this.takeNames();
   }
 
+  /** Has to be called when `Layout.names` comes later. */
+  takeNames(): void {
+    const { names, library } = this.layout;
+    this.names = names && new NameFinder(names, library.tech);
+    this.nets.names = this.names;
+  }
   get layout(): Layout {
     return this.shapes.layout;
   }
@@ -79,11 +84,10 @@ export class ShapeFinder {
     return this.nets.large?.marksOf(net) ?? null;
   }
 
-  /** Describes a shape again, once more is known about its net. */
-  update(shape: FoundShape): FoundShape {
-    return this.describe(this.hits.get(shape)!, shape.net);
+  /** Describes a shape again, once names or large nets are known. */
+  update(shape: FoundShape, isNew: "names" | "nets"): FoundShape {
+    return this.describe(this.hits.get(shape)!, isNew === "nets" ? shape.net : null);
   }
-
   /**
    * Finds the closest shape on a line. Like the raytracer, it looks through shapes that the line
    * starts in, and prefers those outside of standard cells.
