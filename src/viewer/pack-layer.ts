@@ -96,7 +96,7 @@ interface Row {
 /** How many boxes to look at for the width of common wires. */
 const WIDTH_SAMPLE = 10_000;
 /** How many shapes to look at to find out where they are. */
-const SAMPLED_SHAPES = 1e6;
+const SAMPLED_SHAPES = 3e5;
 
 /**
  * Turns shapes into wires where they lie on the tracks of the layer, and into boxes elsewhere. This
@@ -275,13 +275,13 @@ class LayerSource {
     };
     for (const drawing of this.drawings) {
       this.eachRow(drawing, (row) => {
-        const center = this.tracks ? centerAcross(this.tracks, row.first) : NaN;
+        const edge = this.tracks && edgeAcross(this.tracks, row.first);
         for (const chunk of drawing.places) {
           let next = skip;
           for (; next * 2 < chunk.length; next += step === 1 ? 1 : nextStep()) {
             const [x, y] = [chunk[next * 2], chunk[next * 2 + 1]];
-            if (row.count > 1) this.addRow(sink, row, center, x, y);
-            else this.addBox(sink, row.first, center, drawing.isFill, x, y);
+            if (row.count > 1) this.addRow(sink, row, edge, x, y);
+            else this.addBox(sink, row.first, edge, drawing.isFill, x, y);
           }
           skip = next - chunk.length / 2;
         }
@@ -311,20 +311,20 @@ class LayerSource {
     for (const drawing of this.drawings) {
       const copies = copiesOf(drawing);
       this.eachRow(drawing, ({ first, count, step }) => {
-        const center = centerAcross(tracks, first);
+        const edge = edgeAcross(tracks, first);
+        if (edge === null) return;
         const length = first[along + 2] - first[along];
         if (count > 1) {
-          if (trackAt(tracks, center + drawing.places[0][1 - along]) !== null) {
+          if (trackAt(tracks, edge + drawing.places[0][1 - along]) !== null) {
             finder.addRun(count * copies, { length, step: Math.abs(step) });
           }
           return;
         }
-        if (Number.isNaN(center)) return;
         finder.countWires(copies);
         for (const chunk of drawing.places) {
           for (let i = 0; i < chunk.length && !finder.isFull; i += 2) {
             const [x, y] = [chunk[i], chunk[i + 1]];
-            const track = trackAt(tracks, center + chunk[i + 1 - along]);
+            const track = trackAt(tracks, edge + chunk[i + 1 - along]);
             if (track === null) continue;
             if (this.cover?.hides(first[0] + x, first[1] + y, first[2] + x, first[3] + y)) continue;
             const start = first[along] + chunk[i + along];
@@ -337,13 +337,13 @@ class LayerSource {
   }
 
   /**
-   * Adds a row of boxes at a place. If it is off the tracks, it is taken apart again. `center` is
-   * the center line of the boxes, or NaN if they aren't as wide as a wire.
+   * Adds a row of boxes at a place. If it is off the tracks, it is taken apart again. `edge` is the
+   * lower edge of the boxes across the tracks, or null if they aren't as wide as a wire.
    */
   private addRow(
     sink: ShapeSink,
     { first, count, step }: Row,
-    center: number,
+    edge: number | null,
     placeX: number,
     placeY: number,
   ): void {
@@ -352,7 +352,7 @@ class LayerSource {
     const y = placeY - this.job.origin.y;
     const isHorizontal = tracks.direction === "horizontal";
     const along = isHorizontal ? 0 : 1;
-    const track = trackAt(tracks, center + (isHorizontal ? placeY : placeX));
+    const track = edge === null ? null : trackAt(tracks, edge + (isHorizontal ? placeY : placeX));
     if (track !== null) {
       const start = first[along] + Math.min(step * (count - 1), 0) + (isHorizontal ? x : y);
       const repeat = { length: first[along + 2] - first[along], step: Math.abs(step) };
@@ -369,7 +369,7 @@ class LayerSource {
   private addBox(
     sink: ShapeSink,
     box: Box,
-    center: number,
+    edge: number | null,
     isFill: boolean,
     placeX: number,
     placeY: number,
@@ -383,7 +383,7 @@ class LayerSource {
       return;
     }
     const isHorizontal = tracks?.direction === "horizontal";
-    const track = tracks && trackAt(tracks, center + (isHorizontal ? placeY : placeX));
+    const track = edge === null ? null : trackAt(tracks!, edge + (isHorizontal ? placeY : placeX));
     if (track === null) sink.addBox(x0 + x, y0 + y, x1 + x, y1 + y, isFill);
     else if (isHorizontal) sink.addWire(track, x0 + x, x1 + x, isFill);
     else sink.addWire(track, y0 + y, y1 + y, isFill);
@@ -410,14 +410,18 @@ function continueRow(row: Row, box: Box, { direction }: Tracks): boolean {
   return isNext;
 }
 
-/** The center line of a box, across the tracks. NaN if it isn't as wide as a wire. */
-function centerAcross({ direction, width }: Tracks, [x0, y0, x1, y1]: Box): number {
-  const [low, high] = direction === "horizontal" ? [y0, y1] : [x0, x1];
-  return high - low === width ? (low + high) / 2 : NaN;
+/**
+ * The lower edge of a box, across the tracks. Null if it isn't as wide as a wire. The center would be
+ * a fraction, and passing those around takes much longer than whole numbers.
+ */
+function edgeAcross({ direction, width }: Tracks, box: Box): number | null {
+  const axis = direction === "horizontal" ? 1 : 0;
+  return box[axis + 2] - box[axis] === width ? box[axis] : null;
 }
 
-/** The number of the track with this center line, or null if there is none. */
-function trackAt({ period, offsets }: Tracks, center: number): number | null {
+/** The number of the track where wires have this lower edge, or null if there is none. */
+function trackAt({ period, offsets, width }: Tracks, edge: number): number | null {
+  const center = edge + width / 2;
   const repeat = Math.floor(center / period);
   const offset = center - repeat * period;
   for (let i = 0; i < offsets.length; i++) {

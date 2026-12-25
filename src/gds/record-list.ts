@@ -17,9 +17,7 @@ export class RecordList {
   /** Makes a list of what `trimmed` returned. It takes over the memory. */
   static from(chunks: Int32Array<ArrayBuffer>[]): RecordList {
     const list = new RecordList();
-    list.full = chunks.slice(0, -1);
-    list.current = chunks.at(-1) ?? list.current;
-    list.used = list.current.length;
+    list.full = [...chunks];
     list.length = chunks.reduce((sum, { length }) => sum + length, 0);
     return list;
   }

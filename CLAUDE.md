@@ -70,6 +70,7 @@ To launch the app and look at it, use the `run-viewer` skill.
   - `load.ts` streams a file. `split.ts` cuts it into parts, which end with an element, and several
     `part.worker.ts` read them with `parse.ts`. That keeps them as plain numbers in `record-list.ts`.
   - `join-names.ts` gives the names in all parts the same numbers.
+  - `ranges.ts` remembers the extent of long lists, which the part workers find.
   - `text-table.ts` keeps texts that come many times, like the names of nets, as bytes.
   - `walk.ts` finds all places of nested cells, and `rects.ts` splits polygons into rectangles.
     `clip.ts` does boolean operations on millions of rectangles.
@@ -262,7 +263,9 @@ To launch the app and look at it, use the `run-viewer` skill.
   then each layer once all of it is packed and has its map. So previews are as sharp as the finished
   image, and only layers are missing. The last image stays until the next one has all of its tiles.
   Previews only have a few rays per pixel and little GPU memory, because the GPU is still sorting.
-  `aria-busy` stays "true" until nothing is missing.
+  `aria-busy` is "true" from the moment a layout is chosen until nothing is missing.
+- **The thread that reads a design also passes on all batches,** so workers wait while it is busy.
+  Splitting large layers there, to spread the work evenly, made loading slower.
 - **Finish each layer as soon as its last batch is there.** Copying the maps of all layers at the end took
   half a second.
 - **Draw on demand.** Call `requestRender()` after a visible change. It starts a new image. Don't add

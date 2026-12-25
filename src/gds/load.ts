@@ -1,12 +1,15 @@
 import { convertPart, GdsParser, joinParts, type GdsFile, type GdsPart } from "./parse";
-import type { PartReply, PartRequest } from "./part.worker";
+import type { PartReply, PartRequest, SentList } from "./part.worker";
+import { rememberRange } from "./ranges";
 import { RecordList } from "./record-list";
 import { FileSplitter } from "./split";
 
 /** Smaller files are read by one thread. Starting others would take longer than it saves. */
 const PART_BYTES = 8 * 2 ** 20;
 /** The most workers that read parts. */
-const MOST_WORKERS = 6;
+const MOST_WORKERS = 8;
+/** About how much smaller files get when they are zipped. */
+const ZIP_FACTOR = 5;
 /** How many parts a worker can have, so that it never waits for the next one. */
 const PARTS_PER_WORKER = 2;
 
@@ -14,25 +17,30 @@ const PARTS_PER_WORKER = 2;
 export async function loadGds(source: string | File): Promise<GdsFile> {
   if (typeof source !== "string") {
     const [first, second] = new Uint8Array(await source.slice(0, 2).arrayBuffer());
-    return read(source.stream(), first === 0x1f && second === 0x8b);
+    const isZipped = first === 0x1f && second === 0x8b;
+    return read(source.stream(), isZipped, source.size * (isZipped ? ZIP_FACTOR : 1));
   }
   const response = await fetch(source);
   if (!response.ok || !response.body) throw new Error(`HTTP ${response.status}`);
-  return read(response.body, true);
+  return read(response.body, true, Number(response.headers.get("content-length")) * ZIP_FACTOR);
 }
 
 /**
  * Reads the file while it is coming in, because large ones don't fit in memory. This thread only cuts
- * it into parts, and workers read them.
+ * it into parts, and workers read them. `size` is about how many bytes there are, or 0 if that isn't
+ * known.
  */
 async function read(
   stream: ReadableStream<Uint8Array<ArrayBuffer>>,
   isZipped: boolean,
+  size: number,
 ): Promise<GdsFile> {
   const bytes = isZipped ? stream.pipeThrough(new DecompressionStream("gzip")) : stream;
   const reader = bytes.getReader();
   const splitter = new FileSplitter(PART_BYTES);
   const parts = new PartReader();
+  // They can start while the first part is coming in.
+  if (size > 2 * PART_BYTES) parts.start();
   try {
     for (;;) {
       const { done, value } = await reader.read();
@@ -43,6 +51,11 @@ async function read(
   } finally {
     parts.free();
   }
+}
+
+function listOf({ chunks, ranges }: SentList): RecordList {
+  ranges?.forEach((range, i) => rememberRange(chunks[i], range));
+  return RecordList.from(chunks);
 }
 
 interface PartWorker {
@@ -75,7 +88,7 @@ class PartReader {
 
   /** Reads the last part, and returns all of them once they are read. */
   async finish(pieces: Uint8Array<ArrayBuffer>[]): Promise<GdsPart[]> {
-    if (this.workers.length === 0) {
+    if (this.count === 0) {
       const parser = new GdsParser();
       for (const piece of pieces) parser.push(piece);
       return [parser.finish()];
@@ -90,14 +103,14 @@ class PartReader {
     this.workers = [];
   }
 
-  private start(): void {
+  start(): void {
     const count = Math.min(Math.max(navigator.hardwareConcurrency - 2, 2), MOST_WORKERS);
     this.workers = Array.from({ length: count }, () => {
       const worker = new Worker(new URL("./part.worker.ts", import.meta.url), { type: "module" });
       const own: PartWorker = { worker, waiting: 0 };
       worker.onmessage = ({ data }: MessageEvent<PartReply>) => {
         if (data.kind === "error") this.error ??= new Error(data.error);
-        else this.parts[data.part] = convertPart(data.content, RecordList.from);
+        else this.parts[data.part] = convertPart(data.content, listOf);
         own.waiting--;
         this.wake?.();
       };

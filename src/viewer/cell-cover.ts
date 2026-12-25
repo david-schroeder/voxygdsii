@@ -30,6 +30,10 @@ export class CellCover {
    * without a gap. Most boxes reach past that, so there is no need to look for the cells there.
    */
   private readonly reach: Int32Array;
+  /** The same for each kind of cell on its own, one after the other. Every other one is upside down. */
+  private readonly reachOfKind: Int32Array;
+  /** By the index of the cell. */
+  private readonly widths: Float64Array;
   private readonly lowest: number;
 
   /**
@@ -46,9 +50,11 @@ export class CellCover {
     this.rects = this.infos.map((info) => rectsOn(library, info, layer));
     this.site = library.tech.site.width / library.nmPerUnit;
     this.row = library.tech.site.height / library.nmPerUnit;
-
-    ({ lowest: this.lowest, reach: this.reach } = this.findReach());
-
+    this.widths = Float64Array.from(this.infos, ({ space }) => space[0]);
+    const found = this.findReach();
+    this.lowest = found.lowest;
+    this.reach = found.reach;
+    this.reachOfKind = found.reachOfKind;
     const hasLayer = (i: number) => this.rects[unpackCell(placed[i]).index].length > 0;
     let rowCount = 0;
     for (let i = 1; i < placed.length; i += 2) rowCount = Math.max(rowCount, placed[i] + 1);
@@ -82,24 +88,30 @@ export class CellCover {
     }
   }
 
-  private findReach(): { lowest: number; reach: Int32Array } {
+  private findReach() {
+    // Each kind of cell as it is, and upside down, like in every other row.
     const ranges = this.rects.flatMap((rects, index) => {
       const height = this.infos[index].space[1];
-      // Every other row is upside down.
-      return rects.flatMap(({ y0, y1 }) => [
-        [y0, y1],
-        [height - y1, height - y0],
-      ]);
+      return [
+        rects.map(({ y0, y1 }) => [y0, y1]),
+        rects.map(({ y0, y1 }) => [height - y1, height - y0]),
+      ];
     });
     // Shapes can reach out of the row on both sides.
-    const lowest = ranges.reduce((low, [y0]) => Math.min(low, y0), 0);
-    const highest = ranges.reduce((high, [, y1]) => Math.max(high, y1), 0);
-    const reach = new Int32Array(highest - lowest);
-    for (const [y0, y1] of ranges) reach.fill(1, y0 - lowest, y1 - lowest);
-    for (let i = reach.length - 1; i >= 0; i--) {
-      if (reach[i] === 1) reach[i] = Math.max(reach[i + 1] ?? 0, i + 1);
-    }
-    return { lowest, reach: reach.map((v) => v + lowest) };
+    const lowest = ranges.flat().reduce((low, [y0]) => Math.min(low, y0), 0);
+    const highest = ranges.flat().reduce((high, [, y1]) => Math.max(high, y1), 0);
+    const length = highest - lowest;
+    const fill = (reach: Int32Array, ranges: number[][]) => {
+      for (const [y0, y1] of ranges) reach.fill(1, y0 - lowest, y1 - lowest);
+      for (let i = length - 1; i >= 0; i--) {
+        if (reach[i] === 1) reach[i] = Math.max(reach[i + 1] ?? 0, i + 1 + lowest);
+        else reach[i] = lowest;
+      }
+      return reach;
+    };
+    const reachOfKind = new Int32Array(length * ranges.length);
+    ranges.forEach((own, i) => fill(reachOfKind.subarray(i * length, (i + 1) * length), own));
+    return { lowest, reach: fill(new Int32Array(length), ranges.flat()), reachOfKind };
   }
 
   /** Whether cells hide a box. Its position is in grid units from the design's origin. */
@@ -119,25 +131,26 @@ export class CellCover {
 
   /** Whether the cells of one row hide a box, each the part of it in its own space. */
   private rowHides(row: number, x0: number, y0: number, x1: number, y1: number): boolean {
-    const { cells, starts } = this;
+    const { cells, starts, widths, reachOfKind } = this;
     if (row < 0 || row + 1 >= starts.length) return false;
-    const bottom = y0 - row * this.row;
+    const [bottom, top] = [y0 - row * this.row, y1 - row * this.row];
+    const from = bottom - this.lowest;
     // Outside of the list, nothing has any metal.
-    if (!(y1 - row * this.row <= this.reach[bottom - this.lowest])) return false;
+    if (!(top <= this.reach[from])) return false;
     let x = x0;
     for (let i = this.lastBefore(row, x0); i < starts[row + 1] && x < x1; i++) {
       if (i < starts[row]) return false;
-      const { site, index, flipX, flipY } = unpackCell(cells[i]);
-      const [width, height] = this.infos[index].space;
-      const start = site * this.site;
-      if (start > x || start + width <= x) return false;
+      const start = (cells[i] >>> SITE_SHIFT) * this.site;
+      if (start > x) return false;
+      const { index, flipX, flipY } = unpackCell(cells[i]);
+      const width = widths[index];
+      if (start + width <= x) return false;
+      // Most cells only have rails, and most shapes are between them.
+      const at = (index * 2 + (flipY ? 1 : 0)) * this.reach.length + from;
+      if (top > reachOfKind[at]) return false;
       const end = Math.min(x1, start + width);
-      const part = {
-        x0: x - start,
-        x1: end - start,
-        y0: y0 - row * this.row,
-        y1: y1 - row * this.row,
-      };
+      const height = this.infos[index].space[1];
+      const part = { x0: x - start, x1: end - start, y0: bottom, y1: top };
       if (flipX) [part.x0, part.x1] = [width - part.x1, width - part.x0];
       if (flipY) [part.y0, part.y1] = [height - part.y1, height - part.y0];
       if (!isCovered(part, this.rects[index], 0)) return false;

@@ -1,7 +1,7 @@
 import type { Orientation } from "@/gds/parse";
 import { RecordList } from "@/gds/record-list";
+import { rangeOf } from "@/gds/ranges";
 import { isRectilinear, toRects } from "@/gds/rects";
-import { turn } from "@/gds/walk";
 
 export type Box = [x0: number, y0: number, x1: number, y1: number];
 
@@ -55,7 +55,16 @@ function rectsIn({ rects, orientation }: Drawing, places: Int32Array, window: Bo
   const count = rects.reduce((sum, { length }) => sum + length / 4, 0);
   // Cells with many places are small, so they are either in the window or not.
   if (places.length / 2 > count) return rects.map((chunk) => chunk.slice());
-  return rects.map((chunk) => {
+  const around = rangeOf(places, 2);
+  return rects.flatMap((chunk) => {
+    // Files often have shapes next to each other in order, so whole chunks can be somewhere else.
+    const all = turnBox(orientation, rangeOf(chunk, 4), 0);
+    const isOutside =
+      all[0] + around[0] >= window[2] ||
+      all[1] + around[1] >= window[3] ||
+      all[2] + around[2] <= window[0] ||
+      all[3] + around[3] <= window[1];
+    if (isOutside) return [];
     const inside = new Int32Array(chunk.length);
     let next = 0;
     for (let i = 0; i < chunk.length; i += 4) {
@@ -148,26 +157,18 @@ export function boundsOf({ rects, outlines, orientation }: Drawing): Box {
   return turnBox(orientation, [x0, y0, x1, y1], 0);
 }
 
-/**
- * The lowest and highest x and y in a list of records, which have 2 numbers for a point or 4 for
- * a box.
- */
-function rangeOf(list: Int32Array, size: 2 | 4): Box {
-  let [x0, y0, x1, y1] = [Infinity, Infinity, -Infinity, -Infinity];
-  for (let i = 0; i < list.length; i += size) {
-    const [left, bottom] = [list[i], list[i + 1]];
-    const [right, top] = [list[i + size - 2], list[i + size - 1]];
-    if (left < x0) x0 = left;
-    if (bottom < y0) y0 = bottom;
-    if (right > x1) x1 = right;
-    if (top > y1) y1 = top;
-  }
-  return [x0, y0, x1, y1];
-}
-
-/** Mirrors and turns the box at a place in a list. */
-export function turnBox(orientation: Orientation, boxes: ArrayLike<number>, at: number): Box {
-  const [ax, ay] = turn(orientation, boxes[at], boxes[at + 1]);
-  const [bx, by] = turn(orientation, boxes[at + 2], boxes[at + 3]);
-  return [Math.min(ax, bx), Math.min(ay, by), Math.max(ax, bx), Math.max(ay, by)];
+/** Mirrors and turns the box at a place in a list, like `turn`. This runs for every shape. */
+export function turnBox(
+  { mirrored, quarterTurns }: Orientation,
+  boxes: ArrayLike<number>,
+  at: number,
+): Box {
+  const [x0, x1] = [boxes[at], boxes[at + 2]];
+  // Mirroring flips y, before anything is turned.
+  const y0 = mirrored ? -boxes[at + 3] : boxes[at + 1];
+  const y1 = mirrored ? -boxes[at + 1] : boxes[at + 3];
+  if (quarterTurns === 0) return [x0, y0, x1, y1];
+  if (quarterTurns === 1) return [-y1, x0, -y0, x1];
+  if (quarterTurns === 2) return [-x1, -y1, -x0, -y0];
+  return [y0, -x1, y1, -x0];
 }

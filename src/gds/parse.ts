@@ -599,21 +599,27 @@ function extend(cell: GdsCell, { shapes, references, skippedPaths, names }: GdsC
   cell.names.push(...names);
 }
 
+/** What is in a list: boxes, points, or something else. */
+export type ListKind = "boxes" | "points" | "other";
+
 /** Converts all lists in a part, for the way to another thread and back. */
 export function convertPart<From, To>(
   { rest, cells, ...others }: GdsPart<From>,
-  convert: (list: From) => To,
+  convertAs: (list: From, kind: ListKind) => To,
 ): GdsPart<To> {
+  const convert = (list: From) => convertAs(list, "other");
   const convertCell = (cell: GdsCell<From>): GdsCell<To> => ({
     skippedPaths: cell.skippedPaths,
     shapes: new Map(
       [...cell.shapes].map(([key, { count, rects, outlines }]) => [
         key,
-        { count, rects: convert(rects), outlines: convert(outlines) },
+        { count, rects: convertAs(rects, "boxes"), outlines: convert(outlines) },
       ]),
     ),
     references: {
-      single: new Map([...cell.references.single].map(([bits, places]) => [bits, convert(places)])),
+      single: new Map(
+        [...cell.references.single].map(([bits, places]) => [bits, convertAs(places, "points")]),
+      ),
       grids: convert(cell.references.grids),
     },
     names: cell.names.map(({ part, shapes, cells }) => ({
