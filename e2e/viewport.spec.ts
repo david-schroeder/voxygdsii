@@ -3,7 +3,16 @@ import { gzipSync } from "node:zlib";
 
 import { expect, test, type Page } from "@playwright/test";
 
-import { cellStart, END, gdsFile, label, named, rect, reference } from "../src/gds/test-file";
+import {
+  cellStart,
+  END,
+  gdsFile,
+  label,
+  named,
+  polygon,
+  rect,
+  reference,
+} from "../src/gds/test-file";
 import { captureFrames, warmUpGpu } from "./gpu";
 
 declare global {
@@ -553,7 +562,10 @@ test("shows what is there while a design loads, and goes back if that fails", as
   await settle(page);
   const plates = [30, 40, 50].map((layer, i) => rect(layer, 0, i * 9000, 40_000, i * 9000 + 8000));
   // The small one is only there because it makes the extent larger than what is on the other layers.
-  const design = gdsFile({ plates: [...plates, rect(60, -20_000, 0, -19_000, 1000)] });
+  const small = rect(60, -20_000, 0, -19_000, 1000);
+  // Slanted shapes can't be drawn, so the design turns out smaller than it seems at first.
+  const slanted = polygon(60, 0, [60_000, 0, 60_000, 1000, 61_000, 0]);
+  const design = gdsFile({ plates: [...plates, small, slanted] });
   const open = async (name: string, isSlow: boolean) => {
     await page.evaluate((isSlow) => void (window.isSlow = isSlow), isSlow);
     const file = { name, mimeType: "", buffer: Buffer.from(design) };
@@ -597,11 +609,18 @@ test("shows what is there while a design loads, and goes back if that fails", as
   await settle(page);
   expect(await differenceFromSaved(page)).toBeLessThan(0.01);
 
+  // Without moving the camera, the view is the same as if there hadn't been any previews.
+  await open("still.gds", true);
+  await expect(chosen).toHaveText("still.gds");
+  await expect(status).toHaveCount(0);
+  await settle(page);
+  expect(await differenceFromSaved(page)).toBeLessThan(0.01);
+
   await page.evaluate(() => void (window.isBroken = true));
   await open("broken.gds", true);
   await expect(chosen).toHaveText("broken.gds");
   await expect(page.getByRole("alert").filter({ hasText: "It broke" })).toBeVisible();
-  await expect(chosen).toHaveText("slow.gds");
+  await expect(chosen).toHaveText("still.gds");
   await expect(shapes).toHaveText("4");
   await settle(page);
   expect(await differenceFromSaved(page)).toBeLessThan(0.01);

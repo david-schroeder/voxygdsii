@@ -427,7 +427,9 @@ export class Viewport {
     const { camera, controls } = this;
     const target = controls.target.clone();
     const position = camera.position.clone();
-    const isHome = position.equals(this.home) && target.length() === 0;
+    // The controls calculate the position anew in every frame, so its last digits can change.
+    const isNear = position.distanceTo(this.home) <= INVISIBLE_MOVE * this.home.length();
+    const isHome = isNear && target.length() === 0;
     // The camera counts from the center.
     const shift = this.center.clone().sub(centerOf(layout));
     // This also sets how far the camera can go, and what to go back to.
