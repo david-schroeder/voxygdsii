@@ -14,6 +14,7 @@ import {
 } from "./near-maps.wgsl";
 import { BLOCK, WORKGROUP_BLOCKS } from "./coverage.wgsl";
 import { GpuTimer } from "./gpu-timer";
+import { compileShaders } from "./shaders";
 import { edgesOf, trackNumbers } from "./sorter";
 import { blockAt, blockFormatOf, type BlockFormat } from "./map-blocks";
 import type { TileCache, TilePart } from "./tile-cache";
@@ -80,6 +81,16 @@ export function planNearMaps(
   return { squareBits: coarser - finer, levels: finer + 1 };
 }
 
+/** Compiles the shader that draws blocks. There is another one for while a net is highlighted. */
+export async function compileNearMaps(
+  device: GPUDevice,
+  hasNet: boolean,
+): Promise<GPUComputePipeline> {
+  const isCompressed = device.features.has("texture-compression-bc");
+  const constants = { COMPRESSED: isCompressed ? 1 : 0, HAS_NET: hasNet ? 1 : 0 };
+  return (await compileShaders(device, NEAR_MAPS_WGSL, ["draw"], constants)).draw;
+}
+
 /** A block that rays need. */
 interface WantedBlock {
   key: number;
@@ -119,7 +130,6 @@ export class NearMaps {
   /** The WGSL struct `NearMaps`. */
   readonly uniforms: GPUBuffer;
   private readonly layerCount: number;
-  private readonly pipeline: GPUComputePipeline;
   private readonly layers: GPUBuffer;
   private readonly blocks: GPUBuffer;
   private readonly drawn: GPUBuffer;
@@ -145,6 +155,8 @@ export class NearMaps {
     readonly plan: NearPlan,
     private readonly loose: MappedLayer[],
     readonly across: number,
+    /** From `compileNearMaps`. */
+    private readonly pipeline: GPUComputePipeline,
     /** As in `NetMarks`, if a large net is highlighted. */
     private readonly masks: Uint8Array | null,
   ) {
@@ -184,14 +196,6 @@ export class NearMaps {
     this.drawn = create("drawn blocks", drawnBytes, STORAGE | COPY_SRC);
     device.queue.writeBuffer(this.layers, 0, this.describe(loose));
 
-    const shader = device.createShaderModule({ code: NEAR_MAPS_WGSL });
-    this.pipeline = device.createComputePipeline({
-      layout: "auto",
-      compute: {
-        ...{ module: shader, entryPoint: "draw" },
-        constants: { COMPRESSED: isCompressed ? 1 : 0, HAS_NET: masks ? 1 : 0 },
-      },
-    });
     this.timer = GpuTimer.create(device, 1);
   }
 

@@ -1,5 +1,4 @@
-import { useRef } from "react";
-
+import { useMemo, useRef } from "react";
 import { PDKS, type Pdk } from "@/pdk";
 import type { Content, View } from "@/viewer/viewport";
 
@@ -7,6 +6,8 @@ import styles from "./layer-panel.module.css";
 
 interface Props {
   view: View;
+  /** All cells of the PDK. Empty until they are known. */
+  cellNames: string[];
   /** URLs of the designs whose files are there. */
   designs: string[];
   /** The user's own file, if it is made with this PDK. */
@@ -23,12 +24,14 @@ interface Props {
 
 /** Lets the user pick a PDK, what to show, and which layers of it. */
 export function LayerPanel(props: Props) {
-  const { view, designs, file, status, problem } = props;
+  const { view, cellNames, designs, file, status, problem } = props;
   const { onOpenFile, onSelectPdk, onSelectContent, onHideLayers } = props;
   const fileInput = useRef<HTMLInputElement>(null);
   const { pdk } = view;
-  const cellNames = view.cellNames.toSorted((a, b) => a.localeCompare(b, "en", { numeric: true }));
-
+  const sortedNames = useMemo(
+    () => cellNames.toSorted((a, b) => a.localeCompare(b, "en", { numeric: true })),
+    [cellNames],
+  );
   return (
     <aside className={styles.panel}>
       <select
@@ -60,7 +63,7 @@ export function LayerPanel(props: Props) {
           ))}
         <option value={valueOf({ kind: "random" })}>Random rows</option>
         <optgroup label="Single cells">
-          {cellNames.map((name) => (
+          {sortedNames.map((name) => (
             <option key={name} value={valueOf({ kind: "cell", name })}>
               {name}
             </option>

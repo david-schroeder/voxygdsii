@@ -3,12 +3,13 @@ import { OrbitControls } from "three/addons/controls/OrbitControls.js";
 
 import { PDKS, type Pdk } from "@/pdk";
 
-import { loadCellLibrary, type CellLibrary } from "./cell-library";
+import type { CellLibrary } from "./cell-library";
 import { Clicks } from "./clicks";
 import { FrameHistory, type FrameTime } from "./frame-history";
 import { acquireGpu, type Gpu } from "./gpu";
 import { randomRows, singleCell, type Layout } from "./layout";
 import { DesignLoader, type LoadedDesign } from "./load-design";
+import { loadCellLibrary } from "./load-library";
 import { pageMemoryInUse, pageMemoryOf, type GpuMemory, type PageMemory } from "./memory";
 import { Raytracer } from "./raytracer";
 import { OLD_FRAMES } from "./raytracer.wgsl";
@@ -46,8 +47,6 @@ export interface View {
   pdk: Pdk;
   content: Content;
   layout: Layout;
-  /** All cells of the PDK. */
-  cellNames: string[];
   /** Layers that aren't drawn, as indices into `Tech.layers`. */
   hidden: ReadonlySet<number>;
   /** What the layout takes in the page's memory. */
@@ -212,17 +211,15 @@ export class Viewport {
   async show(chosenPdk: Pdk, content: Content): Promise<View | null> {
     const request = ++this.latestRequest;
     const isOutdated = () => this.stopped || this.latestRequest !== request;
-    const loading = Promise.all([this.load(chosenPdk, content), loadCellLibrary(chosenPdk)]);
-    const loaded = await loading.catch((error: unknown) => {
+    const loaded = await this.load(chosenPdk, content).catch((error: unknown) => {
       // Closing the viewport interrupts whatever the GPU is doing.
       if (this.stopped) return null;
       throw error;
     });
     if (!loaded) return null;
-    const [{ pdk, stored, readTime }] = loaded;
-    const { layout, sortTime } = stored;
-    const library = await loadCellLibrary(pdk);
     if (isOutdated()) return null;
+    const { pdk, stored, readTime } = loaded;
+    const { layout, sortTime } = stored;
     const hidden = this.hiddenLayers.get(pdk) ?? new Set();
     this.select(null);
     this.finder = null;
@@ -242,10 +239,14 @@ export class Viewport {
     this.requestRender();
     return {
       ...{ pdk, content, layout, hidden, readTime, sortTime },
-      cellNames: [...library.cells.keys()],
       memory: pageMemoryOf(stored),
       tileCount: tileCountOf(stored),
     };
+  }
+
+  /** The names of all cells of a PDK. Designs bring their own cells, so they don't wait for this. */
+  async cellNamesOf(pdk: Pdk): Promise<string[]> {
+    return [...(await loadCellLibrary(pdk)).cells.keys()];
   }
 
   private async load(

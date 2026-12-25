@@ -10,6 +10,7 @@ import {
   type ShapeBatch,
   type TileTracks,
 } from "./loose-layers";
+import { compileShaders } from "./shaders";
 import {
   BLOCK_SIZE,
   DISPATCH_WIDTH,
@@ -96,48 +97,13 @@ interface Scan {
  * comes back to the page, which decides what the GPU needs. This beats the CPU from about 25,000 shapes. A million take about 20 ms.
  */
 export class Sorter {
-  private readonly count: GPUComputePipeline;
-  private readonly scatter: GPUComputePipeline;
-  private readonly findRows: GPUComputePipeline;
-  private readonly findReaches: GPUComputePipeline;
-  private readonly countWires: GPUComputePipeline;
-  private readonly writeWires: GPUComputePipeline;
-  private readonly gather: GPUComputePipeline;
-  private readonly markWires: GPUComputePipeline;
-  private readonly markBoxes: GPUComputePipeline;
-  private readonly sumUp: Scan;
-  private readonly findFurthest: Scan;
+  /** Done once the shaders are compiled. Nothing can be sorted before that. */
+  readonly ready: Promise<void>;
+  private shaders!: Awaited<ReturnType<typeof compileSorter>>;
 
   constructor(private readonly device: GPUDevice) {
-    const createPipelines = (code: string, ...entryPoints: string[]) => {
-      const shader = device.createShaderModule({ code });
-      return entryPoints.map((entryPoint) =>
-        device.createComputePipeline({
-          layout: "auto",
-          compute: { module: shader, entryPoint },
-        }),
-      );
-    };
-    const createScan = (...definition: Parameters<typeof scanShader>): Scan => {
-      const [up, down] = createPipelines(scanShader(...definition), "up", "down");
-      return { up, down };
-    };
-    [this.count, this.scatter] = createPipelines(RADIX_SHADER, "count", "scatter");
-    [this.findRows] = createPipelines(ROWS_SHADER, "findRows");
-    [this.findReaches, this.countWires, this.writeWires] = createPipelines(
-      MERGE_SHADER,
-      ...["findReaches", "countWires", "writeWires"],
-    );
-    [this.gather] = createPipelines(GATHER_SHADER, "gather");
-    [this.markWires, this.markBoxes] = createPipelines(MAP_SHADER, "markWires", "markBoxes");
-    this.sumUp = createScan("u32", "0u", "return a + b;");
-    this.findFurthest = createScan(
-      "vec2u",
-      "vec2u(0)",
-      "if (a.x != b.x) { return select(a, b, b.x > a.x); } return vec2u(a.x, max(a.y, b.y));",
-    );
+    this.ready = compileSorter(device).then((shaders) => void (this.shaders = shaders));
   }
-
   /** Sorts cells by row and site. Returns the start of every row, and the cells. */
   async sortCells({
     cells,
@@ -151,7 +117,7 @@ export class Sorter {
     const starts = job.createBuffer(rowCount + 1);
     const blocks = Math.ceil(count / BLOCK_SIZE);
     const sizes = job.createNumbers(count, blocks, rowCount);
-    job.run(this.findRows, [sizes, sorted, placed, starts], blocks);
+    job.run(this.shaders.findRows, [sizes, sorted, placed, starts], blocks);
     const numbers = await job.submitAndRead([starts, rowCount + 1], [placed, count]);
     const result = { starts: numbers[0].slice(), placed: numbers[1].slice() };
     job.dispose();
@@ -237,19 +203,19 @@ export class Sorter {
       const buffers = [sizes, sorted, reaches, begun, wires, starts, conflicts];
       return job.createGroup(pipeline, new Map(bindings.map((i) => [i, buffers[i]])));
     };
-    job.runGroup(this.findReaches, createGroup(this.findReaches, [0, 1, 2]), blocks);
-    this.scan(job, this.findFurthest, reaches, blocks, 2);
-    job.runGroup(this.countWires, createGroup(this.countWires, [0, 1, 2, 3, 6]), blocks);
-    this.scan(job, this.sumUp, begun, begun.size / 4, 1);
-    job.runGroup(this.writeWires, createGroup(this.writeWires, [0, 1, 2, 3, 4, 5]), blocks);
-
+    const { findReaches, countWires, writeWires, sumUp, findFurthest, markWires } = this.shaders;
+    job.runGroup(findReaches, createGroup(findReaches, [0, 1, 2]), blocks);
+    this.scan(job, findFurthest, reaches, blocks, 2);
+    job.runGroup(countWires, createGroup(countWires, [0, 1, 2, 3, 6]), blocks);
+    this.scan(job, sumUp, begun, begun.size / 4, 1);
+    job.runGroup(writeWires, createGroup(writeWires, [0, 1, 2, 3, 4, 5]), blocks);
     const marks = job.createResult(tileCount * binsPerTile(grid).marks);
     const forMarks = job.createNumbers(
       ...[count, blocks, grid.binBits, firstBit, START_BITS],
       ...trackNumbers({ tracks, origin, perTile, repeat }),
       ...[0, ...edgesOf(tracks)],
     );
-    job.run(this.markWires, [forMarks, sorted, marks, tiles], blocks);
+    job.run(markWires, [forMarks, sorted, marks, tiles], blocks);
     return { lists: { marks, starts, wires }, begun, conflicts };
   }
 
@@ -271,10 +237,10 @@ export class Sorter {
     const gathered = job.createResult(count * 2);
     const starts = job.createResult(rowCount + 1);
     const sizes = job.createNumbers(count, blocks, rowCount, indexBits, columnBits);
-    job.run(this.gather, [sizes, sorted, unsorted, gathered, starts], blocks);
+    job.run(this.shaders.gather, [sizes, sorted, unsorted, gathered, starts], blocks);
     const marks = job.createResult(tileCount * marksPerTile);
     const forMarks = job.createNumbers(count, blocks, grid.binBits, indexBits, columnBits);
-    job.run(this.markBoxes, [forMarks, sorted, marks], blocks);
+    job.run(this.shaders.markBoxes, [forMarks, sorted, marks], blocks);
     return { marks, starts, pieces: gathered };
   }
 
@@ -287,6 +253,7 @@ export class Sorter {
   ): GPUBuffer {
     const count = numbers.length / 2;
     const blocks = Math.ceil(count / BLOCK_SIZE);
+    const { count: countDigits, scatter, sumUp } = this.shaders;
     const places = job.createBuffer(blocks * DIGITS);
     let source = job.createBuffer(count * 2);
     let target = job.createBuffer(count * 2);
@@ -295,12 +262,12 @@ export class Sorter {
       const round = job.createNumbers(count, blocks, shift);
       const buffers = [round, source, target, places];
       const forCount = job.createGroup(
-        this.count,
+        countDigits,
         new Map([0, 1, 3].map((binding) => [binding, buffers[binding]])),
       );
-      job.runGroup(this.count, forCount, blocks);
-      this.scan(job, this.sumUp, places, blocks * DIGITS, 1);
-      job.run(this.scatter, buffers, blocks);
+      job.runGroup(countDigits, forCount, blocks);
+      this.scan(job, sumUp, places, blocks * DIGITS, 1);
+      job.run(scatter, buffers, blocks);
       [source, target] = [target, source];
     }
     return source;
@@ -318,6 +285,25 @@ export class Sorter {
     }
     job.run(down, buffers, blocks);
   }
+}
+
+async function compileSorter(device: GPUDevice) {
+  const compileScan = (...definition: Parameters<typeof scanShader>): Promise<Scan> =>
+    compileShaders(device, scanShader(...definition), ["up", "down"]);
+  const [radix, rows, merge, gather, marks, sumUp, findFurthest] = await Promise.all([
+    compileShaders(device, RADIX_SHADER, ["count", "scatter"]),
+    compileShaders(device, ROWS_SHADER, ["findRows"]),
+    compileShaders(device, MERGE_SHADER, ["findReaches", "countWires", "writeWires"]),
+    compileShaders(device, GATHER_SHADER, ["gather"]),
+    compileShaders(device, MAP_SHADER, ["markWires", "markBoxes"]),
+    compileScan("u32", "0u", "return a + b;"),
+    compileScan(
+      "vec2u",
+      "vec2u(0)",
+      "if (a.x != b.x) { return select(a, b, b.x > a.x); } return vec2u(a.x, max(a.y, b.y));",
+    ),
+  ]);
+  return { ...radix, ...rows, ...merge, ...gather, ...marks, sumUp, findFurthest };
 }
 
 /** Collects GPU work, and frees the buffers that were only needed for it. */

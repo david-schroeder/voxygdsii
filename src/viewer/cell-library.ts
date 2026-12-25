@@ -1,8 +1,6 @@
-import { loadGds } from "@/gds/load";
 import { layerKey, type GdsCell, type GdsFile, type Orientation } from "@/gds/parse";
 import { isRectilinear, toRects, type Rect } from "@/gds/rects";
 import { placeCells, turn } from "@/gds/walk";
-import type { Pdk } from "@/pdk";
 import type { GdsLayer, LayerRule, Tech } from "@/pdk/tech";
 
 /** Rectangles per group. Groups let rays skip many rectangles with one test. */
@@ -85,25 +83,6 @@ export interface CellLibrary {
    * averaging what it sees of the shapes.
    */
   columnCount: number;
-}
-
-const libraries = new Map<string, Promise<CellLibrary>>();
-
-/** Loads and packs a PDK's standard cells. Each PDK is only loaded once. */
-export function loadCellLibrary(pdk: Pdk): Promise<CellLibrary> {
-  let library = libraries.get(pdk.id);
-  if (!library) {
-    library = loadGds(pdk.cells).then(
-      (gds) => packCells(gds, pdk.tech),
-      (error: Error) => {
-        throw new Error(`Could not load the ${pdk.tech.name} cells (${error.message})`);
-      },
-    );
-    libraries.set(pdk.id, library);
-    // Let the next call try again after a failure.
-    library.catch(() => libraries.delete(pdk.id));
-  }
-  return library;
 }
 
 /** Turns the given cells, or all, into the packed form described at `CellLibrary`. */

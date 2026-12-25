@@ -20,6 +20,8 @@ interface Failure {
   message: string;
 }
 
+const NO_NAMES: string[] = [];
+
 interface Props {
   /** URLs of the designs whose files are there. */
   designs: string[];
@@ -36,6 +38,7 @@ export function Viewer({ designs }: Props) {
   const [viewport, setViewport] = useState<Viewport | null>(null);
   const [selection, setSelection] = useState(() => defaultOf(PDKS[0], designs));
   const [view, setView] = useState<View | null>(null);
+  const [cells, setCells] = useState<{ pdk: Pdk; names: string[] } | null>(null);
   /** The user's own file, and the PDK it is made with. */
   const [opened, setOpened] = useState<{ pdk: Pdk; file: File } | null>(null);
   const [failure, setFailure] = useState<Failure | null>(null);
@@ -82,6 +85,23 @@ export function Viewer({ designs }: Props) {
     );
   }, [viewport, selection]);
 
+  const shownPdk = view?.pdk;
+  useEffect(() => {
+    if (!viewport || !shownPdk) return;
+    let cancelled = false;
+    // Only the menu needs them, so this comes after the first image. If it fails, there is a message
+    // once something needs these cells.
+    viewport.cellNamesOf(shownPdk).then(
+      (names) => {
+        if (!cancelled) setCells({ pdk: shownPdk, names });
+      },
+      () => {},
+    );
+    return () => {
+      cancelled = true;
+    };
+  }, [viewport, shownPdk]);
+
   const problem = failure?.selection === selection ? failure.message : null;
   const isLoading = !problem && view?.content !== selection.content;
   const openFile = (file: File) =>
@@ -118,6 +138,7 @@ export function Viewer({ designs }: Props) {
           <>
             <LayerPanel
               view={view}
+              cellNames={cells?.pdk === view.pdk ? cells.names : NO_NAMES}
               designs={designs}
               file={opened?.pdk === view.pdk ? opened.file : null}
               status={isLoading ? `Loading ${nameOf(selection.content)}…` : null}

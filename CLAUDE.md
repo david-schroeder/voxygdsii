@@ -22,7 +22,8 @@ To launch the app and look at it, use the `run-viewer` skill.
 - `src/viewer/`: the renderer. Plain TypeScript, no React.
   - `gpu.ts` gets the WebGPU device.
   - `viewport.ts` owns the canvas, camera, controls and frame loop.
-  - `cell-library.ts` loads a PDK's standard cells once and packs them for the GPU.
+  - `cell-library.ts` packs a PDK's standard cells for the GPU. `load-library.ts` loads them once, in
+    `library.worker.ts`. Designs bring their own cells, so only the list of cells needs them.
   - `design.ts` finds the standard cells in a GDSII file, and sorts all other shapes by layer. It runs
     in `design.worker.ts`, which `load-design.ts` starts.
   - `pack-layer.ts` turns the shapes of a layer into wires and boxes. `pack-layers.ts` does that for
@@ -59,6 +60,7 @@ To launch the app and look at it, use the `run-viewer` skill.
   - `net-pass.ts` draws the net of the selected shape into what the rays have hit. `net-pass.wgsl.ts`
     has the shaders, and `projection.ts` the part that they share with those of `highlight.ts`.
   - `raytracer.ts` uploads layouts and runs the passes. `raytracer.wgsl.ts` has the shaders.
+  - `shaders.ts` compiles shaders in the background, several at a time.
   - `smooth-zoom.ts` spreads the steps of the mouse wheel over several frames.
   - `gpu-timer.ts` measures how long each pass takes, `frame-history.ts` remembers it for the latest
     frames, and `memory.ts` describes what takes memory.
@@ -250,6 +252,8 @@ To launch the app and look at it, use the `run-viewer` skill.
   merges and cuts them. Most nets only keep one, because the search finds the rest. Nets that are too
   large for that keep one per stretch of each line.
 - **Every shape is a box.** Only rectangles are stored, in grid units. Heights belong to the layer.
+- **Compile shaders in the background.** Compiling one after the other held up the first image by a second.
+  What is needed later, like for a selected net, is compiled after the first image.
 - **Draw on demand.** Call `requestRender()` after a visible change. It starts a new image. Don't add
   a permanent loop. The canvas has `aria-busy="false"` once the image is finished.
 - **The world is Z-up.** Layouts lie in the XY plane and layers stack along +Z.

@@ -14,6 +14,7 @@ import { BLOCK_SIDE } from "./near-maps.wgsl";
 import { TILE_BITS, type Extent, type LayerGrid, type TileArea } from "./loose-layers";
 import { MacroStamps } from "./macro-stamps";
 import type { Macro } from "./macros";
+import { compileShaders } from "./shaders";
 import { checkSize, edgesOf, trackNumbers, type ShapesOnGpu } from "./sorter";
 
 /** Most memory that the maps of a layout may take. Larger layouts get coarser ones. */
@@ -148,8 +149,8 @@ export interface Drawing {
 }
 
 /** The shader's entry points. */
-type Step = "measure" | "halve" | "addTiles" | "addCopies" | "pack";
-
+const STEPS = ["measure", "halve", "addTiles", "addCopies", "pack"] as const;
+type Step = (typeof STEPS)[number];
 interface StepOptions {
   plan: CoveragePlan;
   /** The shapes that it needs, if any, and how their tiles are arranged. */
@@ -168,23 +169,17 @@ export class CoverageMapper {
   /** Bytes per square. Compressed textures take half as much, but not every GPU has them. */
   private readonly bytesPerSquare: number;
   private readonly format: GPUTextureFormat;
-  private readonly pipelines: Record<Step, GPUComputePipeline>;
-
+  /** Done once the shaders are compiled. Nothing can be drawn before that. */
+  readonly ready: Promise<void>;
+  private pipelines!: Record<Step, GPUComputePipeline>;
   constructor(private readonly device: GPUDevice) {
     const isCompressed = device.features.has("texture-compression-bc");
     this.bytesPerSquare = isCompressed ? 0.5 : 1;
     this.format = isCompressed ? "bc4-r-unorm" : "r8unorm";
-    const shader = device.createShaderModule({ code: COVERAGE_WGSL });
     const constants = { COMPRESSED: isCompressed ? 1 : 0 };
-    const create = (entryPoint: Step) =>
-      device.createComputePipeline({
-        layout: "auto",
-        compute: { module: shader, entryPoint, constants },
-      });
-    this.pipelines = {
-      ...{ measure: create("measure"), halve: create("halve") },
-      ...{ addTiles: create("addTiles"), addCopies: create("addCopies"), pack: create("pack") },
-    };
+    this.ready = compileShaders(device, COVERAGE_WGSL, [...STEPS], constants).then(
+      (pipelines) => void (this.pipelines = pipelines),
+    );
   }
 
   plan(

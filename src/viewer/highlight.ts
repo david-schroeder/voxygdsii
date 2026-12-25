@@ -2,7 +2,7 @@ import type { Box } from "./drawings";
 import { HIGHLIGHT_WGSL } from "./highlight.wgsl";
 import { outlineOf } from "./outline";
 import { VIEW_BYTES, viewData, type EyeInUnits } from "./projection";
-
+import { LatePipelines } from "./shaders";
 /** What to highlight. Lengths are in grid units, from the corner of the first site. */
 export interface HighlightedShape {
   /** Index into `Tech.layers`. */
@@ -18,9 +18,8 @@ const PART_BYTES = 24;
 
 /** Draws a shape over the image, with lines around it. It costs nothing while there is none. */
 export class Highlight {
-  private readonly faces: GPURenderPipeline;
-  private readonly seams: GPURenderPipeline;
-  private readonly lines: GPURenderPipeline;
+  /** For the faces, the seams and the lines. */
+  private readonly pipelines: LatePipelines;
   private readonly layout: GPUBindGroupLayout;
   private readonly view: GPUBuffer;
   private group: GPUBindGroup | null = null;
@@ -42,12 +41,12 @@ export class Highlight {
         },
       ],
     });
-    const layout = device.createPipelineLayout({ bindGroupLayouts: [this.layout] });
-    const shader = device.createShaderModule({ code: HIGHLIGHT_WGSL });
-    const mix = { srcFactor: "src-alpha", dstFactor: "one-minus-src-alpha" } as const;
-    const keep = { srcFactor: "zero", dstFactor: "one" } as const;
-    const createPipeline = (corner: string, entryPoint: string) =>
-      device.createRenderPipeline({
+    this.pipelines = new LatePipelines(device, () => {
+      const layout = device.createPipelineLayout({ bindGroupLayouts: [this.layout] });
+      const shader = device.createShaderModule({ code: HIGHLIGHT_WGSL });
+      const mix = { srcFactor: "src-alpha", dstFactor: "one-minus-src-alpha" } as const;
+      const keep = { srcFactor: "zero", dstFactor: "one" } as const;
+      const describe = (corner: string, entryPoint: string): GPURenderPipelineDescriptor => ({
         layout,
         vertex: {
           ...{ module: shader, entryPoint: corner },
@@ -68,15 +67,23 @@ export class Highlight {
         },
         primitive: { topology: "triangle-strip" },
       });
-    this.faces = createPipeline("faceCorner", "faceMain");
-    this.seams = createPipeline("lineCorner", "seamMain");
-    this.lines = createPipeline("lineCorner", "lineMain");
+      return [
+        describe("faceCorner", "faceMain"),
+        describe("lineCorner", "seamMain"),
+        describe("lineCorner", "lineMain"),
+      ];
+    });
     const usage = GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST;
     this.view = device.createBuffer({ size: VIEW_BYTES, usage });
   }
 
   get bytes(): number {
     return this.parts?.buffer.size ?? 0;
+  }
+
+  /** Compiles what draws shapes, so that the first one doesn't have to wait for it. */
+  prepare(): Promise<void> {
+    return this.pipelines.prepare();
   }
 
   /** Chooses the shape, or none. */
@@ -145,9 +152,10 @@ export class Highlight {
     );
     pass.setBindGroup(0, group);
     pass.setVertexBuffer(0, parts.buffer);
-    pass.setPipeline(this.faces);
+    const [faces, ...edges] = this.pipelines.all;
+    pass.setPipeline(faces);
     pass.draw(4, parts.faceCount);
-    for (const pipeline of [this.seams, this.lines]) {
+    for (const pipeline of edges) {
       pass.setPipeline(pipeline);
       pass.draw(4, parts.edgeCount, 0, parts.faceCount);
     }

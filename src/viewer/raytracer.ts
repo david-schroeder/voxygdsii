@@ -19,7 +19,7 @@ import type { Layout } from "./layout";
 import type { NetMarks } from "./large-nets";
 import type { LooseLayer } from "./loose-layers";
 import type { GpuMemory } from "./memory";
-import { NearMaps, planNearMaps, type MappedLayer } from "./near-maps";
+import { compileNearMaps, NearMaps, planNearMaps, type MappedLayer } from "./near-maps";
 import { drawNetMaps } from "./net-maps";
 import { NetPass } from "./net-pass";
 import type { EyeInUnits } from "./projection";
@@ -95,8 +95,18 @@ interface ShownNet {
   columns: GPUBuffer;
   /** What it covers, by the index into `Layout.loose`. Null if it has nothing there. */
   maps: Map<number, StoredMap | null>;
+  /** Draws the maps near the camera. */
+  nearPipeline: GPUComputePipeline;
 }
 
+/** What every image needs, apart from tracing rays. */
+interface Pipelines {
+  bake: GPUComputePipeline;
+  near: GPUComputePipeline;
+  refine: GPURenderPipeline;
+  follow: GPURenderPipeline;
+  show: GPURenderPipeline;
+}
 /** What rays need to know about the visible layers of the scene. */
 interface VisibleLayers {
   buffers: GPUBuffer[];
@@ -183,15 +193,18 @@ export class Raytracer {
   private readonly cameraGroup: GPUBindGroup;
   private readonly shapesLayout: GPUBindGroupLayout;
   private readonly sceneLayout: GPUBindGroupLayout;
-  private readonly bakePipeline: GPUComputePipeline;
+  private readonly bakedLayout: GPUBindGroupLayout;
+  private readonly showLayout: GPUBindGroupLayout;
   private readonly createTracePipeline: (
     constants: Record<string, number>,
   ) => Promise<GPUComputePipeline>;
   /** Those that have been needed so far, for layouts with macros and without, and for large nets. */
   private readonly tracePipelines = new Map<string, Promise<GPUComputePipeline>>();
-  private readonly refinePipeline: GPURenderPipeline;
-  private readonly followPipeline: GPURenderPipeline;
-  private readonly showPipeline: GPURenderPipeline;
+  /** They are compiled in the background. No scene is shown before that. */
+  private readonly compiled: Promise<Pipelines>;
+  private pipelines!: Pipelines;
+  /** Draws the maps near the camera while a large net is highlighted. */
+  private nearNetPipeline: Promise<GPUComputePipeline> | null = null;
   /** The share of the newer image in what is shown. */
   private readonly shareBuffer: GPUBuffer;
   private readonly hitsLayouts: Record<"write" | "read", GPUBindGroupLayout>;
@@ -202,6 +215,8 @@ export class Raytracer {
   private readonly timer: GpuTimer | null;
   private readonly highlight: Highlight;
   private readonly netPass: NetPass;
+  /** Whether what highlights shapes is compiled, or being compiled. */
+  private isPrepared = false;
   /** The camera of the latest frame, and the index of what its rays have hit. */
   private latestFrame: { eye: Eye; image: number } | null = null;
   private readonly uploaded = new Map<CellLibrary, UploadedLibrary>();
@@ -265,7 +280,7 @@ export class Raytracer {
       ...{ minFilter: "linear", magFilter: "linear", mipmapFilter: "linear" },
       maxAnisotropy: MAP_SAMPLES,
     });
-    const bakedLayout = device.createBindGroupLayout({
+    this.bakedLayout = device.createBindGroupLayout({
       entries: (["storage", "uniform"] as const).map((type, binding) => ({
         ...{ binding, visibility: GPUShaderStage.COMPUTE, buffer: { type } },
       })),
@@ -288,13 +303,13 @@ export class Raytracer {
       ],
     });
 
-    const shader = device.createShaderModule({ code: RAYTRACER_WGSL });
-    this.bakePipeline = device.createComputePipeline({
-      layout: device.createPipelineLayout({
-        bindGroupLayouts: [null, this.shapesLayout, bakedLayout],
-      }),
-      compute: { module: shader, entryPoint: "bakeMain" },
+    this.showLayout = device.createBindGroupLayout({
+      entries: [{ texture: {} }, { texture: {} }, { buffer: {} }].map((entry, binding) => ({
+        ...{ binding, visibility: GPUShaderStage.FRAGMENT, ...entry },
+      })),
     });
+
+    const shader = device.createShaderModule({ code: RAYTRACER_WGSL });
     const traceLayout = device.createPipelineLayout({
       bindGroupLayouts: [cameraLayout, this.shapesLayout, this.sceneLayout, writeHits],
     });
@@ -302,28 +317,44 @@ export class Raytracer {
     const shadeLayout = device.createPipelineLayout({
       bindGroupLayouts: [cameraLayout, this.shapesLayout, this.sceneLayout, readHits],
     });
-    const createShadePipeline = (entryPoint: string, blend?: GPUBlendState) =>
-      device.createRenderPipeline({
+    const compileShade = (entryPoint: string, blend?: GPUBlendState) =>
+      device.createRenderPipelineAsync({
         ...{ layout: shadeLayout, vertex },
         fragment: { module: shader, entryPoint, targets: [{ format: "rgba16float", blend }] },
       });
-    // Mixes the new frame into the average, in proportion to the blend constant.
-    const mix = { srcFactor: "constant", dstFactor: "one-minus-constant" } as const;
-    this.refinePipeline = createShadePipeline("refineMain", { color: mix, alpha: mix });
-    this.followPipeline = createShadePipeline("followMain");
     this.createTracePipeline = (constants) =>
       device.createComputePipelineAsync({
         layout: traceLayout,
         compute: { module: shader, entryPoint: "traceMain", constants },
       });
+    const compile = async (): Promise<Pipelines> => {
+      // Mixes the new frame into the average, in proportion to the blend constant.
+      const mix = { srcFactor: "constant", dstFactor: "one-minus-constant" } as const;
+      const [bake, near, refine, follow, show] = await Promise.all([
+        device.createComputePipelineAsync({
+          layout: device.createPipelineLayout({
+            bindGroupLayouts: [null, this.shapesLayout, this.bakedLayout],
+          }),
+          compute: { module: shader, entryPoint: "bakeMain" },
+        }),
+        compileNearMaps(device, false),
+        compileShade("refineMain", { color: mix, alpha: mix }),
+        compileShade("followMain"),
+        device.createRenderPipelineAsync({
+          layout: device.createPipelineLayout({ bindGroupLayouts: [this.showLayout] }),
+          vertex,
+          fragment: { module: shader, entryPoint: "showMain", targets: [{ format }] },
+        }),
+      ]);
+      return { bake, near, refine, follow, show };
+    };
+    this.compiled = compile();
+    // Whoever shows a scene gets the error.
+    this.compiled.catch(() => {});
+    // Most layouts have no macros.
+    this.tracePipelineFor(false, false).catch(() => {});
     this.hitsLayouts = { write: writeHits, read: readHits };
     this.netPass = new NetPass(device, writeHits);
-    this.showPipeline = device.createRenderPipeline({
-      layout: "auto",
-      vertex,
-      fragment: { module: shader, entryPoint: "showMain", targets: [{ format }] },
-    });
-
     const usage = GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST;
     this.cameraBuffer = device.createBuffer({ size: CAMERA_BYTES, usage });
     this.shareBuffer = device.createBuffer({ size: 4, usage });
@@ -383,6 +414,7 @@ export class Raytracer {
 
   /** Gets ready to sort a design that is still being read. */
   sortDesign(plan: DesignPlan, tech: Tech): DesignSorter {
+    this.tracePipelineFor(plan.macros.length > 0, false).catch(() => {});
     return new DesignSorter(this.sorter, this.mapper, plan, tech);
   }
 
@@ -394,10 +426,13 @@ export class Raytracer {
     const request = ++this.latestShow;
     // Both may not fit into the memory at once.
     this.freeScene();
-    const tiles = await TileCache.create(this.device, stored, this.tileMemory);
+    const [tiles, tracePipeline, pipelines] = await Promise.all([
+      TileCache.create(this.device, stored, this.tileMemory),
+      this.tracePipelineFor(stored.macros.length > 0, false),
+      this.compiled,
+    ]);
     if (this.latestShow !== request) return tiles.destroy();
-    const tracePipeline = await this.tracePipelineFor(stored, false);
-    if (this.latestShow !== request) return tiles.destroy();
+    this.pipelines = pipelines;
     const { min, max } = stored.layout;
     this.scene = {
       ...{ stored, tracePipeline },
@@ -409,8 +444,8 @@ export class Raytracer {
     this.hide(hidden);
   }
 
-  private tracePipelineFor({ layout }: StoredLayout, hasNet: boolean): Promise<GPUComputePipeline> {
-    const constants = { HAS_MACROS: layout.macros.length > 0 ? 1 : 0, HAS_NET: hasNet ? 1 : 0 };
+  private tracePipelineFor(hasMacros: boolean, hasNet: boolean): Promise<GPUComputePipeline> {
+    const constants = { HAS_MACROS: hasMacros ? 1 : 0, HAS_NET: hasNet ? 1 : 0 };
     const key = Object.values(constants).join();
     const pipeline = this.tracePipelines.get(key) ?? this.createTracePipeline(constants);
     this.tracePipelines.set(key, pipeline);
@@ -491,9 +526,13 @@ export class Raytracer {
     this.device.queue.writeBuffer(this.upload(scene.stored.layout.library).rects, 0, rects);
     scene.tiles.takeNets();
     // Compiling takes a while, so don't wait until the first of them is highlighted.
-    void this.tracePipelineFor(scene.stored, true).catch(() => {});
+    this.tracePipelineFor(scene.stored.macros.length > 0, true).catch(() => {});
+    this.nearPipelineForNets().catch(() => {});
   }
 
+  private nearPipelineForNets(): Promise<GPUComputePipeline> {
+    return (this.nearNetPipeline ??= compileNearMaps(this.device, true));
+  }
   /**
    * Highlights a large net wherever rays find it, or none. Everything else gets darker. First, this draws
    * maps of the net. Returns whether there is a new image now, so that frames have to follow.
@@ -514,8 +553,9 @@ export class Raytracer {
     if (isSame && missing.length === 0) return false;
 
     const isOutdated = () => this.latestNet !== request || this.scene !== scene;
-    const [tracePipeline, drawn] = await Promise.all([
-      this.tracePipelineFor(scene.stored, true),
+    const [tracePipeline, nearPipeline, drawn] = await Promise.all([
+      this.tracePipelineFor(scene.stored.macros.length > 0, true),
+      this.nearPipelineForNets(),
       drawNetMaps(this.device, this.mapper, scene.stored, marks.masks, missing, isOutdated),
     ]);
     if (isOutdated()) return false;
@@ -524,7 +564,7 @@ export class Raytracer {
     const { columnCount } = scene.stored.layout.library;
     const versionBytes = Math.ceil(columnCount / COLUMN_STEP) * COLUMN_STEP * COLUMN_BYTES;
     this.net = {
-      ...{ marks, maps, tracePipeline },
+      ...{ marks, maps, tracePipeline, nearPipeline },
       rows: this.createBuffer("rows with a net", marks.rows),
       columns: this.device.createBuffer({
         ...{ label: "columns with a net", usage: GPUBufferUsage.STORAGE },
@@ -579,11 +619,7 @@ export class Raytracer {
     });
     const createImage = ({ view }: { view: GPUTextureView }, other: GPUTextureView): Image => ({
       ...{ view, isEmpty: true },
-      show: this.createGroup(
-        this.showPipeline.getBindGroupLayout(0),
-        [],
-        [other, view, { buffer: this.shareBuffer }],
-      ),
+      show: this.createGroup(this.showLayout, [], [other, view, { buffer: this.shareBuffer }]),
     });
     this.highlight.setHits(hits);
     this.netPass.resize(width, height);
@@ -621,10 +657,19 @@ export class Raytracer {
     this.draw(camera, isMoving, timer);
     screen.images[this.latest].isEmpty = false;
     if (!isMoving) this.sampleCount++;
+    this.prepareSelection();
     const [times, maps] = await Promise.all([timer?.read(), this.visible?.near.takeTime() ?? 0]);
     if (!times) return null;
     this.latestTime = times.reduce((sum, time) => sum + time, 0);
     return { maps, trace: times[TRACE], shade: times[SHADE], show: times[SHOW] };
+  }
+
+  /** Gets ready to highlight shapes, as soon as there is an image. */
+  private prepareSelection(): void {
+    if (this.isPrepared) return;
+    this.isPrepared = true;
+    // Shapes that are selected before that wait for the same shaders, and get the error.
+    for (const part of [this.highlight, this.netPass]) part.prepare().catch(() => {});
   }
 
   /** Draws a frame into the latest image. */
@@ -678,7 +723,7 @@ export class Raytracer {
       ],
       timestampWrites: timer?.passes(SHADE, { isFirst: !hasNet, isLast: true }),
     });
-    shade.setPipeline(isMoving ? this.followPipeline : this.refinePipeline);
+    shade.setPipeline(isMoving ? this.pipelines.follow : this.pipelines.refine);
     setGroups(shade, screen.readHits);
     const share = 1 / (sampleCount + 1);
     shade.setBlendConstant([share, share, share, share]);
@@ -704,7 +749,7 @@ export class Raytracer {
       ],
       timestampWrites,
     });
-    show.setPipeline(this.showPipeline);
+    show.setPipeline(this.pipelines.show);
     show.setBindGroup(0, image.show);
     show.draw(3);
     if (scene && latestFrame) {
@@ -812,6 +857,7 @@ export class Raytracer {
       ...([this.device, tiles, stored.tiles] as const),
       ...([planNearMaps(layout.loose, places, maps ?? NO_MAPS), mapped] as const),
       NearMaps.acrossFor(this.canvas.width, this.canvas.height),
+      this.net?.nearPipeline ?? this.pipelines.near,
       this.net?.marks.masks ?? null,
     );
   }
@@ -896,11 +942,10 @@ export class Raytracer {
     const baking = this.createBuffer("baking", numbers, GPUBufferUsage.UNIFORM);
     const encoder = this.device.createCommandEncoder();
     const pass = encoder.beginComputePass();
-    pass.setPipeline(this.bakePipeline);
+    pass.setPipeline(this.pipelines.bake);
     pass.setBindGroup(1, shapes);
     const baked = { buffer, offset, size: columnCount * COLUMN_BYTES };
-    const layout = this.bakePipeline.getBindGroupLayout(2);
-    pass.setBindGroup(2, this.createGroup(layout, [], [baked, { buffer: baking }]));
+    pass.setBindGroup(2, this.createGroup(this.bakedLayout, [], [baked, { buffer: baking }]));
     pass.dispatchWorkgroups(Math.ceil(columnCount / BAKE_WORKGROUP_SIZE));
     pass.end();
     this.device.queue.submit([encoder.finish()]);

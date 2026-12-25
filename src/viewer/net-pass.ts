@@ -1,7 +1,7 @@
 import type { Box } from "./drawings";
 import { NET_PASS_WGSL } from "./net-pass.wgsl";
 import { VIEW_BYTES, viewData, type EyeInUnits } from "./projection";
-
+import { LatePipelines } from "./shaders";
 /** What a net covers on a layer. Lengths are in grid units, from the corner of the first site. */
 export interface NetLayer {
   /** Index into `Tech.layers`. */
@@ -23,8 +23,8 @@ const DEPTH_FORMAT = "depth32float";
  * no memory.
  */
 export class NetPass {
-  private readonly copyPipeline: GPURenderPipeline;
-  private readonly boxPipeline: GPURenderPipeline;
+  /** The first one copies what the rays have hit, and the second one draws boxes. */
+  private readonly pipelines: LatePipelines;
   private readonly layout: GPUBindGroupLayout;
   private readonly view: GPUBuffer;
   private boxes: { buffer: GPUBuffer; count: number } | null = null;
@@ -48,36 +48,45 @@ export class NetPass {
         { binding: 1, visibility: FRAGMENT, texture: { sampleType: "uint" } },
       ],
     });
-    const layout = device.createPipelineLayout({ bindGroupLayouts: [this.layout] });
-    const shader = device.createShaderModule({ code: NET_PASS_WGSL });
-    const targets = [{ format: "r32uint" as const }];
-    this.copyPipeline = device.createRenderPipeline({
-      layout,
-      vertex: { module: shader, entryPoint: "everywhere" },
-      fragment: { module: shader, entryPoint: "copyMain", targets },
-      depthStencil: { format: DEPTH_FORMAT, depthWriteEnabled: false, depthCompare: "always" },
-    });
-    this.boxPipeline = device.createRenderPipeline({
-      layout,
-      vertex: {
-        ...{ module: shader, entryPoint: "boxCorner" },
-        buffers: [
-          {
-            ...{ arrayStride: BOX_BYTES, stepMode: "instance" },
-            attributes: [
-              { shaderLocation: 0, offset: 0, format: "sint32x2" },
-              { shaderLocation: 1, offset: 8, format: "sint32x2" },
-              { shaderLocation: 2, offset: 16, format: "float32x2" },
-              { shaderLocation: 3, offset: 24, format: "uint32" },
+    this.pipelines = new LatePipelines(device, () => {
+      const layout = device.createPipelineLayout({ bindGroupLayouts: [this.layout] });
+      const shader = device.createShaderModule({ code: NET_PASS_WGSL });
+      const targets = [{ format: "r32uint" as const }];
+      return [
+        {
+          layout,
+          vertex: { module: shader, entryPoint: "everywhere" },
+          fragment: { module: shader, entryPoint: "copyMain", targets },
+          depthStencil: { format: DEPTH_FORMAT, depthWriteEnabled: false, depthCompare: "always" },
+        },
+        {
+          layout,
+          vertex: {
+            ...{ module: shader, entryPoint: "boxCorner" },
+            buffers: [
+              {
+                ...{ arrayStride: BOX_BYTES, stepMode: "instance" },
+                attributes: [
+                  { shaderLocation: 0, offset: 0, format: "sint32x2" },
+                  { shaderLocation: 1, offset: 8, format: "sint32x2" },
+                  { shaderLocation: 2, offset: 16, format: "float32x2" },
+                  { shaderLocation: 3, offset: 24, format: "uint32" },
+                ],
+              },
             ],
           },
-        ],
-      },
-      fragment: { module: shader, entryPoint: "boxMain", targets },
-      depthStencil: { format: DEPTH_FORMAT, depthWriteEnabled: true, depthCompare: "greater" },
+          fragment: { module: shader, entryPoint: "boxMain", targets },
+          depthStencil: { format: DEPTH_FORMAT, depthWriteEnabled: true, depthCompare: "greater" },
+        },
+      ];
     });
     const usage = GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST;
     this.view = device.createBuffer({ size: VIEW_BYTES, usage });
+  }
+
+  /** Compiles what draws nets, so that the first one doesn't have to wait for it. */
+  prepare(): Promise<void> {
+    return this.pipelines.prepare();
   }
 
   get bytes(): number {
@@ -142,9 +151,10 @@ export class NetPass {
       },
     });
     pass.setBindGroup(0, screen.read);
-    pass.setPipeline(this.copyPipeline);
+    const [copy, draw] = this.pipelines.all;
+    pass.setPipeline(copy);
     pass.draw(3);
-    pass.setPipeline(this.boxPipeline);
+    pass.setPipeline(draw);
     pass.setVertexBuffer(0, boxes.buffer);
     pass.draw(18, boxes.count);
     pass.end();

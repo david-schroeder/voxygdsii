@@ -50,6 +50,7 @@ export interface StoredLayer {
 
 /** Sorts a layout that has nothing but cells. */
 export async function storeCells(sorter: Sorter, layout: Layout): Promise<StoredLayout> {
+  await sorter.ready;
   const start = performance.now();
   const { starts, placed } = await sorter.sortCells(layout);
   return {
@@ -73,7 +74,7 @@ export class DesignSorter {
   /** Draws macros on the maps of the design. */
   private readonly stamps: MacroStamps | null;
   /** The GPU sorts one batch at a time, because that takes several times the batch's memory. */
-  private queue = Promise.resolve();
+  private queue: Promise<unknown>;
   private sortTime = 0;
 
   constructor(
@@ -82,6 +83,7 @@ export class DesignSorter {
     { layers, extent, nmPerUnit, macros }: DesignPlan,
     tech: Tech,
   ) {
+    this.queue = Promise.all([sorter.ready, mapper.ready]);
     this.tiles = tilesIn(extent ?? [0, 0, 1, 1]);
     this.plan = extent && mapper.plan(layers, extent, { tech, nmPerUnit });
     this.macros = macros.map(({ extent }) => ({ tiles: tilesIn(extent), layers: new Map() }));
@@ -94,8 +96,9 @@ export class DesignSorter {
    * or else to the design. Those of macros have to come first.
    */
   add(batch: LayerBatch, macro: number | null): Promise<void> {
-    this.queue = this.queue.then(() => this.sort(batch, macro));
-    return this.queue;
+    const sorted = this.queue.then(() => this.sort(batch, macro));
+    this.queue = sorted;
+    return sorted;
   }
 
   private async sort({ grid, batch }: LayerBatch, macro: number | null): Promise<void> {
