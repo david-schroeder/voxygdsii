@@ -199,6 +199,28 @@ export function tilesAt([x0, y0, x1, y1]: Box, { x, y, columns, rows }: TileArea
 /** Squares list copies that are this close, so that rounding can't make a ray miss one. */
 const MARGIN = 64;
 
+type Copied = Pick<Macro, "extent" | "copies">;
+
+/** The maps of all copies that are still in use, by the list of the first macro. */
+const copyMaps = new WeakMap<Int32Array, { macros: Copied[]; map: CopyMap }>();
+
+/** Previews of a layout have the same copies as the finished one, so they share the map of them. */
+export function copyMapOf(macros: Copied[]): CopyMap {
+  if (macros.length === 0) return new CopyMap(macros);
+  const [{ copies }] = macros;
+  const known = copyMaps.get(copies);
+  const isSame =
+    known?.macros.length === macros.length &&
+    known.macros.every(
+      ({ copies, extent }, i) =>
+        copies === macros[i].copies && extent.every((v, axis) => v === macros[i].extent[axis]),
+    );
+  if (isSame) return known.map;
+  const map = new CopyMap(macros);
+  copyMaps.set(copies, { macros, map });
+  return map;
+}
+
 /** Finds the copies of macros at a place. They are numbered macro by macro. */
 export class CopyMap {
   /** The macro of each copy, and where the copy is in the macro's list. */
@@ -208,7 +230,7 @@ export class CopyMap {
   readonly boxes: Int32Array;
   readonly map: BoxMap;
 
-  constructor(macros: Pick<Macro, "extent" | "copies">[]) {
+  constructor(macros: Copied[]) {
     const count = macros.reduce((sum, { copies }) => sum + copies.length / COPY_NUMBERS, 0);
     this.macroOf = new Uint32Array(count);
     this.placeOf = new Uint32Array(count);

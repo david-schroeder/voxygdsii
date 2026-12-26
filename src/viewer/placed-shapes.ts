@@ -5,7 +5,14 @@ import { rectsOn, type CellInfo } from "./cell-library";
 import { turnBox, type Box } from "./drawings";
 import { FlatCells } from "./flat-cells";
 import type { Layout } from "./layout";
-import { boxInCopy, boxOfCopy, COPY_NUMBERS, CopyMap, unpackOrientation } from "./macros";
+import {
+  boxInCopy,
+  boxOfCopy,
+  COPY_NUMBERS,
+  copyMapOf,
+  unpackOrientation,
+  type CopyMap,
+} from "./macros";
 import { RowCells } from "./row-cells";
 import { GroupMap, PLACED_NUMBERS } from "./rows";
 import type { StoredLayout } from "./stored-layout";
@@ -80,7 +87,7 @@ export class PlacedShapes {
         own.map((grid) => ({ grid, tiles: layers[placeOf.get(grid.layer)!] })),
       );
     });
-    this.copies = new CopyMap(layout.macros);
+    this.copies = copyMapOf(layout.macros);
     for (const [name, info] of library.cells) this.kinds[info.index] = { info, name };
     const { groups, placedGroups } = layout;
     this.rows = groups.map((group) => new RowCells(stored, this.kinds, group));

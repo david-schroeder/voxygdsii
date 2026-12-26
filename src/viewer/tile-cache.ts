@@ -3,10 +3,10 @@ import type { Box } from "./drawings";
 import {
   boxInCopy,
   boxInTile,
-  boxOfCopy,
   COPY_NUMBERS,
-  CopyMap,
+  copyMapOf,
   tilesAt,
+  type CopyMap,
   type Macro,
 } from "./macros";
 import type { StoredLayout, StoredTiles } from "./stored-layout";
@@ -260,8 +260,8 @@ class TileSource {
   readonly copyLists: CopyLists;
   /** The design and its macros, with the number of their first tile. */
   private readonly groups: { first: number; layers: TiledLayer[] }[] = [];
-  /** The tiles of macros that rays need in each tile of the design. */
-  private readonly inMacros = new Map<number, Set<number>>();
+  /** The tiles of macros that rays need in a tile of the design, for those that were needed so far. */
+  private readonly inMacros = new Map<number, number[]>();
   /** The grids of the design and of each macro, and the box around what is in them. */
   private readonly areas: { area: TileArea; extent: Box }[];
   private readonly copyMap: CopyMap;
@@ -297,7 +297,7 @@ class TileSource {
       { area: tiles, extent: [-Infinity, -Infinity, Infinity, Infinity] },
       ...macros.map(({ tiles }, i) => ({ area: tiles, extent: layout.macros[i].extent })),
     ];
-    this.copyMap = new CopyMap(layout.macros);
+    this.copyMap = copyMapOf(layout.macros);
     const { map, macroOf, placeOf, count: copyCount } = this.copyMap;
     // Without copies, there is nothing to find.
     const [firsts, list] = copyCount > 0 ? [map.starts, map.listed] : [[], []];
@@ -315,38 +315,49 @@ class TileSource {
     this.sizes.forEach((size, i) => (this.fixed[1 + i] = size > 0 ? NOT_LOADED : EMPTY));
     this.fixed.set(firsts, starts);
     this.fixed.set(list, listed);
-    macroOf.forEach((macro, i) => {
-      const place = layout.macros[macro].copies.subarray(placeOf[i], placeOf[i] + COPY_NUMBERS);
-      signed.set([...place, macro], copies + i * (COPY_NUMBERS + 1));
-    });
+    for (let i = 0, next = copies; i < copyCount; i++) {
+      const place = layout.macros[macroOf[i]].copies;
+      for (let k = 0; k < COPY_NUMBERS; k++) signed[next++] = place[placeOf[i] + k];
+      signed[next++] = macroOf[i];
+    }
     for (const [i, { extent }] of layout.macros.entries()) {
       const { x, y, columns, rows } = macros[i].tiles;
       const { layers } = macros[i];
       const numbers = [...extent, x, y, columns, rows, 1 + firstTiles[i], layersIn(layers)];
       signed.set(numbers, macroNumbers + i * MACRO_NUMBERS);
-      this.findTiles(tiles, layout.macros[i], macros[i].tiles, firstTiles[i]);
     }
   }
 
-  /** Finds out in which tiles of the design the tiles of a macro are. */
-  private findTiles(area: TileArea, macro: Macro, own: TileArea, first: number): void {
-    for (let i = 0; i < own.columns * own.rows; i++) {
-      if (this.sizes[first + i] === 0) continue;
-      const box = boxInTile(macro, own, i);
-      for (let at = 0; at < macro.copies.length; at += COPY_NUMBERS) {
-        for (const tile of tilesAt(boxOfCopy(box, macro.copies, at), area)) {
-          const known = this.inMacros.get(tile);
-          if (known) known.add(first + i);
-          else this.inMacros.set(tile, new Set([first + i]));
-        }
-      }
-    }
+  /** Finds the tiles of macros that are in a tile of the design. */
+  private tilesInCopies(tile: number): number[] {
+    const known = this.inMacros.get(tile);
+    if (known) return known;
+    const [design] = this.areas;
+    const box = boxInTile(design, design.area, tile);
+    const { map, macroOf, placeOf } = this.copyMap;
+    const found = new Set<number>();
+    map.find(box, (index) => {
+      const macro = macroOf[index];
+      const { area, extent } = this.areas[1 + macro];
+      const { first } = this.groups[1 + macro];
+      const [x0, y0, x1, y1] = boxInCopy(box, this.macros[macro].copies, placeOf[index]);
+      const own: Box = [
+        Math.max(x0, extent[0]),
+        Math.max(y0, extent[1]),
+        Math.min(x1, extent[2]),
+        Math.min(y1, extent[3]),
+      ];
+      for (const i of tilesAt(own, area)) if (this.sizes[first + i] > 0) found.add(first + i);
+    });
+    const tiles = [...found];
+    this.inMacros.set(tile, tiles);
+    return tiles;
   }
 
   /** Adds the tiles of macros that are in some tiles of the design. */
   withMacros(tiles: number[]): number[] {
-    if (this.inMacros.size === 0) return tiles;
-    return [...new Set(tiles.flatMap((tile) => [tile, ...(this.inMacros.get(tile) ?? [])]))];
+    if (this.copyMap.count === 0) return tiles;
+    return [...new Set(tiles.flatMap((tile) => [tile, ...this.tilesInCopies(tile)]))];
   }
 
   partsIn(box: Box): TilePart[] {
