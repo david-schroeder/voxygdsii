@@ -299,6 +299,8 @@ const LEVEL_MIX = ${LEVEL_MIX};
 const COLUMN_PIXELS = 2.0;
 
 const SQUARE_PIXELS = f32(${SQUARE_PIXELS});
+// Heights that differ by less than this are the same, in grid units.
+const HEIGHT_MARGIN = 0.01;
 // Most places to look at in a map while a ray passes a layer.
 const MAP_STEPS = 8.0;
 
@@ -1104,16 +1106,12 @@ fn widthAt(distance: f32) -> f32 {
   return distance * camera.pixelWidth / sqrt(f32(1 + camera.samples));
 }
 
-// The average of what a wide ray sees of the shapes outside the cells, and of the cells behind.
-// It blends the layers by how much of them is covered around the ray. That treats them as
-// independent of each other.
+// The average of what a wide ray sees of the shapes outside the cells, up to the closest cell. It
+// blends the layers by how much of them is covered around the ray. That treats them as independent of
+// each other.
 fn blendLayers(ray: Ray, width: f32, level: u32, noise: f32) -> Nearest {
   let isDown = ray.direction.z < 0;
   let entrance = select(2u, 1u, isDown);
-  if (!isDown) {
-    let cell = intersectRows(ray, noise, 1e30);
-    if (cell.surface != 0) { return cell; }
-  }
 
   // A ray's footprint gets longer the flatter it hits the ground. It is half as wide as a pixel,
   // because images are averages of several rays per pixel.
@@ -1131,13 +1129,28 @@ fn blendLayers(ray: Ray, width: f32, level: u32, noise: f32) -> Nearest {
   var color = vec3f(0);
   var distance = 0.0;
   var lowest = 0.0;
-  for (var i = 0u; i < coverage.count && open > 0.01; i++) {
-    let index = select(i, coverage.count - 1 - i, isDown);
+  // Metal is above the cells, but blocks like SRAMs also have layers beside and below them. So the ray
+  // looks for cells once it gets to their height, unless something hides them.
+  var cell = Nearest(1e30, 0);
+  var hasSearched = false;
+  for (var i = 0u; open > 0.01; i++) {
+    let isLast = i == coverage.count;
+    let place = min(i, coverage.count - 1);
+    let index = select(place, coverage.count - 1 - place, isDown);
     let layer = coverage.list[index];
+    let isAtCells = select(layer.bottom > block.bottom - HEIGHT_MARGIN,
+                           layer.top < block.top + HEIGHT_MARGIN, isDown);
+    if (!hasSearched && (isLast || isAtCells)) {
+      hasSearched = true;
+      let found = intersectRows(ray, noise, 1e30);
+      if (found.surface != 0) { cell = found; }
+    }
+    if (isLast) { break; }
     let number = layer.layer & 0xff;
     let height = layer.top - layer.bottom;
     let enter = (select(layer.bottom, layer.top, isDown) - ray.origin.z) * ray.inverse.z;
     let leave = (select(layer.top, layer.bottom, isDown) - ray.origin.z) * ray.inverse.z;
+    if (enter >= cell.distance) { continue; }
     let steps = clamp(ceil(height * length(slopes) / max(width, square)), 1, MAP_STEPS);
     // The walls that the ray passes in a step where everything is covered.
     let walls = layer.walls * slopes * height / steps;
@@ -1155,7 +1168,9 @@ fn blendLayers(ray: Ray, width: f32, level: u32, noise: f32) -> Nearest {
       open *= 1 - reached;
     }
     for (var step = 1.0; step <= steps && open > 0.01; step += 1) {
-      let shares = coveredShare(ray, mix(enter, leave, step / steps), index, level, along, across);
+      let at = mix(enter, leave, step / steps);
+      if (at > cell.distance) { break; }
+      let shares = coveredShare(ray, at, index, level, along, across);
       let share = shares.x;
       // The ray is between the shapes here, so the walls of small ones are in the rest of the square.
       // If shapes are larger than squares, the ray goes through a wall where the share rises.
@@ -1170,17 +1185,12 @@ fn blendLayers(ray: Ray, width: f32, level: u32, noise: f32) -> Nearest {
     lowest = enter;
   }
 
-  var behind = Nearest(1e30, 0);
-  if (isDown && open > 0.01) {
-    let cell = intersectRows(ray, noise, 1e30);
-    if (cell.surface != 0) { behind = cell; }
-  }
-  if (open == 1) { return behind; }
+  if (open == 1) { return cell; }
   // Between sparse shapes, the last layer is as good as any. They are all close to each other.
-  if (distance == 0) { distance = min(behind.distance, lowest); }
+  if (distance == 0) { distance = min(cell.distance, lowest); }
   // Average colors are already as dark as they should be.
-  let isBright = !HAS_NET || behind.surface == 0 || (behind.surface & (IS_COLUMN | IS_NET)) != 0;
-  color += open * shade(behind.surface) * select(camera.others, 1, isBright);
+  let isBright = !HAS_NET || cell.surface == 0 || (cell.surface & (IS_COLUMN | IS_NET)) != 0;
+  color += open * shade(cell.surface) * select(camera.others, 1, isBright);
   return Nearest(distance, columnColor(pow(color, vec3f(1 / 2.2))));
 }
 

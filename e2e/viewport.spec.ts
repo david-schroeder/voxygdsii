@@ -321,6 +321,46 @@ test("keeps the color of metal when zooming out to where maps replace the shapes
   far.forEach((value, i) => expect(Math.abs(value - near[i])).toBeLessThan(4));
 });
 
+test("shows cells above other layers, near and far, on and off the rows", async ({ page }) => {
+  await warmUpGpu(page);
+  await captureFrames(page);
+  await page.goto("/");
+  await expect(fact(page, "Standard cells")).toBeVisible();
+  // ASAP7's STI lies below everything, like the outline of an SRAM. The cells are one site wide and
+  // full of M1. Half of them are in rows that are 81 nm off those of the others.
+  const outline = [0, 0, 54, 270] as const;
+  const [width, height] = [740, 148];
+  const half = (y: number) => reference("FULL", 0, y, { grid: [width, height / 2, 54, 270] });
+  const buffer = Buffer.from(
+    gdsFile({
+      FULL: [rect(100, ...outline), rect(19, ...outline)],
+      top: [rect(100, -500, -500, 40_460, 40_541), half(0), half((height / 2) * 270 + 81)],
+    }),
+  );
+  await page.getByLabel("GDSII file").setInputFiles({ name: "rows.gds", mimeType: "", buffer });
+  await expect(fact(page, "Standard cells")).toHaveText((width * height).toLocaleString("en-US"));
+  await expect(fact(page, "Cells off the rows")).toHaveText(
+    ((width * height) / 2).toLocaleString("en-US"),
+  );
+  const colors = async () => {
+    await settle(page);
+    return page.evaluate(async () => {
+      const { data, width, height } = await window.readFrame();
+      return [-20, 20].map((dy) => {
+        const at = (Math.floor(height / 2 + dy) * width + Math.floor(width / 2)) * 4;
+        return [...data.slice(at, at + 3)];
+      });
+    });
+  };
+  const near = await colors();
+  await page.mouse.move(CENTER.x, CENTER.y);
+  await page.mouse.wheel(0, 3000);
+  const far = await colors();
+  for (const color of [...near, ...far]) {
+    color.forEach((value, i) => expect(Math.abs(value - near[0][i])).toBeLessThan(6));
+  }
+});
+
 test("hides layers near and far, and keeps them hidden in other layouts", async ({ page }) => {
   await warmUpGpu(page);
   await captureFrames(page);

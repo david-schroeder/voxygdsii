@@ -184,6 +184,10 @@ To launch the app and look at it, use the `run-viewer` skill.
 - **Sharp images come before frames.** A map may only replace shapes if its squares are at most as wide
   as a pixel. Where there is none, rays search the real shapes, even if that takes longer. Coarser maps
   are only for places where the shapes aren't in GPU memory, or too far away to search.
+- **Rays look for cells at their height.** `blendLayers` goes through the layers from above, and searches
+  the cells when it gets to them. SRAMs also have layers beside and below the cells, and those hid the cells
+  while the camera was moving when they were blended first. To check that, compare moving images with
+  finished ones from the same place.
 - **Distant wires and boxes are maps.** Each layer has one, with squares that hold which share of
   them is covered, and coarser versions of it. `blendLayers` reads them instead of searching shapes.
   It treats layers as independent of each other. The maps of the whole layout are used once a pixel is
