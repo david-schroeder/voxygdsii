@@ -31,6 +31,8 @@ export class MacroStamps {
   private readonly regionTiles: number;
   private readonly squaresPerTile: number;
   private readonly sums: GPUBuffer;
+  /** A 1 for every tile that is being drawn. */
+  private readonly isDrawn: Uint8Array;
 
   constructor(
     private readonly device: GPUDevice,
@@ -41,6 +43,7 @@ export class MacroStamps {
   ) {
     this.squaresPerTile = 2 ** (TILE_BITS - plan.squareBits);
     this.regionTiles = Math.max(Math.floor(REGION_SQUARES / this.squaresPerTile), 1);
+    this.isDrawn = new Uint8Array(area.columns * area.rows);
     this.sums = device.createBuffer({
       size: (this.regionTiles * this.squaresPerTile) ** 2 * 4,
       usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
@@ -162,11 +165,15 @@ export class MacroStamps {
       });
       free.push(step);
     }
-    const window = [firstX, firstY, firstX + regionTiles, firstY + regionTiles].map(
-      (v) => v * TILE_SIZE,
-    );
+    // Other copies would be added up for nothing, and once more for each batch.
+    const mark = (value: number) => {
+      for (let i = 0; i < tiles.length; i += 4) {
+        this.isDrawn[(tiles[i + 1] - area.y) * area.columns + tiles[i] - area.x] = value;
+      }
+    };
+    mark(1);
     for (const { grid, shapes, ...stamp } of this.stamps.get(layer) ?? []) {
-      for (const { places, width, height } of placesIn(stamp, window)) {
+      for (const { places, width, height } of placesIn(stamp, area, this.isDrawn)) {
         // One square more, because copies can start anywhere in one.
         const groups = [width, height].map((v) =>
           Math.ceil((Math.ceil(v / square) + 1) / BLOCK / WORKGROUP_BLOCKS),
@@ -182,6 +189,7 @@ export class MacroStamps {
         free.push(step);
       }
     }
+    mark(0);
     const blocks = Math.ceil(squaresPerTile / BLOCK / WORKGROUP_BLOCKS);
     const step = mapper.run(encoder, "pack", {
       ...options,
@@ -202,10 +210,11 @@ export class MacroStamps {
 /** Numbers per tile of a copy: the place of the copy, the tile, and the box in it. */
 const PLACE_NUMBERS = 8;
 
-/** Lists the tiles of all copies that reach into a window, and how large they are at most. */
+/** Lists the tiles of all copies that reach into marked tiles, and how large they are at most. */
 function* placesIn(
   { macro: { copies }, boxes }: Pick<Stamp, "macro" | "boxes">,
-  window: number[],
+  area: TileArea,
+  isMarked: Uint8Array,
 ): Generator<{ places: Int32Array<ArrayBuffer>; width: number; height: number }> {
   let numbers: number[] = [];
   let [width, height] = [0, 0];
@@ -220,8 +229,9 @@ function* placesIn(
     for (let at = 0; at < copies.length; at += COPY_NUMBERS) {
       if (copies[at + 2] % 2 !== isTurned) continue;
       for (const [tile, box] of boxes.entries()) {
-        const [x0, y0, x1, y1] = boxOfCopy(box, copies, at);
-        if (x0 >= window[2] || y0 >= window[3] || x1 <= window[0] || y1 <= window[1]) continue;
+        const placed = boxOfCopy(box, copies, at);
+        if (!tilesAt(placed, area).some((tile) => isMarked[tile] === 1)) continue;
+        const [x0, y0, x1, y1] = placed;
         numbers.push(copies[at], copies[at + 1], copies[at + 2], tile, ...box);
         [width, height] = [Math.max(width, x1 - x0), Math.max(height, y1 - y0)];
         if (numbers.length === MOST_GROUPS * PLACE_NUMBERS) yield take();
