@@ -19,6 +19,7 @@ declare global {
   interface Window {
     gpuWork: { libraryBuffers: number; submits: number };
     savedFrame: ImageData;
+    savedFrames: ImageData[];
     isSlow: boolean;
     isBroken?: boolean;
   }
@@ -1156,30 +1157,43 @@ for (const isNested of [false, true]) {
       await settle(page);
     };
     const repeated = page.getByRole("term").filter({ hasText: "Repeated blocks" });
+    // Compares images in the page, because it takes long to get them out of there.
+    const save = () =>
+      page.evaluate(async () => {
+        window.savedFrames = [...(window.savedFrames ?? []), await window.readFrame()];
+      });
     const look = async (name: string, buffer: Buffer) => {
       await show(name, buffer);
-      const frames = [await page.evaluate(async () => [...(await window.readFrame()).data])];
+      await save();
       await page.mouse.move(CENTER.x + 60, CENTER.y - 40);
       // Both closer, where rays see the shapes, and far away, where they see the maps.
       for (const distance of [-2500, 4500]) {
         await page.mouse.wheel(0, distance);
         await settle(page);
-        frames.push(await page.evaluate(async () => [...(await window.readFrame()).data]));
+        await save();
       }
-      return frames;
     };
     // With names of their own, the blocks aren't copies of each other.
-    const apart = await look("apart.gds", design(false));
+    await look("apart.gds", design(false));
     await expect(repeated).toHaveCount(0);
-    const copies = await look("copies.gds", design(true));
+    await look("copies.gds", design(true));
     await expect(fact(page, "Repeated blocks")).toHaveText(
       isNested ? "36 copies of 2" : "12 copies of 1",
     );
-    for (const [i, frame] of copies.entries()) {
-      const off = frame.filter((value, at) => Math.abs(value - apart[i][at]) > 8).length;
-      const drawn = frame.filter((value, at) => Math.abs(value - frame[at % 4]) > 20).length;
-      expect(drawn / frame.length).toBeGreaterThan(0.02);
-      expect(off / frame.length).toBeLessThan(0.001);
+    const shares = await page.evaluate(() => {
+      const frames = window.savedFrames.map(({ data }) => data);
+      const views = frames.length / 2;
+      return frames.slice(views).map((frame, i) => {
+        const apart = frames[i];
+        const off = frame.filter((value, at) => Math.abs(value - apart[at]) > 8).length;
+        const drawn = frame.filter((value, at) => Math.abs(value - frame[at % 4]) > 20).length;
+        return { off: off / frame.length, drawn: drawn / frame.length };
+      });
+    });
+    expect(shares).toHaveLength(3);
+    for (const { off, drawn } of shares) {
+      expect(drawn).toBeGreaterThan(0.02);
+      expect(off).toBeLessThan(0.001);
     }
   });
 }

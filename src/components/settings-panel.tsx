@@ -40,11 +40,12 @@ export function SettingsPanel(props: Props) {
             <h2>Highlighting</h2>
             <label title="How much shows of what isn’t selected, while “Darken rest” is on. With 0%, there is only the selection.">
               <span>
-                Opacity of the rest <output>{restOpacity}%</output>
+                Opacity of the rest <span>{restOpacity}%</span>
               </span>
               <input
                 type="range"
                 aria-label="Opacity of the rest"
+                aria-valuetext={`${restOpacity}%`}
                 max={MOST_OPACITY}
                 step={5}
                 value={restOpacity}

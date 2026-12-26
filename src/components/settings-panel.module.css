@@ -44,13 +44,13 @@
   color: var(--muted);
 }
 
-.sections label > span:has(output) {
+.sections label > span:has(> span) {
   display: flex;
   justify-content: space-between;
   color: var(--muted);
 }
 
-.sections output {
+.sections label > span > span {
   font-variant-numeric: tabular-nums;
   color: var(--foreground);
 }
