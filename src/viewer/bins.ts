@@ -45,7 +45,7 @@ export class BinChooser {
    * of w * h, x * h, w * y and x * y.
    */
   private readonly squares = new Float64Array(SIDE ** 2 * 4);
-  /** The same for squares next to each other that a bin can cover, and for all of them. */
+  /** The same for squares next to each other that a bin can cover, if they are needed, and for all of them. */
   private readonly groups: Group[] = [
     ...Array.from({ length: MOST_WIDE + 1 }, (_, wide) => groupOf(wide, 0)),
     ...Array.from({ length: MOST_HIGH }, (_, high) => groupOf(0, high + 1)),
@@ -86,7 +86,7 @@ export class BinChooser {
   }
 
   private addUp(boxes: Uint32Array): void {
-    const { squares, filled, groups, whole } = this;
+    const { squares, filled, whole } = this;
     const bits = this.tileBits - SIDE_BITS;
     const size = 2 ** bits;
     for (let i = 0; i < boxes.length; i += 4) {
@@ -109,29 +109,37 @@ export class BinChooser {
       }
     }
     for (const at of filled) {
-      for (const { sums, wide, high } of groups) {
-        const target = placeIn(at, wide, high);
-        for (let i = 0; i < 4; i++) sums[target + i] += squares[at + i];
-      }
       for (let i = 0; i < 4; i++) whole[i] += squares[at + i];
     }
   }
 
-  private clear(): void {
-    for (const at of this.filled) {
-      this.squares.fill(0, at, at + 4);
-      for (const { sums, wide, high } of this.groups) {
-        const target = placeIn(at, wide, high);
-        sums.fill(0, target, target + 4);
-      }
+  /** Adds up the squares that each bin covers together. */
+  private sumsFor(wide: number, high: number): Float64Array {
+    const { squares, filled, groups } = this;
+    const group = groups.find((group) => group.wide === wide && group.high === high)!;
+    const { sums } = group;
+    if (group.isKnown) return sums;
+    group.isKnown = true;
+    for (const at of filled) {
+      const target = placeIn(at, wide, high);
+      for (let i = 0; i < 4; i++) sums[target + i] += squares[at + i];
     }
+    return sums;
+  }
+
+  private clear(): void {
+    this.squares.fill(0);
     this.whole.fill(0);
     this.filled = [];
+    for (const group of this.groups) {
+      if (group.isKnown) group.sums.fill(0);
+      group.isKnown = false;
+    }
   }
 
   /** How many shapes a bin has where the tile is most crowded. */
   private mostIn([x, y]: BinBits, wires: WireSums | null): number {
-    const { tileBits, filled, groups } = this;
+    const { tileBits, filled } = this;
     const bits = tileBits - SIDE_BITS;
     let onWires = 0;
     if (wires) {
@@ -140,7 +148,7 @@ export class BinChooser {
       onWires = ((length + (ends / 2) * size) * (width + across)) / 4 ** tileBits;
     }
     const [wide, high] = [Math.max(x - bits, 0), Math.max(y - bits, 0)];
-    const { sums } = groups.find((group) => group.wide === wide && group.high === high)!;
+    const sums = this.sumsFor(wide, high);
     const area = 2 ** (2 * bits + wide + high);
     let most = 0;
     for (const at of filled) {
@@ -169,10 +177,11 @@ interface Group {
   wide: number;
   high: number;
   sums: Float64Array;
+  isKnown: boolean;
 }
 
 function groupOf(wide: number, high: number): Group {
-  return { wide, high, sums: new Float64Array(SIDE ** 2 * 4) };
+  return { wide, high, sums: new Float64Array(SIDE ** 2 * 4), isKnown: false };
 }
 
 /** Where the sums of a group are, given where those of one of its squares are. */

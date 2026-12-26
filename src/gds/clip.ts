@@ -6,6 +6,8 @@ type Rects = Int32Array;
 /** The area is worked on in strips from bottom to top that are 2 ** STRIP_BITS units wide. */
 const STRIP_BITS = 14;
 const STRIP = 2 ** STRIP_BITS;
+/** Strips go from left to right instead if that cuts shapes into this many times fewer pieces. */
+const WORTH_TURNING = 2;
 
 /**
  * Like `toRects`, for millions of rectangles: merges shapes, keeps only what is inside `keep` and
@@ -17,6 +19,46 @@ export function clipRects(
   keep: Rects | null,
   cut: Rects | null,
   onShare: (share: number) => void = () => {},
+): RecordList {
+  if (!shouldTurn(shapes)) return clipUpright(shapes, keep, cut, onShare);
+  const [ownShapes, ownKeep, ownCut] = [shapes, keep, cut].map((rects) => rects && turned(rects));
+  const clipped = clipUpright(ownShapes!, ownKeep, ownCut, onShare);
+  for (const chunk of clipped.chunks()) turn(chunk);
+  return clipped;
+}
+
+/** Whether most shapes are long and lie on their side, like every second layer of a power grid. */
+function shouldTurn(shapes: Rects): boolean {
+  let [upright, lying] = [0, 0];
+  for (let i = 0; i < shapes.length; i += 4) {
+    upright += 1 + (shapes[i + 2] - shapes[i]) / STRIP;
+    lying += 1 + (shapes[i + 3] - shapes[i + 1]) / STRIP;
+  }
+  return upright > lying * WORTH_TURNING;
+}
+
+function turned(rects: Rects): Rects {
+  const copy = rects.slice();
+  turn(copy);
+  return copy;
+}
+
+/** Swaps x and y. */
+function turn(rects: Rects): void {
+  for (let i = 0; i < rects.length; i += 4) {
+    const [x0, y0, x1, y1] = [rects[i], rects[i + 1], rects[i + 2], rects[i + 3]];
+    rects[i] = y0;
+    rects[i + 1] = x0;
+    rects[i + 2] = y1;
+    rects[i + 3] = x1;
+  }
+}
+
+function clipUpright(
+  shapes: Rects,
+  keep: Rects | null,
+  cut: Rects | null,
+  onShare: (share: number) => void,
 ): RecordList {
   const clipped = new RecordList();
   if (shapes.length === 0) return clipped;

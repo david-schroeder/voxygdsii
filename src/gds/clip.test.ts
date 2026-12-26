@@ -44,6 +44,26 @@ describe("clipRects", () => {
     expect(clip([], fins)).toEqual([]);
   });
 
+  test("doesn't cut long straps, whichever way they run", () => {
+    const end = 1000 * STRIP;
+    const straps = Array.from({ length: 50 }, (_, i) => [0, i * 1000, end, i * 1000 + 400]);
+    // One goes up between two of them and one through the others.
+    const across = [
+      [500, 200, 700, 1100],
+      [end / 2, 5100, end / 2 + 300, 60_000],
+    ];
+    const flip = (rects: number[][]) => rects.map(([x0, y0, x1, y1]) => [y0, x0, y1, x1]);
+    const lying = clip([...straps, ...across], undefined, [[900, 0, 950, 300]]);
+    const upright = clip(flip([...straps, ...across]), undefined, [[0, 900, 300, 950]]);
+    const sort = (rects: number[][]) => rects.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+    expect(sort(flip(lying))).toEqual(sort(upright));
+    expect(lying.length).toBeLessThan(200);
+    const area = (rects: number[][]) =>
+      rects.reduce((sum, [x0, y0, x1, y1]) => sum + (x1 - x0) * (y1 - y0), 0);
+    const gaps = 44 * 600 + 10_600;
+    expect(area(lying)).toBe(50 * 400 * end + 200 * 600 + 300 * gaps - 50 * 300);
+  });
+
   test("merges what overlaps or touches", () => {
     const halves = [
       [0, 0, 6, 100],
