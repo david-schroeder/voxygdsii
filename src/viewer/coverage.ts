@@ -25,6 +25,8 @@ const LEVELS = 6;
 const SIZE_STEP = BLOCK * 2 ** (LEVELS - 1);
 /** Size of the shader's struct `Sizes`. */
 const SIZES_BYTES = 160;
+/** Where `Sizes.first` is, counted in numbers. */
+const FIRST_NUMBER = 17;
 
 // Ends of a via that metal covers.
 const COVERED_TOP = 1;
@@ -240,10 +242,9 @@ export class CoverageMapper {
       ...[grid?.binBits ?? 0, wires ? 1 : 0, boxes ? 1 : 0],
       ...tracks,
     ];
-    const sizes = this.createSizes(plan, 0, numbers, region);
     // Stands in for the lists that the tiles don't have.
     const nothing = this.createBuffer(16, GPUBufferUsage.STORAGE);
-    const own: [number, GPUBuffer][] = [[0, sizes]];
+    const own: [number, GPUBuffer][] = [];
     if (shapes) {
       const lists = [wires?.starts, wires?.wires, boxes?.starts, boxes?.pieces];
       lists.forEach((list, i) => own.push([i + 1, list ?? nothing]));
@@ -252,11 +253,19 @@ export class CoverageMapper {
     const pipeline = this.pipelines[step];
     const pass = encoder.beginComputePass();
     pass.setPipeline(pipeline);
-    pass.setBindGroup(0, this.createGroup(pipeline, [...own, ...buffers]));
-    pass.dispatchWorkgroups(...groups);
+    const temporary = [nothing];
+    // Large chips have more tiles than there can be workgroups along one axis.
+    const most = this.device.limits.maxComputeWorkgroupsPerDimension;
+    const [across, up, count] = groups;
+    for (let first = 0; first < count; first += most) {
+      const sizes = this.createSizes(plan, 0, numbers, region, first);
+      temporary.push(sizes);
+      pass.setBindGroup(0, this.createGroup(pipeline, [[0, sizes], ...own, ...buffers]));
+      pass.dispatchWorkgroups(across, up, Math.min(count - first, most));
+    }
     pass.end();
     // Work that was submitted still finishes.
-    return () => [sizes, nothing].forEach((buffer) => buffer.destroy());
+    return () => temporary.forEach((buffer) => buffer.destroy());
   }
 
   /** Makes the coarser versions of a map, and moves all of it to the page's memory. */
@@ -387,11 +396,13 @@ export class CoverageMapper {
     level: number,
     others: number[],
     region: number[] = [],
+    first = 0,
   ): GPUBuffer {
     const { columns, rows, bytesPerRow } = this.levelOf(plan, level);
     const sizes = new Int32Array(SIZES_BYTES / 4);
     sizes.set([columns, rows, bytesPerRow / 4, plan.squareBits, ...others]);
     sizes.set(region, SIZES_BYTES / 4 - 4);
+    sizes[FIRST_NUMBER] = first;
     const { UNIFORM, COPY_DST } = GPUBufferUsage;
     const buffer = this.createBuffer(sizes.byteLength, UNIFORM | COPY_DST);
     this.device.queue.writeBuffer(buffer, 0, sizes);

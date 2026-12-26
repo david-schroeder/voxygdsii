@@ -37,6 +37,8 @@ struct Sizes {
   tracksPerTile: u32,
   repeatLength: i32,
   repeatStep: i32,
+  // The number of the first tile or place that this pass is about. There can be too many for one.
+  first: u32,
   // The lower edges of the tracks in a period.
   @align(16) edges: array<vec4i, 4>,
   // The squares that are being added up: the first one, from the map's corner, and how many there are.
@@ -71,14 +73,15 @@ fn pieceAt(i: u32) -> vec2u { return pieces[i]; }
 fn isCounted(second: u32) -> bool { return true; }
 
 ${measureAreas("sizes")}
-// Draws the blocks of one tile, whose number is z.
+// Draws the blocks of one tile. Its number is z, from the first one of the pass.
 @compute @workgroup_size(${WORKGROUP_BLOCKS}, ${WORKGROUP_BLOCKS})
 fn measure(@builtin(global_invocation_id) id: vec3u) {
   let blockBits = ${TILE_BITS - Math.log2(BLOCK)} - sizes.squareBits;
-  let block = (tiles[id.z] << vec2u(blockBits)) - sizes.corner + vec2i(id.xy);
+  let tile = sizes.first + id.z;
+  let block = (tiles[tile] << vec2u(blockBits)) - sizes.corner + vec2i(id.xy);
   if (any(id.xy >= vec2u(1u << blockBits)) || any(block < vec2i(0))
       || any(vec2u(block) >= sizes.blocks)) { return; }
-  startTile(id.z);
+  startTile(tile);
   let low = vec2i((id.xy * ${BLOCK}) << vec2u(sizes.squareBits));
   measureSquares(low, 1i << sizes.squareBits, vec2i(0), vec2i(${TILE_SIZE}));
   var shares: array<f32, 16>;
@@ -113,7 +116,7 @@ fn addShare(square: vec2i, share: f32) {
 fn addTiles(@builtin(global_invocation_id) id: vec3u) {
   let blockBits = ${TILE_BITS - Math.log2(BLOCK)} - sizes.squareBits;
   if (any(id.xy >= vec2u(1u << blockBits))) { return; }
-  let place = places[id.z];
+  let place = places[sizes.first + id.z];
   startTile(u32(place.z));
   let low = vec2i((id.xy * ${BLOCK}) << vec2u(sizes.squareBits));
   measureSquares(low, 1i << sizes.squareBits, vec2i(0), vec2i(${TILE_SIZE}));
@@ -127,8 +130,9 @@ fn addTiles(@builtin(global_invocation_id) id: vec3u) {
 // Adds what copies of a macro have in some of its tiles. The number of the place is z.
 @compute @workgroup_size(${WORKGROUP_BLOCKS}, ${WORKGROUP_BLOCKS})
 fn addCopies(@builtin(global_invocation_id) id: vec3u) {
-  let copy = places[id.z * 2];
-  let part = places[id.z * 2 + 1];
+  let index = (sizes.first + id.z) * 2;
+  let copy = places[index];
+  let part = places[index + 1];
   let bits = vec2u(sizes.squareBits);
   let mapCorner = (sizes.corner * ${BLOCK}) << bits;
   // The box in the design.
@@ -150,7 +154,7 @@ fn addCopies(@builtin(global_invocation_id) id: vec3u) {
 @compute @workgroup_size(${WORKGROUP_BLOCKS}, ${WORKGROUP_BLOCKS})
 fn pack(@builtin(global_invocation_id) id: vec3u) {
   let blockBits = ${TILE_BITS - Math.log2(BLOCK)} - sizes.squareBits;
-  let block = (places[id.z].xy << vec2u(blockBits)) - sizes.corner + vec2i(id.xy);
+  let block = (places[sizes.first + id.z].xy << vec2u(blockBits)) - sizes.corner + vec2i(id.xy);
   if (any(id.xy >= vec2u(1u << blockBits)) || any(block < vec2i(0))
       || any(vec2u(block) >= sizes.blocks)) { return; }
   var shares: array<f32, 16>;
