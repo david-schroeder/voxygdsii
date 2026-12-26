@@ -162,6 +162,8 @@ To launch the app and look at it, use the `run-viewer` skill.
   65.5 µm. The page's memory has all of them, and `TileCache` one buffer for those that rays need.
   Where one is missing, rays read the maps, so images are blurred there but have no holes. Don't add
   buffers for all shapes of a design.
+- **Large tiles are copied in parts.** Those of dense designs have several MB, and copying some at once made
+  frames take 100 ms. Rays find a tile once all of it is there. While the camera moves, less is copied per frame.
 - **The GPU sorts one batch at a time**, because that takes several times the memory of its shapes.
   Every tile is in one batch per layer. Its map is drawn right after sorting it. On each layer, macros
   come first, because the maps of the design need them. Their cells or lists stay on the GPU until all maps
@@ -194,7 +196,8 @@ To launch the app and look at it, use the `run-viewer` skill.
   with few tiles have few kinds.
 - **Measure frames at a constant clock.** At 60 fps, the GPU is half idle and runs at any speed from a third of its
   clock on, so times differ by more than a factor of two. Let the next frame start as soon as the one before is
-  finished, and compare versions in turns.
+  finished, and compare versions in turns. While no display is active, the driver can stay at the low clock
+  even under full load, so look at `nvidia-smi` first.
 - **Boxes of a layer never overlap each other.** `LayerPacker` merges them, because cells next to each
   other often draw the same ones. So areas can be added up, and rays have less to search. Only fill
   stays apart. Boxes can still overlap wires.

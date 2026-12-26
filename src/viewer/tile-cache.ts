@@ -73,6 +73,18 @@ export interface TilePart {
   box: Box;
 }
 
+/** A tile that is being copied. Those of dense designs have some 30 MB, too much for a single frame. */
+interface OpenCopy {
+  tile: number;
+  stretch: Stretch;
+  /** What is still missing, and where it goes. */
+  lists: Uint32Array<ArrayBuffer>[];
+  next: number;
+}
+
+/** Tiles with fewer bytes than this are copied at once, because every call takes time, too. */
+const SMALL_TILE = 1e6;
+
 /**
  * Keeps the tiles that rays need in GPU memory, and drops others when there is no more room.
  *
@@ -87,6 +99,8 @@ export class TileCache {
   private readonly outdated = new Set<number>();
   /** Whether rays need these numbers. */
   private needsNets = false;
+  /** The tile that isn't complete yet, if any. */
+  private open: OpenCopy | null = null;
   private readonly room: Room;
 
   private constructor(
@@ -145,6 +159,8 @@ export class TileCache {
 
   /** Has to be called when shapes have got the numbers of their nets. */
   takeNets(): void {
+    // Its shapes are other ones now.
+    this.giveUp();
     for (const tile of this.loaded.keys()) this.outdated.add(tile);
   }
 
@@ -184,14 +200,21 @@ export class TileCache {
       this.loaded.set(tile, stretch);
     }
     let left = mostBytes;
+    if (this.open && !ranks.has(this.open.tile)) this.giveUp();
+    if (this.open) left -= this.copy(left);
+    if (this.open) {
+      // It may only be missing the numbers of nets, and nobody needs them.
+      if (this.needsNets) return false;
+      return wanted.every((tile) => this.source.sizes[tile] === 0 || this.loaded.has(tile));
+    }
     for (const [rank, tile] of wanted.entries()) {
       if (this.source.sizes[tile] === 0 || this.loaded.has(tile)) continue;
       if (left <= 0) return false;
       const size = this.source.sizeOf(tile);
       const at = this.makeRoom(size, ranks, rank);
       if (at === null) break;
-      this.write(tile, { at, size });
-      left -= size * 4;
+      left -= this.write(tile, { at, size }, left);
+      if (this.open) return false;
     }
     for (const tile of wanted) {
       if (!this.outdated.has(tile)) continue;
@@ -202,18 +225,51 @@ export class TileCache {
         this.drop(tile);
         return false;
       }
-      this.write(tile, this.loaded.get(tile)!);
-      left -= size * 4;
+      left -= this.write(tile, this.loaded.get(tile)!, left);
+      if (this.open) return !this.needsNets;
     }
     return true;
   }
 
-  private write(tile: number, stretch: Stretch): void {
-    this.loaded.set(tile, stretch);
-    this.outdated.delete(tile);
-    const { at } = stretch;
-    this.device.queue.writeBuffer(this.buffer, at * 4, this.source.assemble(tile, at));
-    this.writeTable(tile, at);
+  /** Starts to copy a tile, and returns how many bytes that were. */
+  private write(tile: number, stretch: Stretch, mostBytes: number): number {
+    const lists = this.source.listsOf(tile, stretch.at).filter(({ length }) => length > 0);
+    const isSmall = stretch.size * 4 < SMALL_TILE;
+    this.open = {
+      ...{ tile, stretch, next: stretch.at },
+      lists: isSmall ? [joined(lists, stretch.size)] : lists,
+    };
+    return this.copy(isSmall ? SMALL_TILE : mostBytes);
+  }
+
+  /** Copies more of the open tile, but always some of it. Rays find it once all is there. */
+  private copy(mostBytes: number): number {
+    const open = this.open!;
+    const most = Math.max(Math.floor(mostBytes / 4), 1);
+    let left = most;
+    while (left > 0 && open.lists.length > 0) {
+      const [list] = open.lists;
+      const part = list.subarray(0, left);
+      this.device.queue.writeBuffer(this.buffer, open.next * 4, part);
+      open.next += part.length;
+      left -= part.length;
+      if (part.length < list.length) open.lists[0] = list.subarray(part.length);
+      else open.lists.shift();
+    }
+    if (open.lists.length === 0) {
+      const { tile, stretch } = open;
+      this.open = null;
+      this.loaded.set(tile, stretch);
+      this.outdated.delete(tile);
+      this.writeTable(tile, stretch.at);
+    }
+    return (most - left) * 4;
+  }
+
+  /** Stops copying the open tile. If it was there before, only some shapes have got their nets. */
+  private giveUp(): void {
+    if (this.open && !this.loaded.has(this.open.tile)) this.room.give(this.open.stretch);
+    this.open = null;
   }
 
   private drop(tile: number): void {
@@ -402,15 +458,16 @@ class TileSource {
     return this.groups.findLast(({ first }) => first <= tile)!;
   }
 
-  /** Puts all lists of a tile together, for a certain place in the buffer. */
-  assemble(tile: number, at: number): Uint32Array<ArrayBuffer> {
+  /** All lists of a tile, one after the other, for a certain place in the buffer. */
+  listsOf(tile: number, at: number): Uint32Array<ArrayBuffer>[] {
     const { first, layers } = this.groupOf(tile);
-    const numbers = new Uint32Array(this.sizeOf(tile));
-    let next = layers.length * TILE_HEADER;
+    const numbers = new Uint32Array(layers.length * TILE_HEADER);
+    const lists = [numbers];
+    let next = at + numbers.length;
     const add = (list: Uint32Array) => {
-      numbers.set(list, next);
+      lists.push(list as Uint32Array<ArrayBuffer>);
       next += list.length;
-      return at + next - list.length;
+      return next - list.length;
     };
     for (const [index, { tiles, tracks }] of layers.entries()) {
       const { bins = [0, 0], wires, boxes } = tiles.get(tile - first) ?? {};
@@ -430,7 +487,7 @@ class TileSource {
         numbers.set([starts, shapes - boxes.starts[0] * 2], header + 3);
       }
     }
-    return numbers;
+    return lists;
   }
 }
 
@@ -440,6 +497,16 @@ function interleave(lists: Uint32Array[]): Uint32Array {
   const numbers = new Uint32Array(lists.length * lists[0].length);
   lists.forEach((list, k) => list.forEach((v, i) => (numbers[i * lists.length + k] = v)));
   return numbers;
+}
+
+function joined(lists: Uint32Array[], size: number): Uint32Array<ArrayBuffer> {
+  const all = new Uint32Array(size);
+  let next = 0;
+  for (const list of lists) {
+    all.set(list, next);
+    next += list.length;
+  }
+  return all;
 }
 
 /** Keeps track of which parts of a buffer are free. */

@@ -89,8 +89,8 @@ const IMAGE_PIXEL_BYTES = 4 * (1 + OLD_FRAMES) + 16;
 const TILE_MEMORY = 1e9;
 /** The same while a layout is loading. */
 const PREVIEW_MEMORY = 250e6;
-/** How many bytes of tiles to load per frame. More would make frames late. */
-const TILES_PER_FRAME = 16e6;
+/** How many bytes of tiles to load per frame. More would make frames late while the camera moves. */
+const TILES_PER_FRAME = { moving: 4e6, resting: 16e6 };
 /** Rays that are up to so many times wider or narrower can use both of two maps, or shapes. */
 const MIX_FACTOR = 2 ** (LEVEL_MIX / 2);
 
@@ -577,7 +577,11 @@ export class Raytracer {
     const sharp = maps ? 2 ** maps.squareBits / SQUARE_PIXELS / pixelWidth : Infinity;
     const blocks = near.find(eye, pixelWidth, MIX_FACTOR, heights, sharp, isMoving);
     const forBlocks = blocks.flatMap(({ parts }) => parts.map(({ tile }) => tile));
-    const hasTiles = tiles.load(wanted, TILES_PER_FRAME, forBlocks);
+    const hasTiles = tiles.load(
+      wanted,
+      TILES_PER_FRAME[isMoving ? "moving" : "resting"],
+      forBlocks,
+    );
     const hasBlocks = near.add(blocks, this.latestTime);
     near.update([(siteX * site.width) / nmPerUnit, (siteY * site.height) / nmPerUnit]);
     return hasTiles && hasBlocks;

@@ -239,6 +239,42 @@ describe("TileCache", () => {
     expect(loaded()).toEqual([0, 1, 2]);
   });
 
+  test("copies large tiles in parts", async () => {
+    const own = { ...wiresOf(2), wires: Uint32Array.from({ length: 300_000 }, (_, i) => i) };
+    const [first, second] = stored.loose;
+    const tiles = new Map([...first.tiles, [2, { bins: [9, 11], wires: own, boxes: null }]]);
+    const large = { ...stored, loose: [{ ...first, tiles }, second] };
+    const { cache, loaded, memory } = await create(400_000, Infinity, large);
+    const wires = () => {
+      const at = memory()[cache.startOf(2)! + 2] + own.starts[0] * 2;
+      return memory().slice(at, at + own.wires.length);
+    };
+    // Rays don't find it before all of it is there.
+    expect([1, 2].map(() => cache.load([2], 5e5))).toEqual([false, false]);
+    expect(loaded()).toEqual([]);
+    expect(cache.load([2], 5e5)).toBe(true);
+    expect(loaded()).toEqual([2]);
+    expect(wires()).toEqual(own.wires);
+
+    // It keeps its shapes while it gets the numbers of nets, and others only wait for a moment.
+    own.wires[299_999] += 2 ** 28;
+    cache.takeNets();
+    expect(cache.load([2], 5e5)).toBe(true);
+    expect(cache.load([2, 0], 5e5)).toBe(false);
+    expect(loaded()).toEqual([2]);
+    expect(cache.load([2, 0], 5e5)).toBe(true);
+    expect(loaded()).toEqual([0, 2]);
+    expect(wires()).toEqual(own.wires);
+
+    // If nobody needs it any more, it makes room for others.
+    const { cache: other, loaded: inOther } = await create(400_000, Infinity, large);
+    expect(other.load([2], 5e5)).toBe(false);
+    expect(other.load([0], 5e5)).toBe(true);
+    expect(inOther()).toEqual([0]);
+    expect([1, 2, 3].map(() => other.load([2], 5e5))).toEqual([false, false, true]);
+    expect(inOther()).toEqual([0, 2]);
+  });
+
   test("drops what is needed least if there is no more room", async () => {
     const { cache, loaded } = await create(TABLE + SIZES[0] + SIZES[1]);
     cache.load([0, 1], 1e6);
