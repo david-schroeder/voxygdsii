@@ -2,18 +2,19 @@ import { toRects } from "@/gds/rects";
 
 import { CellNets } from "./cell-nets";
 import { turnBox, type Box } from "./drawings";
+import { spaceIn } from "./flat-cells";
 import { findLargeNets, type NetMarks } from "./large-nets";
 import type { Layout } from "./layout";
 import { lazy } from "./lazy";
 import { unpackOrientation } from "./macros";
 import { finish, NetFinder, type FoundNet } from "./net-finder";
-import { overlaps, PlacedShapes, type Owner } from "./placed-shapes";
+import { overlaps, PlacedShapes, type Owner, type PlacedCellId } from "./placed-shapes";
 import { NameFinder, placeAround, type Place } from "./shape-names";
 import type { StoredLayout } from "./stored-layout";
 import { connected, contains } from "./tiled-shapes";
-export type Point = [x: number, y: number, z: number];
 import type { Tool } from "./tools";
 
+export type Point = [x: number, y: number, z: number];
 /** Where the user looks. In grid units, from the corner of the first site. */
 export interface SightLine {
   origin: Point;
@@ -45,9 +46,9 @@ export interface FoundShape {
 
 /** A standard cell in the layout. */
 export interface FoundCell {
-  /** Its number in `StoredLayout.cells`. */
+  /** Its number, as in `PlacedCellId`. */
   index: number;
-  /** The space that it takes up in its row. */
+  /** The space that it takes up. */
   space: Box;
   /** What it has on each layer, by the index into `Tech.layers`. */
   boxes: Map<number, Box[]>;
@@ -182,7 +183,7 @@ export class ShapeFinder {
           nearest = hit;
         }
       };
-      if (tool === "cell") this.shapes.findInCells(layer, around, visit);
+      if (tool === "cell") this.shapes.findInCells(layer, around, visit, true);
       else this.shapes.find(layer, around, visit);
     }
     return nearest;
@@ -223,8 +224,8 @@ export class ShapeFinder {
     return net;
   }
 
-  private cellOf({ index, row }: { index: number; row: number }): FoundCell {
-    const { layers } = this.shapes.kinds[this.shapes.cellAt(index).index].info;
+  private cellOf({ index, row }: PlacedCellId): FoundCell {
+    const { layers } = this.shapes.kinds[this.shapes.kindOf(index)].info;
     return {
       ...{ index, space: this.shapes.spaceOf(index, row) },
       boxes: new Map(
@@ -263,13 +264,9 @@ export class ShapeFinder {
 
   /** The kind of a placed standard cell, and where its origin is. */
   private placeOfCell(cell: number, row: number): { name: string; place: Place } {
-    const { index, flipX, flipY } = this.shapes.cellAt(cell);
-    const { name, info } = this.shapes.kinds[index];
-    // Half a turn flips both ways, and mirroring flips once more upside down.
-    const orientation = { mirrored: flipX !== flipY, quarterTurns: flipX ? 2 : 0 };
-    const [left, bottom] = info.corner;
-    const space = [left, bottom, left + info.space[0], bottom + info.space[1]];
-    const [x, y] = turnBox(orientation, space, 0);
+    const { name, info } = this.shapes.kinds[this.shapes.kindOf(cell)];
+    const orientation = this.shapes.orientationOf(cell);
+    const [x, y] = turnBox(orientation, spaceIn(info), 0);
     const [toX, toY] = this.shapes.spaceOf(cell, row);
     return { name, place: { ...orientation, x: toX - x, y: toY - y } };
   }

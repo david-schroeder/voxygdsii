@@ -26,6 +26,8 @@ export interface Macro {
    * design's first site, and how the macro is turned around it. See `packOrientation`.
    */
   copies: Int32Array;
+  /** The standard cells in it that are off the rows, as in `Layout.flatCells`, from its corner. */
+  flatCells: Int32Array;
 }
 
 export const COPY_NUMBERS = 3;

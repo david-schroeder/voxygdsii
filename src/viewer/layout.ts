@@ -21,6 +21,8 @@ export interface Layout {
   cellCount: number;
   /** How many more there are that don't fit the rows. Their shapes are with those outside of cells. */
   flatCellCount: number;
+  /** Those that aren't in macros. See `FLAT_NUMBERS`. */
+  flatCells: Int32Array;
   boxCount: number;
   rowCount: number;
   /** Where the corner of the first site is in the file, in grid units. Everything counts from there. */
@@ -93,6 +95,7 @@ export class LayoutBuilder {
   };
   hiddenCount = 0;
   flatCellCount = 0;
+  flatCells: Int32Array = new Int32Array();
   private readonly cells = new NumberList();
   /** The cell types that occur, by their index. */
   private readonly used: CellInfo[] = [];
@@ -224,7 +227,7 @@ export class LayoutBuilder {
     return {
       ...{ library, origin: this.origin, names: null },
       cellCount: this.cells.length / 2,
-      flatCellCount: this.flatCellCount,
+      ...{ flatCellCount: this.flatCellCount, flatCells: this.flatCells },
       boxCount: this.boxCount,
       rowCount: this.rowCount,
       min: [low.x, low.y, Math.min(bottom, ...above.map((layer) => layer.bottom))],

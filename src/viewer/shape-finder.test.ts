@@ -14,6 +14,7 @@ import { turnBox, type Box } from "./drawings";
 import { groupOf, isSameGroup, ShapeFinder, type SightLine } from "./shape-finder";
 import { storeForTest } from "./store-for-test";
 import type { Tool } from "./tools";
+
 const [{ tech, cells }] = PDKS;
 const INVERTER = "INVx1_ASAP7_75t_R";
 const library = parseGds(gunzipSync(readFileSync(`public${cells}`)));
@@ -405,4 +406,83 @@ describe("names", () => {
     expect(box).toEqual([0, 144, 4000, 216]);
     expect(finder.findOn({ ...line, origin: [2000, 500, 9000] }, show)).toBeNull();
   });
+});
+
+test("finds standard cells off the rows, also in repeated blocks that are turned", () => {
+  const wires = Array.from({ length: 10_201 }, (_, i) => {
+    const [x, y] = [(i % 101) * 1536, Math.floor(i / 101) * 1536];
+    return rect(40, x, y + 4048, x + 1000, y + 4144);
+  });
+  // Two inverters side by side, one of them mirrored.
+  const pair = [
+    named("u_a", reference(INVERTER, 100, 50)),
+    named("u_b", reference(INVERTER, 100 + 2 * 648, 50, { mirrored: true, angle: 180 })),
+  ];
+  const spacing = 400_000;
+  const places = ORIENTATIONS.concat(ORIENTATIONS).map((orientation, i) => {
+    return { ...orientation, x: (i % 4) * spacing, y: Math.floor(i / 4) * spacing };
+  });
+  const top = [
+    ...places.map(({ x, y, ...turned }, i) => named(`u_${i}`, reference("block", x, y, turned))),
+    // More than those in blocks, so the rows are here.
+    ...Array.from({ length: 40 }, (_, i) => reference(INVERTER, i * 648, -300 * 1080)),
+    named("alone", reference(INVERTER, 5000, -290 * 1080 + 7, { angle: 90 })),
+  ];
+  const { finder, layout } = finderOf(load({ block: [...wires, ...pair], top }));
+  expect(layout.macros.map(({ name }) => name)).toEqual(["block"]);
+  expect(layout).toMatchObject({ cellCount: 40, flatCellCount: 33, skipped: { cells: 0 } });
+
+  const kind = layout.library.cells.get(INVERTER)!;
+  const own = [...kind.layers].map((layer) => {
+    const boxes = rectsOn(layout.library, kind, layer);
+    return [layer, boxes.map(({ x0, y0, x1, y1 }): Box => [x0, y0, x1, y1])] as const;
+  });
+  /** Turns a box and moves it, first by where the cell is, and then by where the block is. */
+  const [left, bottom] = kind.corner;
+  const fromCell = ([x0, y0, x1, y1]: Box): Box => [x0 + left, y0 + bottom, x1 + left, y1 + bottom];
+  const turned = (
+    place: { mirrored?: boolean; angle?: number; x: number; y: number },
+    box: Box,
+  ) => {
+    const { mirrored = false, angle = 0, x, y } = place;
+    const [x0, y0, x1, y1] = turnBox({ mirrored, quarterTurns: angle / 90 }, box, 0);
+    return [x0 + x, y0 + y, x1 + x, y1 + y] as Box;
+  };
+  const inFile = (box: Box) => turned({ x: -layout.origin[0], y: -layout.origin[1] }, box);
+  const check = (place: (box: Box) => Box, instance: string, blocks: string[]) => {
+    const space = inFile(place(fromCell([0, 0, ...kind.space])));
+    const [x, y] = [0, 1].map((axis) => (space[axis] + space[axis + 2]) / 2 + 1);
+    const line: SightLine = { origin: [x, y, 99_999], direction: [0, 0, -1] };
+    const found = finder.findOn(line, show, "cell")!;
+    expect(found).toMatchObject({ cell: INVERTER, instance, blocks, wholeCell: { space } });
+    for (const [layer, boxes] of own) {
+      const expected = boxes.map((box) => inFile(place(fromCell(box))));
+      expect(found.wholeCell!.boxes.get(layer)).toEqual(expected);
+    }
+    return found;
+  };
+  const cells = places.map((block, i) => {
+    const a = check((box) => turned(block, turned({ x: 100, y: 50 }, box)), `u_${i}/u_a`, [
+      "block",
+    ]);
+    const flip = { mirrored: true, angle: 180, x: 1396, y: 50 };
+    const b = check((box) => turned(block, turned(flip, box)), `u_${i}/u_b`, ["block"]);
+    expect(isSameGroup(a, b)).toBe(false);
+    return a;
+  });
+  expect(new Set(cells.map(({ wholeCell }) => wholeCell!.index)).size).toBe(places.length);
+  check((box) => turned({ angle: 90, x: 5000, y: -290 * 1080 + 7 }, box), "alone", []);
+  // Other tools see their shapes as those outside of cells, but nets know where they end.
+  const m1 = own.find(([layer]) => layer === layerOf("M1"))![1];
+  for (const [i, block] of places.entries()) {
+    for (const box of m1) {
+      const [x0, y0, x1, y1] = inFile(turned(block, turned({ x: 100, y: 50 }, fromCell(box))));
+      const origin: SightLine["origin"] = [(x0 + x1) / 2, (y0 + y1) / 2, 99_999];
+      const found = finder.findOn({ origin, direction: [0, 0, -1] }, show)!;
+      expect(found).toMatchObject({ layer: layerOf("M1"), cell: null, net: { size: "whole" } });
+      const ends = found.net!.ends.map(({ cell }) => cell.index);
+      expect(ends).toContain(cells[i].wholeCell!.index);
+      expect(found.net!.cellCount).toBe(new Set(ends).size);
+    }
+  }
 });

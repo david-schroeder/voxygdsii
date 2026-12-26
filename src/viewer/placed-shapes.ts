@@ -1,14 +1,27 @@
+import type { Orientation } from "@/gds/parse";
+import { combine } from "@/gds/walk";
+
 import { rectsOn, type CellInfo } from "./cell-library";
-import type { Box } from "./drawings";
+import { turnBox, type Box } from "./drawings";
+import { FlatCells } from "./flat-cells";
 import { unpackCell, type Layout } from "./layout";
-import { boxInCopy, boxOfCopy, CopyMap } from "./macros";
+import { boxInCopy, boxOfCopy, CopyMap, unpackOrientation } from "./macros";
 import type { StoredLayout } from "./stored-layout";
 import { firstWhere, TiledShapes } from "./tiled-shapes";
 
+/**
+ * The number of a standard cell in `StoredLayout.cells`, and its row. Those that are off the rows have
+ * higher numbers, and OFF_ROWS as their row.
+ */
+export interface PlacedCellId {
+  index: number;
+  row: number;
+}
+export const OFF_ROWS = -1;
+
 /** What a shape belongs to: a standard cell, a copy of a macro, or else the design itself. */
 export interface Owner {
-  /** The number of the cell in `StoredLayout.cells`, and its row. */
-  cell?: { index: number; row: number };
+  cell?: PlacedCellId;
   /** The number of the copy in `CopyMap`. */
   copy?: number;
 }
@@ -30,7 +43,10 @@ export class PlacedShapes {
   /** What each of them has on each layer, from the corner of its space. */
   private readonly inCells = new Map<number, Box[]>();
   private readonly site: { width: number; height: number };
-
+  /** The standard cells that are off the rows, in the design and in each macro. */
+  private readonly flat: FlatCells[];
+  /** The number of the first of these in the design, and then in each copy in `CopyMap`. */
+  private readonly flatStarts: number[];
   constructor(readonly stored: StoredLayout) {
     const { layout, tiles, loose, macros } = stored;
     const { library } = layout;
@@ -50,6 +66,13 @@ export class PlacedShapes {
     for (const [name, info] of library.cells) this.kinds[info.index] = { info, name };
     const { width, height } = library.tech.site;
     this.site = { width: width / library.nmPerUnit, height: height / library.nmPerUnit };
+    this.flat = [layout, ...layout.macros].map(
+      ({ flatCells }) => new FlatCells(flatCells, this.kinds),
+    );
+    this.flatStarts = [stored.cells.length, stored.cells.length + this.flat[0].count];
+    for (const macro of this.copies.macroOf) {
+      this.flatStarts.push(this.flatStarts.at(-1)! + this.flat[macro + 1].count);
+    }
   }
 
   get layout(): Layout {
@@ -62,16 +85,21 @@ export class PlacedShapes {
     this.findInCells(layer, box, visit);
   }
 
-  /** The same with nothing but standard cells. */
-  findInCells(layer: number, box: Box, visit: VisitPlaced): void {
-    this.findCells(box, (index, row) => {
+  /**
+   * The same with nothing but standard cells. Those that are off the rows only come if asked for, because
+   * their shapes are also among those outside of cells.
+   */
+  findInCells(layer: number, box: Box, visit: VisitPlaced, isOffRows = false): void {
+    const visitCell = (index: number, row: number) => {
       for (const found of this.rectsOf(index, row, layer)) {
         if (overlaps(found, box)) visit(found, { cell: { index, row } }, 0);
       }
-    });
+    };
+    this.findCells(box, visitCell);
+    if (isOffRows) this.findFlatCells(box, (index) => visitCell(index, OFF_ROWS));
   }
 
-  /** The same without standard cells. */
+  /** The same without standard cells, except for those that are off the rows. */
   findOutside(layer: number, box: Box, visit: VisitPlaced): void {
     this.design.find(layer, box, (found, net) => visit(found, {}, net));
     for (const copy of this.copiesAt(box)) {
@@ -96,7 +124,35 @@ export class PlacedShapes {
     return { macro, list, at: this.copies.placeOf[copy] };
   }
 
-  /** Visits the standard cells whose shapes can reach into a box. */
+  /** Visits the standard cells off the rows whose shapes can reach into a box. */
+  findFlatCells(box: Box, visit: (index: number) => void): void {
+    const { overhang } = this.layout.library;
+    const margin = Math.ceil(Math.max(overhang.x, overhang.y));
+    const found = new Set<number>();
+    const search = (block: number, start: number, own: Box) =>
+      this.flat[block].find(own, margin, (index) => void found.add(start + index));
+    search(0, this.flatStarts[0], box);
+    if (this.flatStarts.at(-1)! > this.flatStarts[1]) {
+      for (const copy of this.copiesAt(box)) {
+        const start = this.flatStarts[copy + 1];
+        if (start < this.flatStarts[copy + 2]) {
+          search(this.copies.macroOf[copy] + 1, start, this.toCopy(copy, box));
+        }
+      }
+    }
+    found.forEach(visit);
+  }
+
+  /** Which cell a number stands for if it is off the rows. The copy is -1 for the design itself. */
+  private flatCell(cell: number): { own: FlatCells; index: number; copy: number } {
+    const { flatStarts } = this;
+    const next = firstWhere(0, flatStarts.length, (i) => flatStarts[i] > cell);
+    const copy = next - 2;
+    const block = copy < 0 ? 0 : this.copies.macroOf[copy] + 1;
+    return { own: this.flat[block], index: cell - flatStarts[next - 1], copy };
+  }
+
+  /** Visits the standard cells in rows whose shapes can reach into a box. */
   findCells([x0, y0, x1, y1]: Box, visit: (index: number, row: number) => void): void {
     const { rows, cells, layout } = this.stored;
     const { overhang } = layout.library;
@@ -113,7 +169,28 @@ export class PlacedShapes {
     }
   }
 
-  /** The kind of a placed standard cell, and how it is turned. */
+  /** The index of a placed standard cell into `kinds`. */
+  kindOf(cell: number): number {
+    if (cell < this.stored.cells.length) return this.cellAt(cell).index;
+    const { own, index } = this.flatCell(cell);
+    return own.at(index).kind;
+  }
+
+  /** How a placed standard cell is turned. */
+  orientationOf(cell: number): Orientation {
+    if (cell < this.stored.cells.length) {
+      const { flipX, flipY } = this.cellAt(cell);
+      // Half a turn flips both ways, and mirroring flips once more upside down.
+      return { mirrored: flipX !== flipY, quarterTurns: flipX ? 2 : 0 };
+    }
+    const { own, index, copy } = this.flatCell(cell);
+    const { orientation } = own.at(index);
+    if (copy < 0) return orientation;
+    const { list, at } = this.copyOf(copy);
+    return combine(unpackOrientation(list[at + 2]), orientation);
+  }
+
+  /** The kind of a standard cell in a row, and how it is turned. */
   cellAt(cell: number) {
     return unpackCell(this.stored.cells[cell]);
   }
@@ -133,12 +210,21 @@ export class PlacedShapes {
 
   /** What a placed standard cell has on a layer. */
   rectsOf(cell: number, row: number, layer: number): Box[] {
-    const rects = this.rectsIn(this.cellAt(cell).index, layer);
+    const rects = this.rectsIn(this.kindOf(cell), layer);
     return rects.length > 0 ? rects.map(this.placeIn(cell, row)) : rects;
   }
 
   /** Returns a function that turns boxes in a standard cell into those where it is placed. */
   placeIn(cell: number, row: number): (box: Box) => Box {
+    if (row === OFF_ROWS) {
+      const orientation = this.orientationOf(cell);
+      const [left, bottom] = this.spaceOf(cell, row);
+      const [x, y] = turnBox(orientation, [0, 0, ...this.kinds[this.kindOf(cell)].info.space], 0);
+      return (box) => {
+        const [x0, y0, x1, y1] = turnBox(orientation, box, 0);
+        return [x0 + left - x, y0 + bottom - y, x1 + left - x, y1 + bottom - y];
+      };
+    }
     const { index, flipX, flipY } = this.cellAt(cell);
     const [x, y] = this.spaceOf(cell, row);
     const [width, height] = this.kinds[index].info.space;
@@ -149,8 +235,12 @@ export class PlacedShapes {
       ] as Box;
   }
 
-  /** The space that a placed standard cell takes up in its row. */
+  /** The space that a placed standard cell takes up. */
   spaceOf(cell: number, row: number): Box {
+    if (row === OFF_ROWS) {
+      const { own, index, copy } = this.flatCell(cell);
+      return this.fromCopy(copy, own.spaceOf(index));
+    }
     const { site, index } = this.cellAt(cell);
     const [width, height] = this.kinds[index].info.space;
     const [x, y] = [site * this.site.width, row * this.site.height];

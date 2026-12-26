@@ -358,6 +358,18 @@ test("shows cells above other layers, near and far, on and off the rows", async 
     });
   };
   const near = await colors();
+  // Cells can be selected in both halves.
+  await page.keyboard.press("c");
+  const selected = page.getByRole("region", { name: "Selection" });
+  const positions = [];
+  for (const y of [CENTER.y - 60, CENTER.y + 60]) {
+    await page.mouse.click(CENTER.x, y);
+    await expect(fact(page, "Standard cell", selected)).toHaveText("FULL");
+    positions.push(await fact(page, "Position", selected).innerText());
+  }
+  expect(positions[0]).not.toBe(positions[1]);
+  await page.keyboard.press("Escape");
+
   await page.mouse.move(CENTER.x, CENTER.y);
   await page.mouse.wheel(0, 3000);
   const far = await colors();

@@ -36,6 +36,7 @@ To launch the app and look at it, use the `run-viewer` skill.
     lists the copies in a design or in another macro. `changed-copies.ts` finds copies that look
     different, because something outside cuts them. `box-map.ts` finds boxes by where they are.
   - `rows.ts` finds the rows that most standard cells are on, and those cells that aren't.
+    `flat-cells.ts` lists those, so that they can still be selected.
   - `layout.ts` packs placed cells, in any order. It also makes rows of random cells.
   - `loose-layers.ts` cuts wires and boxes into square tiles, and packs them into batches for the GPU.
   - `cell-cover.ts` finds shapes that cells hide, like the lowest power rails.
@@ -115,6 +116,10 @@ To launch the app and look at it, use the `run-viewer` skill.
   everything outside of cells. In a macro, that goes for cells that are off the grid in any of its copies, so
   that they are still stored only once. To check that, compare a design with one where no cell counts as
   standard.
+- **Cells off the rows are known twice:** as shapes outside of cells, which is what gets drawn, and in lists
+  of places, once per macro. In `PlacedShapes`, they have numbers after those of the cells in rows, and
+  `OFF_ROWS` as their row. Use `kindOf` and `orientationOf` for cells that can be either. `cellAt` is only
+  for those in rows.
 - **Macros can be inside of others, but only while loading.** A macro has the shapes that aren't in
   macros inside of it, and the design lists the copies at any depth. So the GPU knows nothing about
   levels: a ray that hits a block with SRAMs finds the block and the SRAM as two copies in one list.

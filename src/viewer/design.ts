@@ -7,6 +7,7 @@ import { isStandardCell, packCells, type CellInfo, type CellLibrary } from "./ce
 import { ChangeFinder, type Block, type CheckedMacro } from "./changed-copies";
 import { CopyList } from "./copy-list";
 import { extentOfAll, turnBox, type Drawing } from "./drawings";
+import { FLAT_NUMBERS, listFlatCells } from "./flat-cells";
 import { chooseRows, shiftsOf, splitRows } from "./rows";
 import { LayoutBuilder, type Layout } from "./layout";
 import {
@@ -214,16 +215,21 @@ export function sortDesign(gds: GdsFile, tech: Tech): SortedDesign {
       if (!cell) skipped.missing.set(name, (skipped.missing.get(name) ?? 0) + count * copies);
     }
   };
-  const countFlat = ({ loose }: Pick<Block, "loose">) =>
-    countPlaces(loose.filter(({ name }) => isClosed(name)));
+  const flatCellsIn = ({ loose }: Pick<Block, "loose">, corner: Macro["corner"]) =>
+    listFlatCells(
+      loose.filter(({ name }) => isClosed(name)),
+      library,
+      corner,
+    );
   countSkipped(design, 1);
-  builder.flatCellCount = countFlat(design);
-  for (const macro of used) {
+  builder.flatCells = flatCellsIn(design, [origin.x, origin.y]);
+  builder.flatCellCount = builder.flatCells.length / FLAT_NUMBERS;
+  const flatInMacros = used.map((macro) => flatCellsIn(macro, macro.corner));
+  for (const [i, macro] of used.entries()) {
     const copies = countPlaces(macro.placed);
     countSkipped(macro, copies);
-    builder.flatCellCount += countFlat(macro) * copies;
+    builder.flatCellCount += (flatInMacros[i].length / FLAT_NUMBERS) * copies;
   }
-
   /** Puts together what the design and the copies of all macros have on a layer. */
   const joinLayer = (layer: number, own: PackedLayer | undefined, inMacros: PackedLayer[][]) => {
     const parts = own ? [own] : [];
@@ -247,7 +253,8 @@ export function sortDesign(gds: GdsFile, tech: Tech): SortedDesign {
   const describeMacros = (inMacros: PackedLayer[][]): Macro[] =>
     used.map(({ name, corner, extent, copies }, i) => {
       const own = inMacros[i].filter(({ stats }) => stats.count > 0);
-      return { name, corner, extent, copies, layers: own.map(({ grid }) => grid) };
+      const layers = own.map(({ grid }) => grid);
+      return { name, corner, extent, copies, layers, flatCells: flatInMacros[i] };
     });
   const finish: SortedDesign["finish"] = (layers, inMacros) => {
     const packed = new Map(layers.map((own) => [own.grid.layer, own]));
@@ -262,8 +269,8 @@ export function sortDesign(gds: GdsFile, tech: Tech): SortedDesign {
   };
   return {
     ...{ jobs, start: builder.start(), describe, finish, names: collected },
-    macros: used.map(({ name, corner, extent, copies, jobs }) => ({
-      ...{ name, corner, extent, copies, jobs },
+    macros: used.map(({ name, corner, extent, copies, jobs }, i) => ({
+      ...{ name, corner, extent, copies, jobs, flatCells: flatInMacros[i] },
     })),
   };
 }

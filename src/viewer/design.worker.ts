@@ -98,7 +98,9 @@ async function read(source: string | File, techs: Tech[]) {
     ...{ tech: techs.indexOf(tech), nmPerUnit: gds.nmPerUnit },
     layers: [...new Map(binBits)].map(([layer, binBits]) => ({ layer, binBits })),
     extent: extents.length > 0 ? extents.reduce(unionOf) : null,
-    macros: macros.map(({ name, corner, extent, copies }) => ({ name, corner, extent, copies })),
+    macros: macros.map(({ name, corner, extent, copies, flatCells }) => ({
+      ...{ name, corner, extent, copies, flatCells },
+    })),
   };
   post({ kind: "plan", plan });
   post({ kind: "cells", layout: start }, [start.cells.buffer]);

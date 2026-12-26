@@ -39,7 +39,12 @@ export function pageMemoryOf({ layout, cells, rows, loose, macros }: StoredLayou
     loose: loose.map(({ tiles, map }, i) =>
       looseMemoryOf([tiles, ...macros.map(({ layers }) => layers[i])], map),
     ),
-    cells: cells.byteLength + rows.byteLength,
+    cells: totalOf([
+      cells,
+      rows,
+      layout.flatCells,
+      ...layout.macros.map((macro) => macro.flatCells),
+    ]),
     library: totalOf([layerData, cellData, runData, rectData]),
   };
 }

@@ -2,7 +2,13 @@ import { NO_RAIL, touches, type CellNets } from "./cell-nets";
 import type { Box } from "./drawings";
 import type { LargeNets } from "./large-nets";
 import { lazy } from "./lazy";
-import type { Owner, PlacedShapes } from "./placed-shapes";
+import {
+  OFF_ROWS,
+  overlaps,
+  type Owner,
+  type PlacedCellId,
+  type PlacedShapes,
+} from "./placed-shapes";
 import type { NameFinder } from "./shape-names";
 import { contains } from "./tiled-shapes";
 
@@ -22,8 +28,16 @@ export interface FoundNet {
   boxes: Map<number, Box[]>;
   /** How many standard cells it goes to. */
   cellCount: number;
+  /** Where it goes to in these cells. Only complete for whole nets. */
+  ends: NetEnd[];
 }
 
+/** What a net is connected to in a standard cell. */
+export interface NetEnd {
+  cell: PlacedCellId;
+  /** The number of the net inside of the cell, as in `CellNets`. */
+  inside: number;
+}
 /** A box that is part of the net, but what it touches isn't known yet. */
 interface Open {
   layer: number;
@@ -73,7 +87,7 @@ export class NetFinder {
     const boxes = new Map<number, Box[]>();
     const known = new Set<string>();
     const cells = new Set<number>();
-    const knownInCells = new Set<string>();
+    const ends = new Map<string, NetEnd>();
     // The lowest layers come first. That way, power soon leads to the rails of a cell.
     const open = layers.map((): Open[] => []);
     const rankOf = new Map(layers.map((layer, rank) => [layer, rank]));
@@ -104,11 +118,16 @@ export class NetFinder {
       if (areaOf(box) > MANY_PARTS * areaOf(part)) plates.set(layer, [...known, box]);
       add(layer, box, null);
     };
-    const addInCell = (index: number, row: number, net: number) => {
-      const key = `${index},${net}`;
-      if (knownInCells.has(key)) return;
-      knownInCells.add(key);
+    /** Returns false if it is known already. */
+    const addEnd = (index: number, row: number, inside: number) => {
+      const key = `${index},${inside}`;
+      if (ends.has(key)) return false;
+      ends.set(key, { cell: { index, row }, inside });
       cells.add(index);
+      return true;
+    };
+    const addInCell = (index: number, row: number, net: number) => {
+      if (!addEnd(index, row, net)) return;
       const { boxes, rail } = this.inCells.of(this.shapes.cellAt(index).index).nets[net];
       if (large) number ||= large.netInCell(index, net);
       else if (rail !== NO_RAIL) isPower = true;
@@ -138,6 +157,16 @@ export class NetFinder {
         .call(open, (list) => list.length > 0)
         ?.pop();
       if (!next) return false;
+      if (next.space === null && !isPower && this.inCells.inCells.has(next.layer)) {
+        // What cells off the rows have is outside of cells, too, so there is nothing else to add.
+        this.shapes.findFlatCells(next.box, (index) => {
+          const nets = this.inCells.of(this.shapes.kindOf(index)).netOf.get(next.layer);
+          if (!nets) return;
+          for (const [i, box] of this.shapes.rectsOf(index, OFF_ROWS, next.layer).entries()) {
+            if (overlaps(next.box, box)) addEnd(index, OFF_ROWS, nets[i]);
+          }
+        });
+      }
       const around = grow(next.box);
       const isInside = next.space !== null && contains(next.space, around);
       for (const { layer, isBeside } of neighbors.get(next.layer)!) {
@@ -161,7 +190,7 @@ export class NetFinder {
     if (large && number > 0) {
       const cellCount = large.cellCountOf(number);
       return withName(() => large.nameOf(number), {
-        ...{ size: "large", number, boxes: new Map(), cellCount },
+        ...{ size: "large", number, boxes: new Map(), cellCount, ends: [] },
       });
     }
     const isLarge = isPower || count > mostBoxes;
@@ -179,7 +208,9 @@ export class NetFinder {
       }
       return name;
     };
-    return withName(findName, { size, number, boxes, cellCount: cells.size });
+    return withName(findName, {
+      ...{ size, number, boxes, cellCount: cells.size, ends: [...ends.values()] },
+    });
   }
 }
 
