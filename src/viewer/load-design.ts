@@ -2,6 +2,7 @@ import type { Design, Pdk } from "@/pdk";
 import type { Tech } from "@/pdk/tech";
 
 import type { DesignPlan, DesignReply, DesignRequest } from "./design.worker";
+import type { LoadProgress } from "./load-progress";
 import type { DesignSorter, StoredLayout } from "./stored-layout";
 
 /** A design, and the PDK that it is made with. */
@@ -28,14 +29,27 @@ export type OnProgress = (design: PartialDesign) => void;
 export class DesignLoader {
   private readonly designs = new Map<string, Promise<LoadedDesign>>();
   private readonly files = new WeakMap<File, Promise<LoadedDesign>>();
+  /** How far those are that are loading, by their URL or file. */
+  private readonly progress = new Map<string | File, LoadProgress>();
 
-  constructor(private readonly startSorting: (plan: DesignPlan, tech: Tech) => DesignSorter) {}
+  /** Calls `onProgress` whenever `progressOf` changes. */
+  constructor(
+    private readonly startSorting: (plan: DesignPlan, tech: Tech) => DesignSorter,
+    private readonly onProgress: () => void,
+  ) {}
+
+  /** How far a design is, by its URL or file. Null if it isn't loading, or hasn't started yet. */
+  progressOf(source: string | File): LoadProgress | null {
+    return this.progress.get(source) ?? null;
+  }
 
   /** Loads a bundled design. Each design is only loaded once. */
   loadDesign(pdk: Pdk, { name, url }: Design, onProgress: OnProgress): Promise<LoadedDesign> {
     // The worker may have another base address than the page.
     const source = new URL(url, location.href).href;
-    return loadOnce(this.designs, url, () => this.read(name, source, [pdk], onProgress));
+    return loadOnce(this.designs, url, () =>
+      this.watch(url, (onStep) => this.read(name, source, [pdk], onProgress, onStep)),
+    );
   }
 
   /**
@@ -43,7 +57,23 @@ export class DesignLoader {
    * the first one. The file stays on this computer.
    */
   loadFile(file: File, pdks: Pdk[], onProgress: OnProgress): Promise<LoadedDesign> {
-    return loadOnce(this.files, file, () => this.read(file.name, file, pdks, onProgress));
+    return loadOnce(this.files, file, () =>
+      this.watch(file, (onStep) => this.read(file.name, file, pdks, onProgress, onStep)),
+    );
+  }
+
+  /** Keeps the progress of a design while it is loading. */
+  private watch(
+    key: string | File,
+    load: (onStep: (progress: LoadProgress) => void) => Promise<LoadedDesign>,
+  ): Promise<LoadedDesign> {
+    const loaded = load((progress) => {
+      this.progress.set(key, progress);
+      this.onProgress();
+    });
+    const end = () => void this.progress.delete(key);
+    loaded.then(end, end);
+    return loaded;
   }
 
   private read(
@@ -51,6 +81,7 @@ export class DesignLoader {
     source: string | File,
     pdks: Pdk[],
     onProgress: OnProgress,
+    onStep: (progress: LoadProgress) => void,
   ): Promise<LoadedDesign> {
     const worker = new Worker(new URL("./design.worker.ts", import.meta.url), { type: "module" });
     const start = performance.now();
@@ -67,7 +98,9 @@ export class DesignLoader {
       const report = () => onProgress({ pdk, snapshot: () => sorter!.snapshot() });
       const handle = async (reply: DesignReply) => {
         if (reply.kind === "error") throw new Error(reply.error);
-        if (reply.kind === "plan") {
+        if (reply.kind === "progress") {
+          onStep(reply.progress);
+        } else if (reply.kind === "plan") {
           pdk = pdks[reply.plan.tech];
           sorter = this.startSorting(reply.plan, pdk.tech);
         } else if (reply.kind === "cells") {

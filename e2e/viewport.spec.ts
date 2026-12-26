@@ -1172,6 +1172,8 @@ test("shows what is there while a design loads, and goes back if that fails", as
   await expect(shapes).toHaveText("1");
   await expect(chosen).toHaveText("slow.gds");
   await expect(status).toHaveText("Loading slow.gds…");
+  const bar = page.getByRole("progressbar", { name: "Loading slow.gds" });
+  await expect(bar).toHaveAttribute("value", /^[1-9]\d+$/);
   await expect(page.getByLabel("3D viewport")).toHaveAttribute("aria-busy", "true");
   // Meanwhile, the camera can move and layers can be hidden.
   await drag(page, "left", 120, 40);

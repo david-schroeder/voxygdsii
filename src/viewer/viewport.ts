@@ -1,7 +1,7 @@
 import { PerspectiveCamera, Quaternion, Vector3 } from "three";
 import { OrbitControls } from "three/addons/controls/OrbitControls.js";
 
-import { PDKS, type Pdk } from "@/pdk";
+import { PDKS, type Design, type Pdk } from "@/pdk";
 
 import type { CellLibrary } from "./cell-library";
 import { Clicks } from "./clicks";
@@ -17,6 +17,7 @@ import {
   type PartialDesign,
 } from "./load-design";
 import { loadCellLibrary } from "./load-library";
+import type { LoadProgress } from "./load-progress";
 import {
   DEFAULT_NET_SETTINGS,
   MOST_ADDED,
@@ -192,6 +193,10 @@ export class Viewport {
   private latestRequest = 0;
   /** The request that is still loading, if there is one. */
   private loadingRequest: number | null = null;
+  /** The URL or file of the design that is loading, if any. */
+  private loadingSource: string | File | null = null;
+  private progress: LoadProgress | null = null;
+  private readonly progressListeners = new Set<() => void>();
   /** The request that is shown. */
   private shownRequest = 0;
   /** Whether all of it is there. */
@@ -293,7 +298,10 @@ export class Viewport {
     this.canvas.tabIndex = 0;
     this.canvas.setAttribute("aria-label", "3D viewport");
     this.raytracer = new Raytracer(device, this.canvas);
-    this.loader = new DesignLoader((plan, tech) => this.raytracer.sortDesign(plan, tech));
+    this.loader = new DesignLoader(
+      (plan, tech) => this.raytracer.sortDesign(plan, tech),
+      () => this.updateProgress(),
+    );
     container.append(this.canvas);
 
     // OrbitControls reads `up` when constructed, so it has to be set first.
@@ -329,6 +337,21 @@ export class Viewport {
     this.listeners.add(listener);
     return () => this.listeners.delete(listener);
   };
+
+  /** How far the design is that is loading, or null if that isn't known. The same object until it changes. */
+  readonly getProgress = (): LoadProgress | null => this.progress;
+
+  /** Calls `listener` when that changes. Returns a function that ends this. */
+  readonly onProgress = (listener: () => void): (() => void) => {
+    this.progressListeners.add(listener);
+    return () => this.progressListeners.delete(listener);
+  };
+
+  private updateProgress(): void {
+    const { loadingSource, progress } = this;
+    this.progress = loadingSource === null ? null : this.loader.progressOf(loadingSource);
+    if (this.progress !== progress) this.progressListeners.forEach((listener) => listener());
+  }
 
   /** What is selected, with the latest one last. The same list until something else is. */
   readonly getSelection = (): readonly FoundShape[] => this.selection;
@@ -531,6 +554,8 @@ export class Viewport {
   ): Promise<View | null> {
     const request = ++this.latestRequest;
     this.loadingRequest = request;
+    this.loadingSource = sourceOf(chosenPdk, content);
+    this.updateProgress();
     this.canvas.ariaBusy = "true";
     const isOutdated = () => this.stopped || this.latestRequest !== request;
     const preview = async ({ pdk, snapshot }: PartialDesign) => {
@@ -562,6 +587,8 @@ export class Viewport {
       // The next frame finds out whether the image is finished.
       if (this.loadingRequest === request) {
         this.loadingRequest = null;
+        this.loadingSource = null;
+        this.updateProgress();
         this.requestFrame();
       }
     }
@@ -634,7 +661,7 @@ export class Viewport {
       return this.loader.loadFile(content.file, [pdk, ...others], onProgress);
     }
     if (content.kind === "design") {
-      const design = pdk.designs.find(({ name }) => name === content.name);
+      const design = designOf(pdk, content.name);
       if (!design) throw new Error(`${pdk.tech.name} has no design called ${content.name}`);
       return this.loader.loadDesign(pdk, design, onProgress);
     }
@@ -1147,6 +1174,16 @@ export class Viewport {
     cancelAnimationFrame(this.frame);
     this.resizeObserver.disconnect();
   }
+}
+
+function designOf({ designs }: Pdk, name: string): Design | undefined {
+  return designs.find((design) => design.name === name);
+}
+
+/** The URL or file of a design. Null for cells of the PDK. */
+function sourceOf(pdk: Pdk, content: Content): string | File | null {
+  if (content.kind === "file") return content.file;
+  return content.kind === "design" ? (designOf(pdk, content.name)?.url ?? null) : null;
 }
 
 /** What a list of shapes covers on the layers that are visible. */

@@ -3,6 +3,7 @@ import type { Tech } from "@/pdk/tech";
 
 import { sortDesign, techOf, type SortedMacro } from "./design";
 import type { Layout } from "./layout";
+import { ProgressReporter, type LoadProgress } from "./load-progress";
 import { unionOf, type Extent, type LooseLayer } from "./loose-layers";
 import { boxOfCopy, COPY_NUMBERS, type Macro } from "./macros";
 import { buffersOf, extentOf, type LayerBatch, type PackedLayer } from "./pack-layer";
@@ -41,6 +42,8 @@ export interface DesignPlan {
  * layer, batches of macros come before those of the design.
  */
 export type DesignReply =
+  /** This comes again and again until the layout does. */
+  | { kind: "progress"; progress: LoadProgress }
   | { kind: "plan"; plan: DesignPlan }
   /** The layout without any layers. */
   | { kind: "cells"; layout: Layout }
@@ -80,7 +83,10 @@ self.onmessage = async ({ data }: MessageEvent<DesignRequest>) => {
 };
 
 async function read(source: string | File, techs: Tech[]) {
-  const gds = await loadGds(source);
+  const reporter = new ProgressReporter((progress) => post({ kind: "progress", progress }));
+  reporter.update("read", 0);
+  const gds = await loadGds(source, (share) => reporter.update("read", share));
+  reporter.update("sort", 0);
   const tech = techOf(gds, techs);
   if (!tech) {
     const names = techs.map(({ name }) => name).join(" or ");
@@ -121,11 +127,13 @@ async function read(source: string | File, techs: Tech[]) {
     const own = packedIn(null).find(({ grid }) => grid.layer === layer);
     post({ kind: "layer", layer, described: describe(layer, own, byMacro()) });
   };
+  reporter.update("pack", 0);
   await packLayers(
     all.map(({ job }) => job),
     (index, batch) => send(all[index].macro, batch),
     finishJob,
     inMacros.length,
+    (share) => reporter.update("pack", share),
   );
   const layout = finish(packedIn(null), byMacro());
   return { layout, collectNames: names };

@@ -13,44 +13,66 @@ const ZIP_FACTOR = 5;
 /** How many parts a worker can have, so that it never waits for the next one. */
 const PARTS_PER_WORKER = 2;
 
+/** Learns how much of the file has been read, from 0 to 1. */
+export type OnRead = (share: number) => void;
+
 /** Loads a GDSII file, which can be gzipped. Those on the server always are. */
-export async function loadGds(source: string | File): Promise<GdsFile> {
+export async function loadGds(source: string | File, onRead?: OnRead): Promise<GdsFile> {
   if (typeof source !== "string") {
     const [first, second] = new Uint8Array(await source.slice(0, 2).arrayBuffer());
     const isZipped = first === 0x1f && second === 0x8b;
-    return read(source.stream(), isZipped, source.size * (isZipped ? ZIP_FACTOR : 1));
+    return read(source.stream(), isZipped, source.size, onRead);
   }
   const response = await fetch(source);
   if (!response.ok || !response.body) throw new Error(`HTTP ${response.status}`);
-  return read(response.body, true, Number(response.headers.get("content-length")) * ZIP_FACTOR);
+  return read(response.body, true, Number(response.headers.get("content-length")), onRead);
 }
 
 /**
  * Reads the file while it is coming in, because large ones don't fit in memory. This thread only cuts
- * it into parts, and workers read them. `size` is about how many bytes there are, or 0 if that isn't
+ * it into parts, and workers read them. `size` is how many bytes the stream has, or 0 if that isn't
  * known.
  */
 async function read(
   stream: ReadableStream<Uint8Array<ArrayBuffer>>,
   isZipped: boolean,
   size: number,
+  onRead: OnRead = () => {},
 ): Promise<GdsFile> {
-  const bytes = isZipped ? stream.pipeThrough(new DecompressionStream("gzip")) : stream;
+  let count = 0;
+  const report = ({ length }: Uint8Array) => {
+    count += length;
+    if (size > 0) onRead(count / size);
+  };
+  const bytes = isZipped
+    ? stream.pipeThrough(countWith(report)).pipeThrough(new DecompressionStream("gzip"))
+    : stream;
   const reader = bytes.getReader();
   const splitter = new FileSplitter(PART_BYTES);
   const parts = new PartReader();
   // They can start while the first part is coming in.
-  if (size > 2 * PART_BYTES) parts.start();
+  if (size * (isZipped ? ZIP_FACTOR : 1) > 2 * PART_BYTES) parts.start();
   try {
     for (;;) {
       const { done, value } = await reader.read();
       if (done) break;
+      if (!isZipped) report(value);
       for (const pieces of splitter.push(value)) await parts.add(pieces);
     }
     return joinParts(await parts.finish(splitter.finish()));
   } finally {
     parts.free();
   }
+}
+
+/** Passes everything on as it is. */
+function countWith(report: (chunk: Uint8Array) => void) {
+  return new TransformStream<Uint8Array<ArrayBuffer>, Uint8Array<ArrayBuffer>>({
+    transform(chunk, controller) {
+      report(chunk);
+      controller.enqueue(chunk);
+    },
+  });
 }
 
 function listOf({ chunks, ranges }: SentList): RecordList {

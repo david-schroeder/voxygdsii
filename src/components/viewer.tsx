@@ -5,6 +5,7 @@ import { useEffect, useRef, useState, type DragEvent } from "react";
 import { PDKS, type Pdk } from "@/pdk";
 import type { Content, View, Viewport } from "@/viewer/viewport";
 
+import { LoadStatus } from "./load-status";
 import { SettingsPanel } from "./settings-panel";
 import { StatsPanel } from "./stats-panel";
 import { ToolBar } from "./tool-bar";
@@ -169,11 +170,7 @@ export function Viewer({ designs }: Props) {
         {!error && !problem && !view && <p className={styles.message}>Starting GPU…</p>}
         {!error && viewport && view && (
           <div className={styles.controls}>
-            {isLoading && (
-              <p className={styles.status} role="status">
-                Loading {nameOf(selection.content)}…
-              </p>
-            )}
+            {isLoading && <LoadStatus viewport={viewport} name={nameOf(selection.content)} />}
             {problem && (
               <p className={styles.problem} role="alert">
                 {problem}

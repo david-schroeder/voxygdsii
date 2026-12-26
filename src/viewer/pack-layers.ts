@@ -30,6 +30,8 @@ const CLIP_COST = 2;
 export type TakeBatch = (job: number, batch: LayerBatch) => Promise<void>;
 /** Learns that a job is done. It has taken all of its batches before, but may not be done with them. */
 export type TakeLayer = (job: number, packed: PackedLayer) => void;
+/** Learns about how much of all jobs is done, from 0 to 1. */
+export type OnPacked = (share: number) => void;
 /** A layer to pack, or a part of it. */
 interface Task {
   index: number;
@@ -50,16 +52,22 @@ export async function packLayers(
   take: TakeBatch,
   finishLayer: TakeLayer = () => {},
   macroJobs = 0,
+  onPacked: OnPacked = () => {},
 ): Promise<PackedLayer[]> {
   const total = jobs.reduce((sum, job) => sum + countShapes(job), 0);
+  const totalCost = jobs.reduce((sum, job) => sum + costOf(job), 0);
+  let doneCost = 0;
+  const report = (cost: number) => onPacked((doneCost += cost) / Math.max(totalCost, 1));
   const layers: PackedLayer[] = [];
   if (total < MIN_SHAPES) {
     for (const [index, job] of jobs.entries()) {
+      const cost = costOf(job);
       const packer = packLayer(job);
       let next = packer.next();
       for (; !next.done; next = packer.next()) await take(index, next.value);
       layers[index] = next.value;
       finishLayer(index, next.value);
+      report(cost);
     }
     return layers;
   }
@@ -84,6 +92,7 @@ export async function packLayers(
       const { index } = task;
       const parts = packed[index];
       parts.push(await worker.pack(task));
+      report(task.cost);
       if (parts.length === partCounts[index]) {
         layers[index] = joinParts(parts, slantedCounts[index]);
         finishLayer(index, layers[index]);
