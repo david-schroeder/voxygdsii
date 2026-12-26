@@ -9,10 +9,48 @@ export interface NetLayer {
   boxes: Box[];
   bottom: number;
   top: number;
+  /** As a number, with red in the highest of three bytes. */
+  color: number;
 }
 
-/** Bytes per box: two corners in halves of a grid unit, two heights, and the layer. */
-const BOX_BYTES = 28;
+/** Bytes per box: two corners in halves of a grid unit, two heights, the layer, and its color. */
+const BOX_BYTES = 32;
+/** The WGSL struct `Box`. */
+export const BOX_BUFFER: GPUVertexBufferLayout = {
+  ...{ arrayStride: BOX_BYTES, stepMode: "instance" },
+  attributes: [
+    { shaderLocation: 0, offset: 0, format: "sint32x2" },
+    { shaderLocation: 1, offset: 8, format: "sint32x2" },
+    { shaderLocation: 2, offset: 16, format: "float32x2" },
+    { shaderLocation: 3, offset: 24, format: "uint32" },
+    { shaderLocation: 4, offset: 28, format: "uint32" },
+  ],
+};
+
+/** Copies boxes to the GPU. Returns null if there are none. */
+export function uploadBoxes(device: GPUDevice, label: string, layers: NetLayer[]) {
+  const count = layers.reduce((sum, { boxes }) => sum + boxes.length, 0);
+  if (count === 0) return null;
+  const data = new Int32Array((count * BOX_BYTES) / 4);
+  const heights = new Float32Array(data.buffer);
+  let at = 0;
+  for (const { layer, boxes, bottom, top, color } of layers) {
+    for (const box of boxes) {
+      for (let k = 0; k < 4; k++) data[at + k] = Math.round(box[k] * 2);
+      heights[at + 4] = bottom;
+      heights[at + 5] = top;
+      data[at + 6] = layer;
+      data[at + 7] = color;
+      at += BOX_BYTES / 4;
+    }
+  }
+  const buffer = device.createBuffer({
+    ...{ label, size: data.byteLength },
+    usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST,
+  });
+  device.queue.writeBuffer(buffer, 0, data);
+  return { buffer, count };
+}
 /** Bytes per pixel: what the rays have hit, and the depth of the boxes. */
 const PIXEL_BYTES = 8;
 const DEPTH_FORMAT = "depth32float";
@@ -63,17 +101,7 @@ export class NetPass {
           layout,
           vertex: {
             ...{ module: shader, entryPoint: "boxCorner" },
-            buffers: [
-              {
-                ...{ arrayStride: BOX_BYTES, stepMode: "instance" },
-                attributes: [
-                  { shaderLocation: 0, offset: 0, format: "sint32x2" },
-                  { shaderLocation: 1, offset: 8, format: "sint32x2" },
-                  { shaderLocation: 2, offset: 16, format: "float32x2" },
-                  { shaderLocation: 3, offset: 24, format: "uint32" },
-                ],
-              },
-            ],
+            buffers: [BOX_BUFFER],
           },
           fragment: { module: shader, entryPoint: "boxMain", targets },
           depthStencil: { format: DEPTH_FORMAT, depthWriteEnabled: true, depthCompare: "greater" },
@@ -101,30 +129,10 @@ export class NetPass {
 
   /** Chooses the net, or none. Returns whether that changes anything. */
   set(layers: NetLayer[] | null): boolean {
-    const count = layers?.reduce((sum, { boxes }) => sum + boxes.length, 0) ?? 0;
-    if (count === 0 && !this.boxes) return false;
-    this.boxes?.buffer.destroy();
-    this.boxes = null;
-    if (layers && count > 0) {
-      const data = new Int32Array((count * BOX_BYTES) / 4);
-      const heights = new Float32Array(data.buffer);
-      let at = 0;
-      for (const { layer, boxes, bottom, top } of layers) {
-        for (const box of boxes) {
-          for (let k = 0; k < 4; k++) data[at + k] = Math.round(box[k] * 2);
-          heights[at + 4] = bottom;
-          heights[at + 5] = top;
-          data[at + 6] = layer;
-          at += BOX_BYTES / 4;
-        }
-      }
-      const buffer = this.device.createBuffer({
-        ...{ label: "net", size: data.byteLength },
-        usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST,
-      });
-      this.device.queue.writeBuffer(buffer, 0, data);
-      this.boxes = { buffer, count };
-    }
+    const before = this.boxes;
+    this.boxes = uploadBoxes(this.device, "net", layers ?? []);
+    before?.buffer.destroy();
+    if (!before && !this.boxes) return false;
     this.createScreen();
     return true;
   }

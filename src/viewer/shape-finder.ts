@@ -2,17 +2,17 @@ import { toRects } from "@/gds/rects";
 
 import { CellNets } from "./cell-nets";
 import { turnBox, type Box } from "./drawings";
-import type { Target } from "./hover";
 import { findLargeNets, type NetMarks } from "./large-nets";
 import type { Layout } from "./layout";
 import { lazy } from "./lazy";
 import { unpackOrientation } from "./macros";
-import { NetFinder, type FoundNet } from "./net-finder";
+import { finish, NetFinder, type FoundNet } from "./net-finder";
 import { overlaps, PlacedShapes, type Owner } from "./placed-shapes";
 import { NameFinder, placeAround, type Place } from "./shape-names";
 import type { StoredLayout } from "./stored-layout";
 import { connected, contains } from "./tiled-shapes";
 export type Point = [x: number, y: number, z: number];
+import type { Tool } from "./tools";
 
 /** Where the user looks. In grid units, from the corner of the first site. */
 export interface SightLine {
@@ -22,6 +22,8 @@ export interface SightLine {
 
 /** A shape, and what the file tells about it. Boxes count from the corner of the first site. */
 export interface FoundShape {
+  /** What was looked for. */
+  tool: Tool;
   /** Index into `Tech.layers`. */
   layer: number;
   /** What it covers. They don't overlap. */
@@ -35,7 +37,7 @@ export interface FoundShape {
    * up on the first use, because it takes a while in large designs.
    */
   readonly instance: string | null;
-  /** What it is connected to. Null if its layer doesn't conduct, or if the cell was asked for. */
+  /** What it is connected to. Null if its layer doesn't conduct, or if the net wasn't asked for. */
   net: FoundNet | null;
   /** All of the standard cell that it is in, if that was asked for. */
   wholeCell: FoundCell | null;
@@ -108,30 +110,39 @@ export class ShapeFinder {
 
   /** Describes a shape again, once names or large nets are known. */
   update(shape: FoundShape, isNew: "names" | "nets"): FoundShape {
-    const target = shape.wholeCell ? "cell" : "net";
-    return this.describe(this.hits.get(shape)!, target, isNew === "nets" ? shape.net : null);
+    const { tool, net } = shape;
+    const hit = this.hits.get(shape)!;
+    return this.describe(hit, tool, this.netFor(tool, hit, isNew === "nets" ? net : null));
   }
 
   /**
-   * Finds the closest shape on a line. Like the raytracer, it looks through shapes that the line
-   * starts in, and prefers those outside of standard cells. If the target is a cell, it looks through
-   * everything outside of them.
+   * Finds the net of a shape that was looked for alone. It can stop after every step, and go on until
+   * names or large nets are known.
    */
-  findOn(line: SightLine, hidden: ReadonlySet<number>, target: Target = "net"): FoundShape | null {
+  *withNet(shape: FoundShape): Generator<void, FoundShape> {
+    const hit = this.hits.get(shape)!;
+    return this.describe(hit, "net", yield* this.netOf(hit));
+  }
+  /**
+   * Finds the closest shape on a line. Like the raytracer, it looks through shapes that the line
+   * starts in, and prefers those outside of standard cells. To find a cell, it looks through everything
+   * outside of them.
+   */
+  findOn(line: SightLine, hidden: ReadonlySet<number>, tool: Tool = "net"): FoundShape | null {
     const { tech, nmPerUnit } = this.layout.library;
     const heightsOf = (layer: number) => {
       const { bottom, thickness } = tech.layers[layer];
       return [bottom / nmPerUnit, (bottom + thickness) / nmPerUnit];
     };
     const layers = [...this.layout.layers]
-      .filter((layer) => !hidden.has(layer) && (target === "net" || this.layersInCells.has(layer)))
+      .filter((layer) => !hidden.has(layer) && (tool !== "cell" || this.layersInCells.has(layer)))
       .sort((a, b) => heightsOf(a)[0] - heightsOf(b)[0]);
     if (line.direction[2] < 0) layers.reverse();
     let nearest: Hit | null = null;
     for (const layer of layers) {
-      nearest = this.findOnLayer(line, layer, heightsOf(layer), target, nearest);
+      nearest = this.findOnLayer(line, layer, heightsOf(layer), tool, nearest);
     }
-    return nearest && this.describe(nearest, target);
+    return nearest && this.describe(nearest, tool, this.netFor(tool, nearest));
   }
 
   /** Finds a hit on a layer that is closer than the one so far. */
@@ -139,7 +150,7 @@ export class ShapeFinder {
     { origin, direction }: SightLine,
     layer: number,
     [bottom, top]: number[],
-    target: Target,
+    tool: Tool,
     before: Hit | null,
   ): Hit | null {
     const { layout } = this;
@@ -171,7 +182,7 @@ export class ShapeFinder {
           nearest = hit;
         }
       };
-      if (target === "cell") this.shapes.findInCells(layer, around, visit);
+      if (tool === "cell") this.shapes.findInCells(layer, around, visit);
       else this.shapes.find(layer, around, visit);
     }
     return nearest;
@@ -181,26 +192,33 @@ export class ShapeFinder {
     return cell !== undefined && overlaps(this.shapes.spaceOf(cell.index, cell.row), [x, y, x, y]);
   }
 
-  private describe(hit: Hit, target: Target, netBefore: FoundNet | null = null): FoundShape {
+  private describe(hit: Hit, tool: Tool, net: FoundNet | null): FoundShape {
     const { findInstance, ...found } = this.lookUp(hit);
     const instance = lazy(findInstance);
     const shape = {
-      ...found,
+      ...{ ...found, tool },
       get instance() {
         return instance();
       },
-      net: target === "net" ? this.netOf(hit, netBefore) : null,
-      wholeCell: target === "cell" ? this.cellOf(hit.cell!) : null,
+      net,
+      wholeCell: tool === "cell" ? this.cellOf(hit.cell!) : null,
     };
     this.hits.set(shape, hit);
     return shape;
   }
 
-  private netOf({ layer, box, cell, copy }: Hit, before: FoundNet | null): FoundNet | null {
+  private netFor(tool: Tool, hit: Hit, before: FoundNet | null = null): FoundNet | null {
+    return tool === "net" ? finish(this.netOf(hit, before)) : null;
+  }
+
+  private *netOf(
+    { layer, box, cell, copy }: Hit,
+    before: FoundNet | null = null,
+  ): Generator<void, FoundNet | null> {
     const { latestNet } = this;
     // Shapes that overlap on the same layer are always connected.
     if (latestNet?.boxes.get(layer)?.some((own) => contains(own, box))) return latestNet;
-    const net = this.nets.find(layer, box, { cell, copy }, before);
+    const net = yield* this.nets.find(layer, box, { cell, copy }, before);
     if (net?.size === "whole") this.latestNet = net;
     return net;
   }

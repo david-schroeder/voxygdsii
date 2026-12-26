@@ -13,6 +13,7 @@ import {
 import type { DesignPlan } from "./design.worker";
 import type { Box } from "./drawings";
 import type { FrameTime } from "./frame-history";
+import { Glow } from "./glow";
 import { GpuTimer } from "./gpu-timer";
 import { Highlight } from "./highlight";
 import type { Layout } from "./layout";
@@ -24,6 +25,7 @@ import { drawNetMaps } from "./net-maps";
 import { NetPass } from "./net-pass";
 import type { EyeInUnits } from "./projection";
 import {
+  GLOW,
   LEVEL_MIX,
   MAX_LOOSE_LAYERS,
   OLD_FRAMES,
@@ -60,7 +62,7 @@ const MAP_SAMPLES = 8;
 const OUT_OF_REACH = 1e9;
 // What takes turns on the GPU to draw a frame.
 const [TRACE, SHADE, SHOW] = [0, 1, 2];
-/** How bright everything else is while a net is highlighted, as a linear color. */
+/** How bright everything else is while something is selected, as a linear color. */
 const OTHER_BRIGHTNESS = 0.08;
 /** So many frames can wait for the GPU, so that it always has something to do. */
 const MOST_WAITING = 2;
@@ -107,6 +109,12 @@ interface ShownNet {
   maps: Map<number, StoredMap | null>;
   /** Draws the maps near the camera. */
   nearPipeline: GPUComputePipeline;
+}
+
+/** How bright everything is that isn't highlighted, and how much white large nets get. */
+interface Look {
+  others: number;
+  glow: number;
 }
 
 /** What every image needs, apart from tracing rays. */
@@ -225,6 +233,9 @@ export class Raytracer {
   private readonly timer: GpuTimer | null;
   private readonly highlight: Highlight;
   private readonly netPass: NetPass;
+  private readonly glow: Glow;
+  /** Whether everything that isn't highlighted is darker. Otherwise, large nets are brighter. */
+  private isDark = false;
   /** Whether what highlights shapes is compiled, or being compiled. */
   private isPrepared = false;
   /** The camera of the latest frame, and the index of what its rays have hit. */
@@ -292,6 +303,7 @@ export class Raytracer {
     this.mapper = new CoverageMapper(device);
     this.timer = GpuTimer.create(device, 3);
     this.highlight = new Highlight(device, format);
+    this.glow = new Glow(device, format);
     this.sampler = device.createSampler({
       ...{ minFilter: "linear", magFilter: "linear", mipmapFilter: "linear" },
       maxAnisotropy: MAP_SAMPLES,
@@ -412,7 +424,8 @@ export class Raytracer {
    */
   get imageBytes(): number {
     const pixels = this.screen ? this.canvas.width * this.canvas.height : 0;
-    return pixels * IMAGE_PIXEL_BYTES + this.highlight.bytes + this.netPass.bytes;
+    const highlights = [this.highlight, this.netPass, this.glow];
+    return highlights.reduce((sum, { bytes }) => sum + bytes, pixels * IMAGE_PIXEL_BYTES);
   }
 
   /** Whether the GPU can't keep up. With more frames, what is shown would be older and older. */
@@ -682,6 +695,7 @@ export class Raytracer {
     });
     this.highlight.setHits(hits);
     this.netPass.resize(width, height);
+    this.glow.setHits(hitViews, width, height);
     this.screen = {
       textures: [hits, ...views.map(({ texture }) => texture)],
       hitViews,
@@ -728,7 +742,7 @@ export class Raytracer {
     if (this.isPrepared) return;
     this.isPrepared = true;
     // Shapes that are selected before that wait for the same shaders, and get the error.
-    for (const part of [this.highlight, this.netPass]) part.prepare().catch(() => {});
+    for (const part of [this.glow, this.highlight, this.netPass]) part.prepare().catch(() => {});
   }
 
   /** Draws a frame into the latest image. */
@@ -805,6 +819,9 @@ export class Raytracer {
     timestampWrites?: GPURenderPassTimestampWrites,
   ): void {
     const { canvas, scene, latestFrame } = this;
+    const eye = scene && latestFrame && this.inUnits(latestFrame.eye, scene);
+    const scale = this.pixelScale;
+    const hasGlow = eye !== null && this.glow.draw(encoder, eye, latestFrame!.image, scale);
     const show = encoder.beginRenderPass({
       colorAttachments: [
         { view: this.context.getCurrentTexture().createView(), loadOp: "clear", storeOp: "store" },
@@ -814,10 +831,9 @@ export class Raytracer {
     show.setPipeline(this.pipelines.show);
     show.setBindGroup(0, image.show);
     show.draw(3);
-    if (scene && latestFrame) {
-      const eye = this.inUnits(latestFrame.eye, scene);
-      const size: [number, number] = [canvas.width, canvas.height];
-      this.highlight.draw(show, eye, size, latestFrame.image, this.pixelScale);
+    if (hasGlow) this.glow.show(show);
+    if (eye) {
+      this.highlight.draw(show, eye, [canvas.width, canvas.height], latestFrame!.image, scale);
     }
     show.end();
   }
@@ -836,7 +852,18 @@ export class Raytracer {
   /** Outlines shapes, or none, in the image that is there and in all that follow. */
   outline(shapes: LayerBoxes[]): void {
     const { scene } = this;
-    this.highlight.set(scene ? shapes.map((shape) => this.withHeights(shape, scene)) : []);
+    this.highlight.set(scene ? shapes.map((shape) => this.describe(shape, scene)) : []);
+    this.redraw();
+  }
+
+  /** Brightens these boxes, or none, in the image that is there and in all that follow. */
+  brighten(layers: LayerBoxes[]): void {
+    const { scene } = this;
+    if (this.glow.set(scene ? layers.map((own) => this.describe(own, scene)) : [])) this.redraw();
+  }
+
+  /** Draws what is over the image again. */
+  private redraw(): void {
     const image = this.screen?.images[this.latest];
     // Otherwise, there is a new one soon.
     if (!this.latestFrame || !image || image.isEmpty) return;
@@ -846,22 +873,43 @@ export class Raytracer {
   }
 
   /**
-   * Highlights everything in these boxes, like nets or cells, or nothing. All that isn't in a net from
-   * `highlightNet` either gets darker. That takes a new image, so frames have to follow. Returns whether
-   * they do.
+   * Whether everything gets darker that isn't in a net from `highlightNet`, and not in `highlightBoxes`
+   * either. If not, such nets get brighter. Returns whether there is a new image now, so that frames have
+   * to follow.
    */
-  highlightBoxes(layers: LayerBoxes[]): boolean {
-    const { scene } = this;
-    if (!this.netPass.set(scene && layers.map((own) => this.withHeights(own, scene)))) return false;
+  darkenOthers(isDark: boolean): boolean {
+    if (this.isDark === isDark) return false;
+    this.isDark = isDark;
+    const { scene, visible } = this;
+    if (!scene || !visible || (!this.net && !this.netPass.writeHits)) return false;
+    const { library } = scene.stored.layout;
+    this.bake(this.upload(library), library, visible.hidden);
     this.replaceImage();
     return true;
   }
 
-  private withHeights(own: LayerBoxes, { stored }: Scene) {
-    const { tech, nmPerUnit } = stored.layout.library;
-    const { bottom, thickness } = tech.layers[own.layer];
-    return { ...own, bottom: bottom / nmPerUnit, top: (bottom + thickness) / nmPerUnit };
+  /**
+   * Leaves everything in these boxes as it is, like nets or cells, while `darkenOthers` makes all else
+   * darker. That takes a new image, so frames have to follow. Returns whether they do.
+   */
+  highlightBoxes(layers: LayerBoxes[]): boolean {
+    const { scene } = this;
+    if (!this.netPass.set(scene && layers.map((own) => this.describe(own, scene)))) return false;
+    this.replaceImage();
+    return true;
   }
+
+  /** Adds what the tech file has to say about the layer. */
+  private describe(own: LayerBoxes, { stored }: Scene) {
+    const { tech, nmPerUnit } = stored.layout.library;
+    const { bottom, thickness, color } = tech.layers[own.layer];
+    return {
+      ...own,
+      ...{ bottom: bottom / nmPerUnit, top: (bottom + thickness) / nmPerUnit },
+      color: parseInt(color.slice(1), 16),
+    };
+  }
+
   /**
    * Tells the shader about all layers that aren't hidden, and copies their maps for distant views.
    * Cells whose visible layers have changed are baked again.
@@ -982,28 +1030,33 @@ export class Raytracer {
         if (hidden.has(layer)) new Float32Array(data, layer * LAYER_BYTES, 2).fill(OUT_OF_REACH);
       }
       this.device.queue.writeBuffer(layers, 0, data);
-      this.bakeColumns(uploaded, library, { buffer: columns }, 0, 1);
+      this.bakeColumns(uploaded, library, { buffer: columns }, 0, { others: 1, glow: 0 });
     }
     if (!this.net) return;
     const { columns: versions } = this.net;
     for (let rails = 0; rails < RAIL_VERSIONS; rails++) {
       const part = { buffer: versions, offset: (rails * versions.size) / RAIL_VERSIONS };
-      this.bakeColumns(uploaded, library, part, rails, OTHER_BRIGHTNESS);
+      this.bakeColumns(uploaded, library, part, rails, this.look);
     }
   }
 
-  /** Bakes one version of the columns. All that isn't on one of these rails is as bright as `others`. */
+  /** How large nets and all else look now. */
+  private get look(): Look {
+    return this.isDark ? { others: OTHER_BRIGHTNESS, glow: 0 } : { others: 1, glow: GLOW };
+  }
+
+  /** Bakes one version of the columns, with the shapes on these rails as part of the net. */
   private bakeColumns(
     { shapes }: UploadedLibrary,
     { columnCount }: CellLibrary,
     { buffer, offset }: GPUBufferBinding,
     rails: number,
-    others: number,
+    { others, glow }: Look,
   ): void {
     if (columnCount === 0) return;
     const numbers = new Uint32Array(4);
     numbers[0] = rails;
-    new Float32Array(numbers.buffer)[1] = others;
+    new Float32Array(numbers.buffer).set([others, glow], 1);
     const baking = this.createBuffer("baking", numbers, GPUBufferUsage.UNIFORM);
     const encoder = this.device.createCommandEncoder();
     const pass = encoder.beginComputePass();
@@ -1079,9 +1132,10 @@ export class Raytracer {
     data.set([...up, site, ...forward, row], 8);
     data.set([...offset, (2 * up.length()) / this.canvas.height], 16);
     numbers.set([samples, frame, image, this.oldFrames.length], 19);
-    data[23] = this.netPass.writeHits || this.net ? OTHER_BRIGHTNESS : 1;
+    const { others, glow } =
+      this.netPass.writeHits || this.net ? this.look : { others: 1, glow: 0 };
     // With a large net, the averages that rays read from maps are darker already.
-    data[24] = this.netPass.writeHits && !this.net ? OTHER_BRIGHTNESS : 1;
+    data.set([others, this.net ? 1 : others, glow], 23);
     for (const [i, old] of this.oldFrames.entries()) {
       const at = OLD_CAMERA_OFFSET / 4 + i * 16;
       const moved = eye.position.clone().sub(old.eye.position).divideScalar(nmPerUnit);

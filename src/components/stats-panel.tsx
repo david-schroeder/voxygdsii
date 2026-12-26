@@ -5,6 +5,7 @@ import type { Layout } from "@/viewer/layout";
 import { COPY_NUMBERS } from "@/viewer/macros";
 import type { LooseMemory } from "@/viewer/memory";
 import type { FoundShape } from "@/viewer/shape-finder";
+import type { Tool } from "@/viewer/tools";
 import type { Stats, View, Viewport } from "@/viewer/viewport";
 
 import { formatBytes, formatCount, formatExactLength, formatLength, formatTime } from "./format";
@@ -54,13 +55,14 @@ function Selection({ viewport, view }: { viewport: Viewport; view: View }) {
       <section aria-label="Selection">
         <h2>Selection</h2>
         <p>
-          Hold <kbd>Ctrl</kbd> and click to select a shape with its net, or hold <kbd>Alt</kbd> for
-          a standard cell. With <kbd>Shift</kbd>, a click selects more, or deselects one.
+          Click to select what is highlighted. The tools below the image decide whether that is a
+          shape, a net or a standard cell. With <kbd>Shift</kbd>, a click selects more, or deselects
+          one.
         </p>
       </section>
     );
   }
-  const what = latest.wholeCell ? "cell" : "shape";
+  const what = kindOf(latest);
   return (
     <section className={styles.selection} aria-label="Selection">
       <h2>
@@ -95,21 +97,32 @@ function Selection({ viewport, view }: { viewport: Viewport; view: View }) {
   );
 }
 
-/** What to call a selected net or cell in a list. */
-function titleOf({ wholeCell, cell, instance, net, layer }: FoundShape, { library }: Layout) {
-  if (wholeCell) return { name: instance ?? cell, kind: instance ? cell : "Cell" };
-  const { name } = library.tech.layers[layer];
-  return net?.name ? { name: net.name, kind: "Net" } : { name: `Shape on ${name}`, kind: "" };
+/** Shapes that don't conduct aren't on a net. */
+function kindOf({ tool, net }: FoundShape): Tool {
+  return tool === "net" && !net ? "shape" : tool;
 }
 
+/** What to call something that is selected in a list. */
+function titleOf(shape: FoundShape, { library }: Layout) {
+  const { cell, instance, net, layer } = shape;
+  const { name } = library.tech.layers[layer];
+  switch (kindOf(shape)) {
+    case "cell":
+      return { name: instance ?? cell, kind: instance ? cell : "Cell" };
+    case "net":
+      return { name: net!.name ?? "Unnamed", kind: net!.name ? "Net" : `Net on ${name}` };
+    case "shape":
+      return { name, kind: "Shape" };
+  }
+}
 function Details({ shape, view }: { shape: FoundShape; view: View }) {
-  const { cell, blocks, instance, net, wholeCell, layer: index } = shape;
+  const { tool, cell, blocks, instance, net, wholeCell, layer: index } = shape;
   const layer = view.layout.library.tech.layers[index];
   const { size, position } = placeOf(wholeCell ? [wholeCell.space] : shape.boxes, view.layout);
   return (
     <>
       <dl>
-        <Fact name="Layer" hint={wholeCell ? "Of the shape that was clicked" : undefined}>
+        <Fact name="Layer" hint={tool === "shape" ? undefined : "Of the shape that was clicked"}>
           <span className={styles.swatch} style={{ background: layer.color }} />
           {layer.name}
         </Fact>

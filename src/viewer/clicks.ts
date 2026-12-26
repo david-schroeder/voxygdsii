@@ -1,21 +1,20 @@
-import { targetOf, type Aim } from "./hover";
-
+import type { Place } from "./hover";
 /** How far the mouse can move during a click, in CSS pixels. Hands aren't steady. */
 const MOST_MOVEMENT = 4;
 
-/** Finds clicks that select something. Dragging moves the camera, also with the same keys. */
+/** Tells clicks from drags, which move the camera. */
 export class Clicks {
   /** Where the button was pressed, and whether with Shift. Null if this can't be a click any more. */
-  private start: { aim: Aim; isMore: boolean } | null = null;
+  private start: { place: Place; isMore: boolean } | null = null;
   private readonly listeners: ["pointerdown" | "pointermove" | "pointerup", typeof this.press][];
 
   /**
-   * `onClick` gets what was highlighted when the button was pressed, and whether to keep what was selected
-   * before.
+   * `onClick` gets where the mouse was when the button was pressed, because that is what was highlighted.
+   * It also gets whether to keep what was selected before.
    */
   constructor(
     private readonly canvas: HTMLElement,
-    private readonly onClick: (aim: Aim, isMore: boolean) => void,
+    private readonly onClick: (place: Place, isMore: boolean) => void,
   ) {
     this.listeners = [
       ["pointerdown", this.press],
@@ -30,23 +29,20 @@ export class Clicks {
   }
 
   private readonly press = (event: PointerEvent): void => {
-    const target = targetOf(event);
+    const { clientX: x, clientY: y, button, isPrimary, shiftKey } = event;
     // A second finger zooms.
-    const isClick = event.button === 0 && event.isPrimary && target;
-    this.start = isClick
-      ? { aim: { x: event.clientX, y: event.clientY, target }, isMore: event.shiftKey }
-      : null;
+    this.start = button === 0 && isPrimary ? { place: { x, y }, isMore: shiftKey } : null;
   };
 
   private readonly move = ({ clientX, clientY }: PointerEvent): void => {
     if (!this.start) return;
-    const { x, y } = this.start.aim;
+    const { x, y } = this.start.place;
     if (Math.hypot(clientX - x, clientY - y) > MOST_MOVEMENT) this.start = null;
   };
 
   private readonly release = (event: PointerEvent): void => {
     this.move(event);
-    if (this.start) this.onClick(this.start.aim, this.start.isMore);
+    if (this.start) this.onClick(this.start.place, this.start.isMore);
     this.start = null;
   };
 }

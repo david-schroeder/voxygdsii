@@ -13,7 +13,7 @@ import { CellNets } from "./cell-nets";
 import { readDesign } from "./design";
 import { turnBox, type Box } from "./drawings";
 import { findLargeNets } from "./large-nets";
-import { NetFinder, type FoundNet } from "./net-finder";
+import { finish, NetFinder, type FoundNet } from "./net-finder";
 import { PlacedShapes, type Owner } from "./placed-shapes";
 import { NameFinder } from "./shape-names";
 import { storeForTest } from "./store-for-test";
@@ -49,7 +49,7 @@ function open(cells: Record<string, number[][]>) {
       first ??= { box: [...box], owner };
     });
     const { box, owner } = first!;
-    return nets.find(layerOf(name), box, owner, before);
+    return finish(nets.find(layerOf(name), box, owner, before));
   };
   return { gds, layout, netAt, findLarge };
 }

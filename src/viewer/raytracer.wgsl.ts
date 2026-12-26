@@ -34,6 +34,26 @@ fn distanceOf(hit: u32) -> f32 {
 }
 `;
 
+/** How much white something gets that the mouse points at. */
+export const GLOW = 0.55;
+
+/** The light on a surface, and how something looks that is brighter. */
+export const LIGHT = /* wgsl */ `
+const TO_LIGHT = vec3f(0.267, -0.535, 0.802);
+
+// The light on a side of a box. It applies to colors as displayed.
+fn lightOn(side: u32) -> f32 {
+  var normal = vec3f(0);
+  normal[side / 2] = select(1.0, -1.0, side % 2 == 1);
+  return 0.42 + 0.62 * max(dot(normal, TO_LIGHT), 0);
+}
+
+// Mixes white into a linear color that this light is on.
+fn brighten(color: vec3f, light: f32, share: f32) -> vec3f {
+  return mix(color, vec3f(pow(light, 2.2)), share);
+}
+`;
+
 /** The raytracer's shaders. `CellLibrary` and `Layout` describe the data they read. */
 export const RAYTRACER_WGSL = /* wgsl */ `
 // Whether the layout has macros. Looking for them takes time, even if there are none.
@@ -70,6 +90,8 @@ struct Camera {
   others: f32,
   // The same for average colors. If the net is a large one, they are as dark as they should be.
   averages: f32,
+  // How much white the highlighted net gets, where everything else isn't darker.
+  glow: f32,
   @align(16) old: array<OldCamera, ${OLD_FRAMES}>,
 }
 struct OldCamera {
@@ -1154,17 +1176,18 @@ fn blendLayers(ray: Ray, width: f32, level: u32, noise: f32) -> Nearest {
     let steps = clamp(ceil(height * length(slopes) / max(width, square)), 1, MAP_STEPS);
     // The walls that the ray passes in a step where everything is covered.
     let walls = layer.walls * slopes * height / steps;
-    let wallColor = (walls.x * litColor(number, sideFacing(ray.direction, 0))
-                     + walls.y * litColor(number, sideFacing(ray.direction, 1)))
-      / max(walls.x + walls.y, 1e-9);
-
+    let sideX = sideFacing(ray.direction, 0);
+    let sideY = sideFacing(ray.direction, 1);
+    let both = max(walls.x + walls.y, 1e-9);
+    let wallColor = (walls.x * litColor(number, sideX) + walls.y * litColor(number, sideY)) / both;
+    let wallLight = (walls.x * lightOn(sideX) + walls.y * lightOn(sideY)) / both;
     let before = open;
     // The highest share on the ray's way so far.
     let first = coveredShare(ray, enter, index, level, along, across);
     var reached = first.x;
     if ((layer.coveredEnds & entrance) == 0) {
-      color += open * reached * brightnessOf(first)
-        * litColor(number, sideFacing(ray.direction, 2));
+      let side = sideFacing(ray.direction, 2);
+      color += open * reached * highlighted(litColor(number, side), lightOn(side), first);
       open *= 1 - reached;
     }
     for (var step = 1.0; step <= steps && open > 0.01; step += 1) {
@@ -1177,7 +1200,7 @@ fn blendLayers(ray: Ray, width: f32, level: u32, noise: f32) -> Nearest {
       let small = share * (walls.x + walls.y) / max(1 - share, 1e-3);
       let large = (share - reached) / max(1 - reached, 1e-3);
       let hit = clamp(max(small, large), 0, 1);
-      color += open * hit * brightnessOf(shares) * wallColor;
+      color += open * hit * highlighted(wallColor, wallLight, shares);
       open *= 1 - hit;
       reached = max(reached, share);
     }
@@ -1189,17 +1212,20 @@ fn blendLayers(ray: Ray, width: f32, level: u32, noise: f32) -> Nearest {
   // Between sparse shapes, the last layer is as good as any. They are all close to each other.
   if (distance == 0) { distance = min(cell.distance, lowest); }
   // Average colors are already as dark as they should be.
-  let isBright = !HAS_NET || cell.surface == 0 || (cell.surface & (IS_COLUMN | IS_NET)) != 0;
-  color += open * shade(cell.surface) * select(camera.others, 1, isBright);
+  var cellColor = shade(cell.surface);
+  if (HAS_NET && (cell.surface & IS_COLUMN) == 0) {
+    cellColor = highlightedSurface(cellColor, cell.surface);
+  }
+  color += open * cellColor;
   return Nearest(distance, columnColor(pow(color, vec3f(1 / 2.2))));
 }
 
-// How bright a layer is where it covers a share of the ground, and the highlighted net another.
-fn brightnessOf(shares: vec2f) -> f32 {
-  if (!HAS_NET) { return 1; }
-  return mix(camera.others, 1, saturate(shares.y / max(shares.x, 1e-3)));
+// The color of a layer where it covers a share of the ground, and the highlighted net another.
+fn highlighted(color: vec3f, light: f32, shares: vec2f) -> vec3f {
+  if (!HAS_NET) { return color; }
+  let net = saturate(shares.y / max(shares.x, 1e-3));
+  return mix(camera.others * color, brighten(color, light, camera.glow), net);
 }
-
 // Which of the maps near the camera fits to a pixel of this width. If none does, it is their number.
 fn nearLevelAt(width: f32, noise: f32) -> u32 {
   let level = log2(width * f32(${NEAR_PIXELS}) / nearMaps.finest) + (noise - 0.5) * LEVEL_MIX;
@@ -1323,15 +1349,7 @@ fn packHit(nearest: Nearest, pixel: vec2u) -> u32 {
 const BACKGROUND = vec3f(14, 17, 22) / 255;
 // How bright the net is where something covers it.
 const COVERED_NET = 0.3;
-const TO_LIGHT = vec3f(0.267, -0.535, 0.802);
-
-// The light on a side of a box. It applies to colors as displayed.
-fn lightOn(side: u32) -> f32 {
-  var normal = vec3f(0);
-  normal[side / 2] = select(1.0, -1.0, side % 2 == 1);
-  return 0.42 + 0.62 * max(dot(normal, TO_LIGHT), 0);
-}
-
+${LIGHT}
 fn layerColor(surface: u32) -> vec3f {
   return unpack4x8unorm(layers[(surface & 0xff) - 1].color).zyx;
 }
@@ -1354,10 +1372,16 @@ fn shadeHit(hit: u32) -> vec3f {
     return camera.averages * pow(color, vec3f(2.2));
   }
   let color = shade(hit & 0x7ff);
-  if ((hit & IS_NET) != 0) { return color * select(1.0, COVERED_NET, (hit & IS_COVERED) != 0); }
-  return color * select(camera.others, 1.0, hit == 0);
+  if ((hit & IS_COVERED) != 0) { return COVERED_NET * color; }
+  return highlightedSurface(color, hit);
 }
 
+// The color of a surface, given that without a highlight. The background is always the same.
+fn highlightedSurface(color: vec3f, surface: u32) -> vec3f {
+  if (surface == 0) { return color; }
+  if ((surface & IS_NET) == 0) { return camera.others * color; }
+  return brighten(color, lightOn((surface >> 8) & 7), camera.glow);
+}
 @vertex
 fn fullScreen(@builtin(vertex_index) index: u32) -> @builtin(position) vec4f {
   // One triangle that covers the whole screen.
@@ -1455,9 +1479,10 @@ fn showMain(@builtin(position) position: vec4f) -> @location(0) vec4f {
 @group(2) @binding(0) var<storage, read_write> baked: array<Column>;
 struct Baking {
   // Shapes on these rails are part of the highlighted net: 1 for the lower one, plus 2 for the upper
-  // one. All others are darker.
+  // one. All others can be darker, or these brighter, as in Camera.
   rails: u32,
   others: f32,
+  glow: f32,
 }
 @group(2) @binding(1) var<uniform> baking: Baking;
 
@@ -1538,7 +1563,8 @@ fn bakeMain(@builtin(global_invocation_id) id: vec3u) {
     let upwards = tilted(i, TILTS[0]) * vec3f(1, 1, -1);
     let under = traceAmongCopies(rayFrom(vec3f(point, cell.bottom - 1), upwards), cell);
     if (under.surface != 0) {
-      below += vec4f(shade(under.surface) * bakedBrightness(under.surface), 1);
+      let light = lightOn((under.surface >> 8) & 7);
+      below += vec4f(bakedColor(shade(under.surface), light, under.surface), 1);
     }
   }
   height /= f32(STRAIGHT_RAYS);
@@ -1577,11 +1603,12 @@ fn bakeMain(@builtin(global_invocation_id) id: vec3u) {
 fn unlit(surface: u32, side: u32) -> vec4f {
   var color = BACKGROUND / lightOn(side);
   if (surface != 0) { color = layerColor(surface); }
-  return vec4f(pow(color, vec3f(2.2)) * bakedBrightness(surface), 1);
+  return vec4f(bakedColor(pow(color, vec3f(2.2)), 1, surface), 1);
 }
 
-fn bakedBrightness(surface: u32) -> f32 {
-  let isBright = surface == 0 || ((surface / ON_LOW_RAIL) & baking.rails) != 0;
-  return select(baking.others, 1, isBright);
+fn bakedColor(color: vec3f, light: f32, surface: u32) -> vec3f {
+  if (surface == 0) { return color; }
+  if (((surface / ON_LOW_RAIL) & baking.rails) == 0) { return baking.others * color; }
+  return brighten(color, light, baking.glow);
 }
 `;

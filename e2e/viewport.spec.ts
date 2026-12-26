@@ -85,18 +85,19 @@ function differenceFromSaved(page: Page) {
   });
 }
 
-/** How many pixels are as in the saved frame, give or take a bit, and how many are much darker. */
+/** How many pixels are as in the saved frame, give or take a bit, and how many changed a lot. */
 function compareWithSaved(page: Page, tolerance = 0) {
   return page.evaluate(async (tolerance) => {
     const { data } = await window.readFrame();
     const before = window.savedFrame.data;
-    const counts = { same: 0, darker: 0 };
+    const counts = { same: 0, darker: 0, brighter: 0 };
     for (let i = 0; i < data.length; i += 4) {
       const [now, then] = [data, before].map((of) => of[i] + of[i + 1] + of[i + 2]);
       // The background is as dark as that anyway.
       if (then < 150) continue;
       if (Math.abs(now - then) <= tolerance) counts.same++;
       else if (now < then / 2) counts.darker++;
+      else if (now > then + 40) counts.brighter++;
     }
     return counts;
   }, tolerance);
@@ -110,19 +111,22 @@ function fact(page: Page, name: string, part = statistics(page)) {
   return part.locator("dl > div", { has: term }).getByRole("definition");
 }
 
-/** Clicks with a key held down, which selects a net or a cell. */
-async function select(page: Page, key: "Control" | "Alt", x = CENTER.x, y = CENTER.y) {
-  await page.keyboard.down(key);
-  await page.mouse.click(x, y);
-  await page.keyboard.up(key);
-}
+const toolBar = (page: Page) => page.getByRole("toolbar", { name: "Tools" });
+const button = (page: Page, name: string) =>
+  toolBar(page).getByRole("button", { name, exact: true });
+
+/** Without a tool, nothing lights up where the mouse is. */
+const turnOffTool = (page: Page) => button(page, "Net").click();
+/** Moves the mouse off the image, so that it doesn't point at anything. */
+const pointAway = (page: Page) => page.mouse.move(1200, 350);
 
 /** Selects one more, or deselects it if it was selected. */
-async function selectMore(page: Page, ...where: [key: "Control" | "Alt", x?: number, y?: number]) {
+async function selectMore(page: Page, x = CENTER.x, y = CENTER.y) {
   await page.keyboard.down("Shift");
-  await select(page, ...where);
+  await page.mouse.click(x, y);
   await page.keyboard.up("Shift");
 }
+
 async function drag(page: Page, button: "left" | "right", dx: number, dy: number) {
   await page.mouse.move(CENTER.x, CENTER.y);
   await page.mouse.down({ button });
@@ -305,6 +309,7 @@ test("keeps the color of metal when zooming out to where maps replace the shapes
   await captureFrames(page);
   await page.goto("/");
   await expect(fact(page, "Standard cells")).toBeVisible();
+  await turnOffTool(page);
   // A plate of ASAP7's M4 that fills the view at first.
   const buffer = Buffer.from(gdsFile({ plate: [rect(40, 0, 0, 40_000, 40_000)] }));
   await page.getByLabel("GDSII file").setInputFiles({ name: "plate.gds", mimeType: "", buffer });
@@ -366,6 +371,7 @@ test("hides layers near and far, and keeps them hidden in other layouts", async 
   await captureFrames(page);
   await page.goto("/");
   await expect(fact(page, "Standard cells")).toBeVisible();
+  await turnOffTool(page);
   // Plates of ASAP7's M5 and M4, one above the other.
   const plates = [50, 40].map((layer) => rect(layer, 0, 0, 40_000, 40_000));
   const buffer = Buffer.from(gdsFile({ plates }));
@@ -428,13 +434,16 @@ test("tells what a clicked shape is, and highlights it until it is deselected", 
   });
   const selected = page.getByRole("region", { name: "Selection" });
   const known = (name: string) => fact(page, name, selected);
-  const hint = selected.getByText("click to select a shape with its net");
+  const hint = selected.getByText("Click to select what is highlighted.");
   await expect(hint).toBeVisible();
 
-  // Without a key, clicks don't select anything.
+  // Without a tool, clicks don't select anything.
+  await turnOffTool(page);
   await page.mouse.click(CENTER.x, CENTER.y);
   await expect(hint).toBeVisible();
-  await select(page, "Control");
+  expect(await differenceFromSaved(page)).toBeLessThan(0.0001);
+  await button(page, "Net").click();
+  await page.mouse.click(CENTER.x, CENTER.y);
   await expect(known("Layer")).toHaveText("M5");
   await expect(known("Net")).toHaveText("clk");
   await expect(known("Size")).toHaveText("8 µm × 8 µm");
@@ -443,30 +452,33 @@ test("tells what a clicked shape is, and highlights it until it is deselected", 
   // The highlight is drawn although the image was finished before.
   await expect.poll(() => differenceFromSaved(page)).toBeGreaterThan(1);
 
-  await page.mouse.click(CENTER.x, CENTER.y);
-  await expect(known("Layer")).toHaveText("M5");
   await page.keyboard.press("Escape");
   await expect(hint).toBeVisible();
+  await pointAway(page);
   await settle(page);
   // The first image after loading can start with maps, so a few values can be off by one.
   expect(await differenceFromSaved(page)).toBeLessThan(0.0001);
+  // Clicks on the background deselect everything, but not with Shift.
+  const background = [CENTER.x, 10] as const;
+  await page.mouse.click(CENTER.x, CENTER.y);
+  await selectMore(page, ...background);
+  await expect(known("Layer")).toHaveText("M5");
+  await page.mouse.click(...background);
+  await expect(hint).toBeVisible();
   // Without M5, the same place has M4. Hiding that as well leaves nothing to select.
   const layer = (name: string) => page.getByRole("checkbox", { name, exact: true });
   await layer("M5").uncheck();
-  await select(page, "Control");
+  await page.mouse.click(CENTER.x, CENTER.y);
   await expect(known("Net")).toHaveText("data[3]");
   await layer("M4").uncheck();
   await expect(hint).toBeVisible();
-  await select(page, "Control");
+  await page.mouse.click(CENTER.x, CENTER.y);
   await expect(hint).toBeVisible();
   // Moving the camera is not a click, and keeps what is selected.
   await page.getByRole("button", { name: "Show all" }).click();
   await drag(page, "left", 60, 0);
-  await page.keyboard.down("Control");
-  await drag(page, "left", 60, 0);
-  await page.keyboard.up("Control");
   await expect(hint).toBeVisible();
-  await select(page, "Control");
+  await page.mouse.click(CENTER.x, CENTER.y);
   await expect(known("Layer")).toHaveText("M5");
   await drag(page, "left", 60, 0);
   await expect(known("Layer")).toHaveText("M5");
@@ -495,67 +507,54 @@ test("highlights the whole net of a clicked shape", async ({ page }) => {
   });
   const selected = page.getByRole("region", { name: "Selection" });
 
-  // It is highlighted as soon as the key is pressed, and a click selects it.
-  await page.mouse.move(CENTER.x, CENTER.y);
-  await page.keyboard.down("Control");
-  await expect.poll(async () => (await compareWithSaved(page)).darker).toBeGreaterThan(5000);
+  // What the mouse points at gets brighter, also where M5 covers it, and nothing else changes.
+  const other = [CENTER.x + 290, CENTER.y + 194] as const;
+  const compare = () => compareWithSaved(page);
+  await page.mouse.move(...other);
+  await expect.poll(async () => (await compare()).brighter).toBeGreaterThan(5000);
   await settle(page);
-  const pointedAt = await compareWithSaved(page);
+  const pointedAt = await compare();
+  expect(pointedAt.same).toBeGreaterThan(5000);
+  // Its edge is dark.
+  expect(pointedAt.darker).toBeLessThan(2000);
   await expect(fact(page, "Net", selected)).toHaveCount(0);
-  await page.mouse.move(CENTER.x + 290, CENTER.y + 194);
-  // The other plate is what was darker before.
-  await expect
-    .poll(async () => (await compareWithSaved(page)).same)
-    .toBeGreaterThan(pointedAt.darker * 0.8);
-  await page.mouse.move(CENTER.x, CENTER.y);
-  await page.keyboard.up("Control");
-  await expect.poll(async () => (await compareWithSaved(page)).darker).toBe(0);
+  await pointAway(page);
+  await expect.poll(async () => (await compare()).brighter).toBe(0);
+  expect(await differenceFromSaved(page)).toBeLessThan(0.0001);
 
-  await select(page, "Control");
+  await page.mouse.click(CENTER.x, CENTER.y);
   await expect(fact(page, "Net", selected)).toHaveText("clk");
+  await pointAway(page);
   await settle(page);
-  const { same, darker } = await compareWithSaved(page);
+  const net = await compare();
   // The plate on M4 stays as it is, and the other one gets darker.
-  expect(same).toBeGreaterThan(5000);
-  expect(darker).toBeGreaterThan(5000);
-  // Only the shape that was clicked looks different now.
-  expect(darker).toBeGreaterThan(pointedAt.darker * 0.95);
-  expect(same).toBeLessThan(pointedAt.same);
+  expect(net.same).toBeGreaterThan(5000);
+  expect(net.darker).toBeGreaterThan(5000);
+  // Pointing at what is selected changes nothing.
+  await page.mouse.move(CENTER.x, CENTER.y);
+  await page.waitForTimeout(200);
+  expect(await compare()).toEqual(net);
 
   // It stays as it is while the mouse points at the other plate, so that both are bright.
-  const other = [CENTER.x + 290, CENTER.y + 194] as const;
-  const areBothBright = () =>
-    // Some of the outline is dark.
-    expect
-      .poll(async () => (await compareWithSaved(page)).darker)
-      .toBeLessThan(darker - pointedAt.darker * 0.95);
   await page.mouse.move(...other);
-  await page.keyboard.down("Control");
-  await areBothBright();
-  await settle(page);
-  expect((await compareWithSaved(page)).same).toBeGreaterThan(same + pointedAt.darker * 0.95);
+  await expect
+    .poll(async () => (await compare()).brighter)
+    .toBeGreaterThan(net.brighter + net.darker * 0.95);
+  expect((await compare()).same).toBeGreaterThan(net.same * 0.95);
   await expect(fact(page, "Net", selected)).toHaveText("clk");
-  await page.keyboard.up("Control");
-  await expect.poll(async () => (await compareWithSaved(page)).darker).toBe(darker);
-  await settle(page);
-  expect(await compareWithSaved(page)).toEqual({ same, darker });
+  await pointAway(page);
+  await expect.poll(compare).toEqual(net);
 
   // With Shift, a click selects both, and another one deselects one of them. That gets dark at once,
   // although the mouse still points at it.
-  await selectMore(page, "Control", ...other);
+  await selectMore(page, ...other);
   await expect(selected.getByRole("listitem")).toHaveCount(2);
   await expect(selected.getByRole("listitem").last()).toContainText("clk");
-  await areBothBright();
-  await page.keyboard.down("Shift");
-  await page.keyboard.down("Control");
-  await page.mouse.click(...other);
+  // Some of the outline is dark.
+  await expect.poll(async () => (await compare()).darker).toBeLessThan(net.darker * 0.05);
+  await selectMore(page, ...other);
   await expect(selected.getByRole("listitem")).toHaveCount(0);
-  await expect.poll(async () => (await compareWithSaved(page)).darker).toBe(darker);
-  await page.keyboard.up("Control");
-  await page.keyboard.up("Shift");
-  await expect.poll(async () => (await compareWithSaved(page)).darker).toBe(darker);
-  await settle(page);
-  expect(await compareWithSaved(page)).toEqual({ same, darker });
+  await expect.poll(compare).toEqual(net);
 
   // Without the layer of the other plate, there is only what is selected.
   const m4 = page.getByRole("checkbox", { name: "M4", exact: true });
@@ -563,7 +562,36 @@ test("highlights the whole net of a clicked shape", async ({ page }) => {
   await expect(fact(page, "Net", selected)).toHaveText("clk");
   await m4.check();
   await settle(page);
-  expect(await compareWithSaved(page)).toEqual({ same, darker });
+  expect(await compare()).toEqual(net);
+
+  // The rest doesn't have to get darker. The selection is brighter then.
+  await page.keyboard.press("d");
+  await expect(button(page, "Darken rest")).toHaveAttribute("aria-pressed", "false");
+  await expect
+    .poll(async () => (await compare()).brighter)
+    .toBeGreaterThan(net.brighter + net.same * 0.95);
+  await settle(page);
+  const light = await compare();
+  expect(light.same).toBeGreaterThan(net.darker * 0.95);
+  expect(light.darker).toBeLessThan(net.darker * 0.05);
+  await button(page, "Darken rest").click();
+  await expect(button(page, "Darken rest")).toHaveAttribute("aria-pressed", "true");
+  await pointAway(page);
+  await expect.poll(async () => (await compare()).brighter).toBe(net.brighter);
+  await settle(page);
+  expect(await compare()).toEqual(net);
+
+  // The shape alone doesn't have the plate on M4 below it.
+  await page.keyboard.press("s");
+  await page.mouse.click(CENTER.x, CENTER.y);
+  await expect(selected.getByRole("heading")).toContainText("Selected shape");
+  await expect(fact(page, "Layer", selected)).toHaveText("M5");
+  await expect(fact(page, "Net", selected)).toHaveCount(0);
+  await pointAway(page);
+  await settle(page);
+  const shape = await compare();
+  expect(shape.darker).toBeGreaterThan(net.darker + 5000);
+  expect(shape.same).toBeLessThan(net.same - 5000);
 
   await page.keyboard.press("Escape");
   await settle(page);
@@ -600,17 +628,24 @@ test("finds standard cells below other shapes", async ({ page }) => {
   const selected = page.getByRole("region", { name: "Selection" });
   const known = (name: string) => fact(page, name, selected);
 
-  // With Ctrl, that is the plate.
-  await select(page, "Control");
+  const plateArea = (await compareWithSaved(page)).same;
+
+  // For the tool that finds nets, that is the plate.
+  await page.mouse.click(CENTER.x, CENTER.y);
   await expect(known("Net")).toHaveText("clk");
   await expect(known("Layer")).toHaveText("M4");
   await page.keyboard.press("Escape");
+  await pointAway(page);
   await settle(page);
   expect(await differenceFromSaved(page)).toBeLessThan(0.0001);
 
+  // The other tool looks through it. Holding its key uses that until it is released.
   await page.mouse.move(CENTER.x, CENTER.y);
-  await page.keyboard.down("Alt");
-  await expect.poll(async () => (await compareWithSaved(page)).darker).toBeGreaterThan(50_000);
+  await page.keyboard.down("c");
+  await expect(button(page, "Cell")).toHaveAttribute("aria-pressed", "true");
+  // The cell shows through the plate, which stays as it is.
+  await expect.poll(async () => (await compareWithSaved(page)).same).toBeLessThan(plateArea - 500);
+  expect((await compareWithSaved(page)).same).toBeGreaterThan(plateArea * 0.9);
   await expect(known("Standard cell")).toHaveCount(0);
   await page.mouse.down();
   await page.mouse.up();
@@ -618,13 +653,16 @@ test("finds standard cells below other shapes", async ({ page }) => {
   await expect(known("Size")).toHaveText("162 nm × 270 nm");
   const name = await known("Instance").innerText();
   expect(name).toMatch(/^u_\d+$/);
+  await page.keyboard.up("c");
+  await expect(button(page, "Net")).toHaveAttribute("aria-pressed", "true");
+  await expect.poll(async () => (await compareWithSaved(page)).brighter).toBeGreaterThan(50_000);
 
   // The next cell is close, and pointing at it doesn't select it.
+  await page.keyboard.press("c");
   await page.mouse.move(CENTER.x + 60, CENTER.y);
   await expect(known("Instance")).toHaveText(name);
   await page.mouse.click(CENTER.x + 60, CENTER.y);
   await expect(known("Instance")).not.toHaveText(name);
-  await page.keyboard.up("Alt");
 
   // Without the shape that was clicked, the cell is still there.
   const layer = await known("Layer").innerText();
@@ -634,13 +672,15 @@ test("finds standard cells below other shapes", async ({ page }) => {
 
   // More cells and a net can be selected together.
   const items = selected.getByRole("listitem");
-  await selectMore(page, "Alt");
+  await selectMore(page);
   await expect(items).toHaveText([new RegExp(`^${name} `), /^u_\d+ /]);
   await expect(known("Instance")).toHaveText(name);
-  await selectMore(page, "Control");
+  await page.keyboard.press("n");
+  await selectMore(page);
   await expect(items).toHaveCount(3);
   await expect(items.first()).toContainText("clk");
   await expect(known("Layer")).toHaveText("M4");
+  await pointAway(page);
   // The plate covers nearly everything, and it is bright now.
   await expect.poll(async () => (await compareWithSaved(page)).darker).toBeLessThan(20_000);
 
@@ -648,13 +688,95 @@ test("finds standard cells below other shapes", async ({ page }) => {
   await selected.getByRole("button", { name: "Deselect clk" }).click();
   await expect(items).toHaveCount(2);
   await expect.poll(async () => (await compareWithSaved(page)).darker).toBeGreaterThan(50_000);
-  await selectMore(page, "Alt");
+  await page.keyboard.press("c");
+  await selectMore(page);
   await expect(items).toHaveCount(0);
   await expect(known("Instance")).not.toHaveText(name);
-  await selectMore(page, "Alt");
+  await selectMore(page);
   await selected.getByRole("button", { name: "Deselect all" }).click();
   await settle(page);
   expect(await differenceFromSaved(page)).toBeLessThan(0.0001);
+});
+
+test("chooses tools with keys and buttons, and moves the camera to what is selected", async ({
+  page,
+}) => {
+  await warmUpGpu(page);
+  await captureFrames(page);
+  await page.goto("/");
+  await expect(fact(page, "Standard cells")).toBeVisible();
+  // Something small, away from the center of a large plate.
+  const plates = [
+    named("clk", rect(50, 21_000, 21_000, 22_000, 21_500)),
+    named("data", rect(40, 0, 0, 40_000, 40_000)),
+  ];
+  const buffer = Buffer.from(gdsFile({ plates }));
+  await page.getByLabel("GDSII file").setInputFiles({ name: "small.gds", mimeType: "", buffer });
+  await expect(fact(page, "Shapes outside cells")).toHaveText("2");
+  await settle(page);
+
+  const active = toolBar(page).locator("[aria-pressed=true]");
+  await expect(active).toHaveText([/^Net/, /^Darken rest/]);
+  for (const [key, tools] of [
+    ["s", [/^Shape/, /^Darken rest/]],
+    ["s", [/^Darken rest/]],
+    ["C", [/^Cell/, /^Darken rest/]],
+    ["d", [/^Cell/]],
+    ["d", [/^Cell/, /^Darken rest/]],
+    // That is for the browser.
+    ["Control+Shift+S", [/^Cell/, /^Darken rest/]],
+  ] as const) {
+    await page.keyboard.press(key);
+    await expect(active).toHaveText([...tools]);
+  }
+  // Keys choose something in a menu, and work again after a click on a checkbox.
+  await page.getByLabel("PDK").focus();
+  await page.keyboard.press("n");
+  await expect(active).toHaveText([/^Cell/, /^Darken rest/]);
+  await page.getByRole("checkbox", { name: "M9", exact: true }).click();
+  await page.keyboard.press("n");
+  await expect(active).toHaveText([/^Net/, /^Darken rest/]);
+  await button(page, "Shape").click();
+  await expect(active).toHaveText([/^Shape/, /^Darken rest/]);
+  await expect(button(page, "Shape")).toHaveAttribute("title", /Hold the key/);
+
+  for (const name of ["Zoom to selection", "Clear"]) {
+    await expect(button(page, name)).toBeDisabled();
+  }
+  await settle(page);
+  await page.evaluate(async () => {
+    window.savedFrame = await window.readFrame();
+  });
+  // Hiding the plate leaves only the small shape, and tells where that is.
+  const m4 = page.getByRole("checkbox", { name: "M4", exact: true });
+  await m4.uncheck();
+  const before = await settledCell(page);
+  expect(before.area).toBeGreaterThan(0);
+  expect(before.area).toBeLessThan(5000);
+  await page.mouse.click(before.x, before.y);
+  const selected = page.getByRole("region", { name: "Selection" });
+  await expect(fact(page, "Size", selected)).toHaveText("1 µm × 500 nm");
+  await button(page, "Zoom to selection").click();
+  await expect.poll(async () => (await settledCell(page)).area).toBeGreaterThan(50_000);
+  const { x, y } = await settledCell(page);
+  expect(Math.hypot(x - CENTER.x, y - CENTER.y)).toBeLessThan(60);
+  await button(page, "Clear").click();
+  await expect(button(page, "Clear")).toBeDisabled();
+  await m4.check();
+  // This does nothing without a selection.
+  await page.keyboard.press("f");
+  await page.keyboard.press("r");
+  await pointAway(page);
+  await settle(page);
+  await expect.poll(() => differenceFromSaved(page)).toBeLessThan(0.0001);
+
+  // In a narrow window, the tools take several lines.
+  await page.setViewportSize({ width: 700, height: 500 });
+  for (const name of ["Shape", "Darken rest", "Reset view"]) {
+    await expect(button(page, name)).toBeInViewport({ ratio: 1 });
+    await button(page, name).click({ trial: true });
+  }
+  await expect(page.getByLabel("PDK")).toBeInViewport({ ratio: 1 });
 });
 
 test("highlights a whole supply, which is too large to follow, near and far", async ({ page }) => {
@@ -692,36 +814,52 @@ test("highlights a whole supply, which is too large to follow, near and far", as
     await page.mouse.move(CENTER.x, CENTER.y);
     await page.mouse.wheel(0, zoom);
     await page.waitForTimeout(300);
+    await pointAway(page);
     await settle(page);
     const memory = await usedMemory();
     await page.evaluate(async () => {
       window.savedFrame = await window.readFrame();
     });
-    await select(page, "Control");
+    const compare = () => compareWithSaved(page, 6);
+    // All of it gets brighter as soon as the mouse is there, and the other supply stays as it is.
+    await page.mouse.move(CENTER.x, CENTER.y);
+    await expect.poll(async () => (await compare()).brighter).toBeGreaterThan(area);
+    await settle(page);
+    const pointedAt = await compare();
+    expect(pointedAt.darker).toBeLessThan(area / 2);
+    expect(pointedAt.same).toBeGreaterThan(area);
+
+    await page.mouse.click(CENTER.x, CENTER.y);
     await expect(fact(page, "Net", selected)).toHaveText("VDD");
     await expect(selected.getByRole("paragraph")).toHaveCount(0);
-    await expect.poll(async () => (await compareWithSaved(page, 6)).darker).toBeGreaterThan(area);
+    await expect.poll(async () => (await compare()).darker).toBeGreaterThan(area);
     await settle(page);
-    const { same, darker } = await compareWithSaved(page, 6);
+    const { same, darker } = await compare();
     expect(same).toBeGreaterThan(area);
 
     // Pointing at the other supply highlights both.
-    await page.mouse.move(CENTER.x + other[0], CENTER.y + other[1]);
-    await page.keyboard.down("Control");
-    await expect
-      .poll(async () => (await compareWithSaved(page, 6)).same)
-      .toBeGreaterThan(same + darker * 0.8);
+    const there = [CENTER.x + other[0], CENTER.y + other[1]] as const;
+    await page.mouse.move(...there);
+    await expect.poll(async () => (await compare()).same).toBeGreaterThan(same + darker * 0.8);
     await expect(fact(page, "Net", selected)).toHaveText("VDD");
-    await page.keyboard.up("Control");
-    await expect
-      .poll(async () => (await compareWithSaved(page, 6)).darker)
-      .toBeGreaterThan(darker * 0.95);
+    await pointAway(page);
+    await expect.poll(async () => (await compare()).darker).toBeGreaterThan(darker * 0.95);
 
-    // It is what was darker before.
-    await select(page, "Control", CENTER.x + other[0], CENTER.y + other[1]);
+    // Without darkening, the selection is as bright as when the mouse was there.
+    await page.keyboard.press("d");
+    await expect
+      .poll(async () => (await compare()).brighter)
+      .toBeGreaterThan(pointedAt.brighter * 0.9);
+    await page.keyboard.press("d");
+
+    // It is what was darker before. The shape that was clicked is brighter.
+    await page.mouse.click(...there);
     await expect(fact(page, "Net", selected)).toHaveText("VSS");
     await expect
-      .poll(async () => (await compareWithSaved(page, 6)).same)
+      .poll(async () => {
+        const { same, brighter } = await compare();
+        return same + brighter;
+      })
       .toBeGreaterThan(darker * 0.8);
 
     // A layer can be hidden meanwhile.
@@ -864,7 +1002,7 @@ test("reads large files in several parts, with the names in them", async ({ page
   await expect(fact(page, "Shapes outside cells")).toHaveText("250,000");
   await settle(page);
   await expect.poll(() => statistics(page).getByText("Names", { exact: true }).count()).toBe(1);
-  await select(page, "Control");
+  await page.mouse.click(CENTER.x, CENTER.y);
   const selected = page.getByRole("region", { name: "Selection" });
   await expect(fact(page, "Net", selected)).toHaveText(/^net\d+$/);
 });
@@ -876,6 +1014,7 @@ for (const isNested of [false, true]) {
     await captureFrames(page);
     await page.goto("/");
     await expect(fact(page, "Standard cells")).toBeVisible();
+    await turnOffTool(page);
     // Wires of M4 with steps in their length, and plates of M3 and M5 that aren't symmetric.
     const wires = Array.from({ length: 24 }, (_, i) =>
       rect(40, 0, i * 192, 2000 + i * 90, i * 192 + 96),
@@ -947,6 +1086,7 @@ test("loads the shapes of a large design only where the camera is close", async 
   await captureFrames(page);
   await page.goto("/");
   await expect(fact(page, "Standard cells")).toBeVisible();
+  await turnOffTool(page);
   // Patches of small plates, 80 µm from each other. Tiles are 65.5 µm wide.
   const patch = reference("plate", 0, 0, { grid: [200, 200, 512, 512] });
   const plate = [rect(40, 0, 0, 256, 256)];

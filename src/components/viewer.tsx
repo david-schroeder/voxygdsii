@@ -7,8 +7,8 @@ import type { Content, View, Viewport } from "@/viewer/viewport";
 
 import { LayerPanel } from "./layer-panel";
 import { StatsPanel } from "./stats-panel";
+import { ToolBar } from "./tool-bar";
 import styles from "./viewer.module.css";
-
 interface Selection {
   pdk: Pdk;
   content: Content;
@@ -139,7 +139,7 @@ export function Viewer({ designs }: Props) {
         )}
         {!error && !problem && !view && <p className={styles.message}>Starting GPU…</p>}
         {!error && viewport && view && (
-          <>
+          <div className={styles.controls}>
             <LayerPanel
               view={view}
               cellNames={cells?.pdk === view.pdk ? cells.names : NO_NAMES}
@@ -152,16 +152,8 @@ export function Viewer({ designs }: Props) {
               onSelectContent={(content) => setSelection({ pdk: view.pdk, content })}
               onHideLayers={(hidden) => setView({ ...view, ...viewport.hideLayers(hidden) })}
             />
-            <footer className={styles.bar}>
-              <span>
-                Drag to orbit · Right-drag or arrow keys to pan · Scroll to zoom · Ctrl+click to
-                select a net · Alt+click to select a cell · Shift to select more
-              </span>
-              <button type="button" onClick={() => viewport.resetView()}>
-                Reset view
-              </button>
-            </footer>
-          </>
+            <ToolBar viewport={viewport} />
+          </div>
         )}
       </div>
       {!error && <StatsPanel viewport={viewport} view={view} />}

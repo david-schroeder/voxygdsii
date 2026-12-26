@@ -51,11 +51,11 @@ To launch the app and look at it, use the `run-viewer` skill.
   - `near-maps.ts` draws finer maps of what is near the camera, block by block, while it moves.
     `near-maps.wgsl.ts` has the shaders. `areas.wgsl.ts` has the part that both kinds of maps share.
   - `map-blocks.ts` cuts the finest maps of the whole layout into the same blocks, in the page's memory.
-  - `hover.ts` tells what the mouse points at while Ctrl or Alt is held down, and `clicks.ts` tells
-    clicks from drags. `shape-finder.ts` finds the shape or standard cell there, and `net-finder.ts`
-    everything that is connected to it. `placed-shapes.ts` finds the shapes at a place for both, with
-    `tiled-shapes.ts` for what is outside the cells. `shape-names.ts` finds the names of nets and
-    instances. `store-for-test.ts` sorts layouts without a GPU, so that tests can use them.
+  - `tools.ts` knows what clicks select, and the keys for that. `hover.ts` tells where the mouse is, and
+    `clicks.ts` tells clicks from drags. `shape-finder.ts` finds the shape or standard cell there, and
+    `net-finder.ts` everything that is connected to it. `placed-shapes.ts` finds the shapes at a place for
+    both, with `tiled-shapes.ts` for what is outside the cells. `shape-names.ts` finds the names of nets
+    and instances. `store-for-test.ts` sorts layouts without a GPU, so that tests can use them.
   - `large-nets.ts` finds nets like those of power once, after a layout is shown, and numbers their
     shapes. `islands.ts` finds what is connected within the design or a macro, and `cell-nets.ts` within
     a standard cell. `net-maps.ts` draws maps of such a net when it is selected.
@@ -63,6 +63,7 @@ To launch the app and look at it, use the `run-viewer` skill.
     `highlight.wgsl.ts` has the shaders.
   - `net-pass.ts` draws the selected nets and cells into what the rays have hit. `net-pass.wgsl.ts`
     has the shaders, and `projection.ts` the part that they share with those of `highlight.ts`.
+  - `glow.ts` brightens what the mouse points at, over the image. `glow.wgsl.ts` has the shaders.
   - `raytracer.ts` uploads layouts and runs the passes. `raytracer.wgsl.ts` has the shaders.
   - `shaders.ts` compiles shaders in the background, several at a time.
   - `smooth-zoom.ts` spreads the steps of the mouse wheel over several frames.
@@ -80,8 +81,9 @@ To launch the app and look at it, use the `run-viewer` skill.
 - `src/pdk/`: one tech file per PDK (layer heights, colors and tracks) and their validator
 - `public/pdks/`: the PDKs' standard cells as gzipped GDSII, with their licenses. Git ignores the
   `designs` folders in it, because `gcd` has no clear license.
-- `src/components/`: React UI. `viewer.tsx` mounts a `Viewport`, `layer-panel.tsx` lies on top of it,
-  and `stats-panel.tsx` is next to it. `side-panel.tsx` is the frame for panels like that one.
+- `src/components/`: React UI. `viewer.tsx` mounts a `Viewport`, `layer-panel.tsx` and `tool-bar.tsx` lie
+  on top of it, and `stats-panel.tsx` is next to it. `side-panel.tsx` is the frame for panels like that
+  one.
 - `e2e/`: Playwright tests
 
 ## UI rules
@@ -236,24 +238,33 @@ To launch the app and look at it, use the `run-viewer` skill.
   gets worse with every frame. What single rays have hit stays exact.
 - **Rays in moving images are in a random order** (`movingOffset`). With a fixed step between frames,
   rays can hit the same places again and again, because the camera also moves by the same step.
-- **Ctrl is for nets, and Alt for standard cells.** `Hover` finds what a click would select, and that is
-  highlighted like the selection, but without an outline. Clicks without a key don't select anything.
-- **The selection is a list of nets and cells,** and Shift+click adds one or removes it. All of it stays
-  highlighted while the mouse points at something else. `isSameGroup` tells whether two shapes are on the
-  same net or cell, which is never in the list twice. `NetMarks` can be for several large nets together,
-  because rays only know one mark. Such a group has its own maps.
-- **Pointing at something has to be fast,** because it happens in every frame. `ShapeFinder.findOn` may
-  take a few ms at most. Names take longer in large designs, so they are `lazy`, and only looked up when
-  the panel shows them. Images only change if there is another net or cell (`isSameGroup`).
+- **One tool is active, or none.** It decides whether clicks select a shape, its net or a standard cell.
+  Tapping its key switches, and holding it down only uses it until it is released. Keys with Ctrl, Alt or
+  Meta are the browser's, and `isShortcut` has to know about every key that does something.
+- **Pointing brightens, and a selection darkens the rest.** What the mouse points at is drawn over the
+  image by `Glow`, so it takes no rays, and the image stays refined. Only large nets take a new one. With
+  "Darken rest" off, the selection is brightened in the same way. `Raytracer.look` has both looks for what
+  rays, maps and columns know of large nets. Everything in `NetMarks` has the same one, so a large net
+  that the mouse points at looks as if it were selected as well.
+- **The selection is a list of shapes, nets and cells,** and Shift+click adds one or removes it. All of it
+  stays highlighted while the mouse points at something else. `isSameGroup` tells whether two shapes are
+  on the same net or cell, which is never in the list twice. A shape alone isn't the same as its net.
+  `NetMarks` can be for several large nets together, because rays only know one mark. Such a group has its
+  own maps.
+- **Pointing at something has to be fast,** because it happens in every frame. Finding a shape may take a
+  few ms at most. Following its net can take 30 ms, so `Viewport.followNet` does that step by step, and
+  only the shape lights up until then. Nothing is searched while the camera moves. Names take longer in
+  large designs, so they are `lazy`, and only looked up when the panel shows them. Images only change if
+  there is another net or cell (`isSameGroup`).
 - **Images wait for the GPU while the camera rests** (`isBehind`). Otherwise, more and more of them were
   waiting, and what was highlighted came up to a second behind the mouse.
 - **Clicks search the page's memory, not the GPU.** That has all shapes, so it works from any distance,
   where the GPU only has maps. `ShapeFinder` has to find the same shapes as the shaders. To check that,
   compare it with what the rays of the second resting frame hit. The first one can use maps.
 - **Without a selection, highlights cost nothing.** The selected shapes are drawn over the finished image,
-  in the pass that shows it. Only a net takes a new image and textures of its own. What rays need for
-  large nets is in pipelines of their own (`HAS_NET`). To check that, compare images and times with those
-  of the commit before.
+  in the pass that shows it. Only a net takes a new image and textures of its own, and what is brightened
+  some for `Glow`. What rays need for large nets is in pipelines of their own (`HAS_NET`). To check that,
+  compare images and times with those of the commit before.
 - **Nets are drawn into the hits of each frame**, between tracing and coloring. So they get smooth edges
   like all else, and moving images can use them. Their boxes come from the page's memory, so nets are
   sharp where rays only read maps. Hits have bits for what is part of the net, and for what of it is

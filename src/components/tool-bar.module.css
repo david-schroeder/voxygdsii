@@ -1,0 +1,60 @@
+.bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.25rem;
+  justify-content: center;
+  padding: 0.25rem;
+  font-size: 0.8125rem;
+  background: rgb(14 17 22 / 75%);
+  border-radius: 6px;
+}
+
+.bar > div {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.25rem;
+  justify-content: center;
+}
+
+.bar > div + div {
+  padding-left: 0.25rem;
+  border-left: 1px solid #343c48;
+}
+
+.bar button {
+  padding: 0.2rem 0.5rem;
+  font: inherit;
+  color: var(--foreground);
+  white-space: nowrap;
+  cursor: pointer;
+  background: #1c222b;
+  border: 1px solid #343c48;
+  border-radius: 4px;
+}
+
+.bar button:hover {
+  background: #262e39;
+}
+
+.bar button[aria-pressed="true"] {
+  background: #17406b;
+  border-color: var(--accent);
+}
+
+.bar button:disabled {
+  color: var(--muted);
+  cursor: default;
+  background: none;
+}
+
+.bar kbd {
+  margin-left: 0.125rem;
+  font: inherit;
+  font-size: 0.6875rem;
+  color: var(--muted);
+}
+
+.bar button[aria-pressed="true"] kbd {
+  color: inherit;
+  opacity: 0.75;
+}

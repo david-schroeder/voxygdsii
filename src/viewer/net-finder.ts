@@ -55,9 +55,15 @@ export class NetFinder {
 
   /**
    * Finds the net of a box from `PlacedShapes.find`. Returns null if its layer doesn't conduct. It is
-   * faster with what was found before `LargeNets` were known.
+   * faster with what was found before `LargeNets` were known. Following a net can take longer than a
+   * frame, so this can stop after every step, and go on later.
    */
-  find(layer: number, box: Box, owner: Owner, before: FoundNet | null = null): FoundNet | null {
+  *find(
+    layer: number,
+    box: Box,
+    owner: Owner,
+    before: FoundNet | null = null,
+  ): Generator<void, FoundNet | null> {
     if (before?.size === "whole") return before;
     const isTooLarge = before !== null && countBoxes(before) > MOST_BOXES;
     const mostBoxes = isTooLarge ? MOST_AGAIN : MOST_BOXES;
@@ -151,7 +157,7 @@ export class NetFinder {
       }
       return true;
     };
-    while (!isPower && number === 0 && count <= mostBoxes && follow());
+    while (!isPower && number === 0 && count <= mostBoxes && follow()) yield;
     if (large && number > 0) {
       const cellCount = large.cellCountOf(number);
       return withName(() => large.nameOf(number), {
@@ -187,6 +193,15 @@ function withName(findName: () => string | null, net: Omit<FoundNet, "name">): F
     },
   };
 }
+
+/** Does all steps at once. */
+export function finish<T>(steps: Generator<void, T>): T {
+  for (;;) {
+    const { done, value } = steps.next();
+    if (done) return value;
+  }
+}
+
 function countBoxes({ boxes }: FoundNet): number {
   return [...boxes.values()].reduce((sum, own) => sum + own.length, 0);
 }

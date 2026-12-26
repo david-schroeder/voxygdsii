@@ -43,33 +43,18 @@
   transform: translate(-50%, -50%);
 }
 
-.bar {
-  background: rgb(14 17 22 / 75%);
+/* What lies on top of the image: the layers on the left, and the tools below them in the middle. */
+.controls {
   position: absolute;
-  right: 0;
-  bottom: 0;
-  left: 0;
+  inset: 0.25rem;
   display: flex;
-  flex-wrap: wrap;
-  gap: 0.25rem 1rem;
+  flex-direction: column;
+  gap: 0.25rem;
   align-items: center;
-  padding: 0.5rem 0.75rem;
-  font-size: 0.8125rem;
-  color: var(--muted);
+  justify-content: space-between;
   pointer-events: none;
 }
 
-.bar button {
-  padding: 0.2rem 0.6rem;
-  font: inherit;
-  color: var(--foreground);
+.controls > * {
   pointer-events: auto;
-  cursor: pointer;
-  background: #1c222b;
-  border: 1px solid #343c48;
-  border-radius: 4px;
-}
-
-.bar button:hover {
-  background: #262e39;
 }

@@ -1,9 +1,8 @@
 .panel {
-  position: absolute;
-  top: 0.25rem;
-  left: 0.25rem;
-  max-height: calc(100% - 5rem);
+  /* It scrolls if there isn't enough room for all layers above the tools. */
+  min-height: 0;
   padding: 0.5rem;
+  align-self: flex-start;
   overflow-y: auto;
   font-size: 0.75rem;
   background: rgb(14 17 22 / 75%);

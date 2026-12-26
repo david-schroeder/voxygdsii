@@ -11,10 +11,9 @@ import { PDKS } from "@/pdk";
 import { rectsOn } from "./cell-library";
 import { readDesign } from "./design";
 import { turnBox, type Box } from "./drawings";
-import type { Target } from "./hover";
 import { groupOf, isSameGroup, ShapeFinder, type SightLine } from "./shape-finder";
 import { storeForTest } from "./store-for-test";
-
+import type { Tool } from "./tools";
 const [{ tech, cells }] = PDKS;
 const INVERTER = "INVx1_ASAP7_75t_R";
 const library = parseGds(gunzipSync(readFileSync(`public${cells}`)));
@@ -310,11 +309,11 @@ describe("names", () => {
   };
   const { finder, layout } = finderOf(load(chip));
   const hide = (...names: string[]) => new Set(names.map(layerOf));
-  const at = (x: number, y: number, hidden = show, target?: Target) =>
+  const at = (x: number, y: number, hidden = show, tool?: Tool) =>
     finder.findOn(
       { origin: [x - layout.origin[0], y - layout.origin[1], 9000], direction: [0, 0, -1] },
       hidden,
-      target,
+      tool,
     );
   test("come with those of the cells around them", () => {
     expect(at(1000, 180)).toMatchObject({ net: { name: "left/a" }, cell: null, instance: null });
@@ -382,6 +381,19 @@ describe("names", () => {
     expect(isSameGroup(cell, at(136, 700, hide("M2", "M3"))!)).toBe(false);
   });
 
+  test("tells a shape from its net", () => {
+    const shape = at(1000, 180, show, "shape")!;
+    const net = at(1000, 180)!;
+    expect(shape).toMatchObject({ tool: "shape", net: null, wholeCell: null });
+    expect(shape.boxes).toEqual(net.boxes);
+    expect([...groupOf(shape)]).toEqual([[shape.layer, shape.boxes]]);
+    expect(groupOf(net).size).toBeGreaterThan(1);
+    expect(isSameGroup(shape, net)).toBe(false);
+    expect(isSameGroup(shape, at(3000, 180, show, "shape")!)).toBe(true);
+    expect(isSameGroup(shape, at(1000, 324, show, "shape")!)).toBe(false);
+    // It stays one when there is more to tell.
+    expect(finder.update(shape, "names")).toMatchObject({ tool: "shape", net: null });
+  });
   test("are missing for cells that only fill gaps, and in files without names", () => {
     const hidden = hide("M2", "M3", "M7");
     expect(at(324, 540, hidden)).toMatchObject({ instance: "left/u_a" });
