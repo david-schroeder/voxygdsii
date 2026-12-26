@@ -706,7 +706,7 @@ export class Viewport {
     this.highlight();
     this.outline();
     this.updateStats();
-    this.requestRender();
+    this.requestFrame();
     return { hidden };
   }
 

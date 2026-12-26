@@ -73,10 +73,15 @@ function FileSection(props: FileProps) {
   const { onOpenFile, onSelectPdk, onSelectContent } = props;
   const fileInput = useRef<HTMLInputElement>(null);
   const { pdk } = view;
-  const sortedNames = useMemo(
-    () => cellNames.toSorted((a, b) => a.localeCompare(b, "en", { numeric: true })),
-    [cellNames],
-  );
+  // There are hundreds of them, so don't create them again whenever a layer is hidden.
+  const cellOptions = useMemo(() => {
+    const sorted = cellNames.toSorted((a, b) => a.localeCompare(b, "en", { numeric: true }));
+    return sorted.map((name) => (
+      <option key={name} value={valueOf({ kind: "cell", name })}>
+        {name}
+      </option>
+    ));
+  }, [cellNames]);
   return (
     <section aria-label="File">
       <h2>File</h2>
@@ -111,13 +116,7 @@ function FileSection(props: FileProps) {
               </option>
             ))}
           <option value={valueOf({ kind: "random" })}>Random rows</option>
-          <optgroup label="Single cells">
-            {sortedNames.map((name) => (
-              <option key={name} value={valueOf({ kind: "cell", name })}>
-                {name}
-              </option>
-            ))}
-          </optgroup>
+          <optgroup label="Single cells">{cellOptions}</optgroup>
         </select>
       </label>
       <button type="button" onClick={() => fileInput.current?.click()}>

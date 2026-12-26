@@ -441,6 +441,56 @@ test("hides layers near and far, and keeps them hidden in other layouts", async 
   await expect(layer("GatPoly")).toBeChecked();
 });
 
+test("shows the same from afar, no matter which layers were hidden before", async ({ page }) => {
+  await warmUpGpu(page);
+  await captureFrames(page);
+  await page.goto("/");
+  await expect(fact(page, "Standard cells")).toBeVisible();
+  await turnOffTool(page);
+  // Stripes of M3 to M6, side by side, and vias between M4 and M5. Those only have a map if metal is hidden.
+  const stripes = [30, 40, 50, 60].flatMap((layer, i) =>
+    [0, 1, 2].map((k) => {
+      const left = (i + k * 4) * 10_000;
+      return rect(layer, left, 0, left + 8000, 120_000);
+    }),
+  );
+  const vias = Array.from({ length: 400 }, (_, i) => {
+    const [x, y] = [10_000 + (i % 20) * 400, Math.floor(i / 20) * 6000];
+    return rect(45, x, y, x + 96, y + 96);
+  });
+  const buffer = Buffer.from(gdsFile({ stripes: [...stripes, ...vias] }));
+  await page.getByLabel("GDSII file").setInputFiles({ name: "stripes.gds", mimeType: "", buffer });
+  await expect(fact(page, "Shapes outside cells")).toHaveText(/^4\d\d$/);
+  await page.mouse.move(CENTER.x, CENTER.y);
+  await page.mouse.wheel(0, 1500);
+  await settle(page);
+  const save = () =>
+    page.evaluate(async () => {
+      window.savedFrame = await window.readFrame();
+    });
+  const toggle = async (...names: string[]) => {
+    for (const name of names) {
+      await page.getByRole("checkbox", { name, exact: true }).click();
+      await settle(page);
+    }
+  };
+
+  await save();
+  await toggle("M4");
+  expect(await differenceFromSaved(page)).toBeGreaterThan(1);
+  await toggle("M6", "M4", "M5", "M3", "M6", "M5", "M3");
+  expect(await differenceFromSaved(page)).toBeLessThan(0.01);
+
+  // All others are hidden at once, and come back one by one.
+  await toggle("M5");
+  await save();
+  await page.getByRole("button", { name: "Hide all" }).click();
+  await settle(page);
+  expect(await differenceFromSaved(page)).toBeGreaterThan(1);
+  await toggle("M6", "V4", "M3", "M4");
+  expect(await differenceFromSaved(page)).toBeLessThan(0.01);
+});
+
 test("tells what a clicked shape is, and highlights it until it is deselected", async ({
   page,
 }) => {

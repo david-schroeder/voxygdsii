@@ -189,7 +189,7 @@ fn nearSlot(level: u32, point: vec2f) -> u32 {
 // The shares of a layer that are covered around a point, by anything and by the highlighted net, or -1 if
 // there is no block. The net has a map of its own, whose number plus 1 is "ofNet". The footprint is given
 // by its two axes.
-fn nearShares(level: u32, point: vec2f, index: u32, ofNet: u32, along: vec2f, across: vec2f) -> vec2f {
+fn nearShares(level: u32, point: vec2f, map: u32, ofNet: u32, along: vec2f, across: vec2f) -> vec2f {
   let slot = nearSlot(level, point);
   if (slot == ${MISSING_BLOCK}) { return vec2f(-1); }
   if (slot == ${EMPTY_BLOCK}) { return vec2f(0); }
@@ -205,7 +205,7 @@ fn nearShares(level: u32, point: vec2f, index: u32, ofNet: u32, along: vec2f, ac
   let longer = along * scale * longest / width;
   let shorter = across * scale / width;
   var shares = vec2f(0);
-  shares.x = textureSampleGrad(nearTexture, smoothly, center, index, longer, shorter).x;
+  shares.x = textureSampleGrad(nearTexture, smoothly, center, map, longer, shorter).x;
   if (HAS_NET && ofNet > 0) {
     shares.y = textureSampleGrad(nearTexture, smoothly, center, ofNet - 1, longer, shorter).x;
   }

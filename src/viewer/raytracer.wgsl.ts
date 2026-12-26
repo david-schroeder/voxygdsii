@@ -212,7 +212,8 @@ struct CoveredLayer {
   walls: vec2f,
   // The map's corner, in whole numbers from the corner of the first site.
   corner: vec2i,
-  // From bit 8 on, it has which map is that of the highlighted net, plus 1. It is 0 without one.
+  // From bit 8 on, it has which map is that of the highlighted net, plus 1. It is 0 without one. From bit
+  // 16 on, it has which map is that of the layer.
   layer: u32,
   // For vias with metal above, 1, plus 2 with metal below. Only their walls can be seen from there.
   coveredEnds: u32,
@@ -226,7 +227,7 @@ struct Coverage {
   // The heights that all these layers are in.
   bottom: f32,
   top: f32,
-  // From the lowest bottom to the highest, as the texture's layers.
+  // From the lowest bottom to the highest.
   @align(16) list: array<CoveredLayer, ${MAX_LOOSE_LAYERS}>,
 }
 ${NEAR_MAPS_LOOKUP}
@@ -1267,16 +1268,17 @@ fn hasNearMap(ray: Ray, layers: Span, level: u32) -> bool {
 // the camera isn't there yet, this takes a coarser one.
 fn coveredShare(ray: Ray, distance: f32, index: u32, firstLevel: u32, along: vec2f,
                 across: vec2f) -> vec2f {
-  let ofNet = coverage.list[index].layer >> 8;
+  let map = coverage.list[index].layer >> 16;
+  let ofNet = (coverage.list[index].layer >> 8) & 0xff;
   let point = ray.origin.xy + distance * ray.direction.xy;
   for (var level = firstLevel; level < nearMaps.count; level++) {
-    let shares = nearShares(level, point, index, ofNet, along, across);
+    let shares = nearShares(level, point, map, ofNet, along, across);
     if (shares.x >= 0) { return select(shares, shares.yy, isNetAlone()); }
   }
   let place = (point + vec2f(cameraCorner() - coverage.list[index].corner)) / coverage.size;
   if (any(place < vec2f(0)) || any(place > vec2f(1))) { return vec2f(0); }
   var shares = vec2f(0);
-  shares.x = textureSampleGrad(coverageMaps, smoothly, place, index, along / coverage.size,
+  shares.x = textureSampleGrad(coverageMaps, smoothly, place, map, along / coverage.size,
                                across / coverage.size).x;
   if (HAS_NET && ofNet > 0) {
     shares.y = textureSampleGrad(coverageMaps, smoothly, place, ofNet - 1, along / coverage.size,

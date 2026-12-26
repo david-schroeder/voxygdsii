@@ -341,30 +341,31 @@ export class CoverageMapper {
   }
 
   /**
-   * Creates a texture with one layer for each map. It leaves out the finest version, which takes three
+   * Creates a texture with room for so many maps. It leaves out the finest version, which takes three
    * quarters of the memory. `NearMaps` has what the camera needs of it.
    */
-  createTexture({ width, height }: CoveragePlan, maps: StoredMap[]): GPUTexture {
-    const texture = this.device.createTexture({
+  createTexture({ width, height }: CoveragePlan, count: number): GPUTexture {
+    const { TEXTURE_BINDING, COPY_SRC, COPY_DST } = GPUTextureUsage;
+    return this.device.createTexture({
       label: "coverage",
-      size: [width / 2, height / 2, Math.max(maps.length, 1)],
+      size: [width / 2, height / 2, count],
       format: this.format,
       mipLevelCount: LEVELS - 1,
-      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
+      usage: TEXTURE_BINDING | COPY_SRC | COPY_DST,
     });
-    for (const [index, { coarser }] of maps.entries()) {
-      for (const [mipLevel, { data, bytesPerRow, width, height }] of coarser.entries()) {
-        this.device.queue.writeTexture(
-          { texture, mipLevel, origin: [0, 0, index] },
-          data,
-          { bytesPerRow },
-          [width, height],
-        );
-      }
-    }
-    return texture;
   }
 
+  /** Copies a map to a layer of such a texture. */
+  write(texture: GPUTexture, index: number, { coarser }: StoredMap): void {
+    for (const [mipLevel, { data, bytesPerRow, width, height }] of coarser.entries()) {
+      this.device.queue.writeTexture(
+        { texture, mipLevel, origin: [0, 0, index] },
+        data,
+        { bytesPerRow },
+        [width, height],
+      );
+    }
+  }
   /** Size of a single layer's map in the texture, in bytes. */
   sizeOf({ width, height }: CoveragePlan): number {
     return mapBytes(width / 2, height / 2, this.bytesPerSquare);

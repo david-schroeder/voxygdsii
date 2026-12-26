@@ -54,6 +54,7 @@ To launch the app and look at it, use the `run-viewer` skill.
   - `near-maps.ts` draws finer maps of what is near the camera, block by block, while it moves.
     `near-maps.wgsl.ts` has the shaders. `areas.wgsl.ts` has the part that both kinds of maps share.
   - `map-blocks.ts` cuts the finest maps of the whole layout into the same blocks, in the page's memory.
+    `map-textures.ts` decides which layer of a texture has which map.
   - `tools.ts` knows what clicks select, and the keys for that. `hover.ts` tells where the mouse is, and
     `clicks.ts` tells clicks from drags. `shape-finder.ts` finds the shape or standard cell there, and
     `net-finder.ts` everything that is connected to it. `placed-shapes.ts` finds the shapes at a place for
@@ -171,8 +172,12 @@ To launch the app and look at it, use the `run-viewer` skill.
 - **Rays step from bin to bin** in `intersectLooseLayer`. A map with one bit per bin and list tells
   them where there is nothing.
 - **Hidden layers cost nothing.** `Raytracer.hide` leaves them out of the list of loose layers, and
-  gives them a height in the cells that no ray reaches. It also redraws the maps and columns. With a
-  layer hidden, images should be the same as if nothing had been drawn on it.
+  gives them a height in the cells that no ray reaches. It also bakes the columns again if cells have the
+  layer. With a layer hidden, images should be the same as if nothing had been drawn on it.
+- **Hiding a layer doesn't touch the maps of the others.** `placeMaps` keeps them where they are in both
+  textures, so their order there says nothing. Only maps that are new are copied or drawn, like those of vias
+  whose metal is hidden, and only for the blocks in view. Copying all of them took 0.1 s in large designs.
+  The image before stays until the next one replaces it.
 - **Loose shapes come first.** Some layers overlap in height, so all layers are searched up to the
   closest hit. Cells are then only searched up to it.
 - **Handle all places of a cell at once.** `placeCells` lists them by cell and orientation. Designs
@@ -231,7 +236,8 @@ To launch the app and look at it, use the `run-viewer` skill.
   its tracks are those `of` another one.
 - **Maps are a texture,** because all storage buffers are taken. It is compressed (BC4) if the GPU can.
   All maps together stay below `MAX_BYTES` in the page's memory, so large layouts get wider squares. It
-  has the maps of all layers, and the GPU those of the visible ones.
+  has the maps of all layers, and the GPU those of the visible ones. The textures grow if more are visible,
+  but don't shrink again.
 - **Coverage is exact.** `measureSquares` counts overlapping shapes once. SRAM cells overlap a lot, and
   counting them twice changes their colors. It measures 4 x 4 squares with one search, which is many
   times faster than one by one. To check near maps, let them draw the same squares as the maps of the

@@ -1,4 +1,4 @@
-import { useSyncExternalStore, type ReactNode } from "react";
+import { memo, useSyncExternalStore, type ReactNode } from "react";
 
 import { totalTimeOf } from "@/viewer/frame-history";
 import type { Layout } from "@/viewer/layout";
@@ -42,8 +42,8 @@ function Sections({ viewport, view }: { viewport: Viewport; view: View }) {
       <Performance view={view} stats={stats} gpuName={viewport.gpuName} />
       <GpuMemory view={view} stats={stats} />
       <PageMemory view={view} stats={stats} />
-      <Contents view={view} />
-      <Layers view={view} />
+      <Contents layout={view.layout} content={view.content} pdk={view.pdk} />
+      <Layers layout={view.layout} memory={view.memory} />
     </div>
   );
 }
@@ -376,7 +376,9 @@ function Memory({ title, total, parts, children }: MemoryProps) {
 }
 
 /** What is in the file. */
-function Contents({ view: { layout, content, pdk } }: { view: View }) {
+// This stays the same when statistics come in or layers are hidden.
+const Contents = memo(function Contents(props: Pick<View, "layout" | "content" | "pdk">) {
+  const { layout, content, pdk } = props;
   const { cellCount, flatCellCount, rowCount, boxCount, looseCount, hiddenCount } = layout;
   const { library, macros, min, max } = layout;
   const [width, height] = [0, 1].map((axis) => formatLength(max[axis] - min[axis]));
@@ -434,10 +436,10 @@ function Contents({ view: { layout, content, pdk } }: { view: View }) {
       )}
     </section>
   );
-}
+});
 
 /** What each layer has outside the cells, from top to bottom. */
-function Layers({ view: { layout, memory } }: { view: View }) {
+const Layers = memo(function Layers({ layout, memory }: Pick<View, "layout" | "memory">) {
   if (layout.loose.length === 0) return null;
   const { layers } = layout.library.tech;
   const rows = layout.loose
@@ -478,7 +480,7 @@ function Layers({ view: { layout, memory } }: { view: View }) {
       </table>
     </section>
   );
-}
+});
 
 function Fact({ name, hint, children }: { name: string; hint?: string; children: ReactNode }) {
   return (

@@ -21,7 +21,8 @@ import type { Layout } from "./layout";
 import type { NetMarks } from "./large-nets";
 import type { LooseLayer } from "./loose-layers";
 import type { GpuMemory } from "./memory";
-import { compileNearMaps, NearMaps, planNearMaps, type MappedLayer } from "./near-maps";
+import { placeMaps, withLayers, type MapPlaces, type MappedLayer } from "./map-textures";
+import { compileNearMaps, NearMaps, planNearMaps } from "./near-maps";
 import { drawNetMaps } from "./net-maps";
 import { NetPass } from "./net-pass";
 import type { EyeInUnits } from "./projection";
@@ -113,6 +114,8 @@ interface ShownNet {
   tracePipeline: GPUComputePipeline;
   /** What replaces the library's columns. */
   columns: GPUBuffer;
+  /** As `UploadedLibrary.hidden`, for these. */
+  hidden: string | null;
   /** What it covers, by the index into `Layout.loose`. Null if it has nothing there. */
   maps: Map<number, StoredMap | null>;
   /** Draws the maps near the camera. */
@@ -145,8 +148,8 @@ interface VisibleLayers {
   coverageBytes: number;
   /** Finer ones of what is near the camera. */
   near: NearMaps;
-  /** The layers that have a map. The last ones only have what the highlighted net covers. */
-  mapped: MappedLayer[];
+  /** What the layers of these textures have, which can also be what the highlighted net covers. */
+  mapped: MapPlaces;
   /** The layers that are hidden, as indices into `Tech.layers`. */
   hidden: ReadonlySet<number>;
   group: GPUBindGroup;
@@ -503,9 +506,9 @@ export class Raytracer {
       center: new Vector3(...min).add(new Vector3(...max)).multiplyScalar(0.5),
       tiles,
     };
-    this.hide(hidden);
+    this.visible = this.prepareVisible(this.scene, hidden);
+    this.restart();
   }
-
   private tracePipelineFor(hasMacros: boolean, hasNet: boolean): Promise<GPUComputePipeline> {
     const constants = { HAS_MACROS: hasMacros ? 1 : 0, HAS_NET: hasNet ? 1 : 0 };
     const key = Object.values(constants).join();
@@ -514,15 +517,16 @@ export class Raytracer {
     return pipeline;
   }
 
-  /** Leaves these layers out, as indices into `Tech.layers`, and shows all others. */
+  /**
+   * Leaves these layers out, as indices into `Tech.layers`, and shows all others. That takes a new image,
+   * so frames have to follow.
+   */
   hide(hidden: ReadonlySet<number>): void {
-    const { scene } = this;
+    const { scene, visible } = this;
     if (!scene) return;
-    this.freeVisible();
-    this.visible = this.prepareVisible(scene, hidden);
-    this.restart();
+    this.visible = this.prepareVisible(scene, hidden, visible);
+    this.replaceImage();
   }
-
   /**
    * Loads tiles that rays need for the next frame. Returns whether all of them are there now, as
    * far as there is room. It only loads some at once, so it can take several frames. Without them,
@@ -640,11 +644,18 @@ export class Raytracer {
     this.netMaps.set(key, maps);
     const [oldest] = this.netMaps.keys();
     if (this.netMaps.size > MOST_NETS_WITH_MAPS) this.netMaps.delete(oldest);
+    if (isSame) {
+      // There are only maps of layers that were hidden before.
+      before.maps = maps;
+      this.visible = this.prepareVisible(scene, this.visible!.hidden, this.visible);
+      this.replaceImage();
+      return true;
+    }
     this.freeNet();
     const { columnCount } = scene.stored.layout.library;
     const versionBytes = Math.ceil(columnCount / COLUMN_STEP) * COLUMN_STEP * COLUMN_BYTES;
     this.net = {
-      ...{ marks, maps, tracePipeline, nearPipeline },
+      ...{ marks, maps, tracePipeline, nearPipeline, hidden: null },
       rows: this.createBuffer("rows with a net", marks.rows),
       columns: this.device.createBuffer({
         ...{ label: "columns with a net", usage: GPUBufferUsage.STORAGE },
@@ -918,6 +929,7 @@ export class Raytracer {
     const { scene, visible } = this;
     if (!scene || !visible || (!this.net && !this.netPass.writeHits)) return false;
     const { library } = scene.stored.layout;
+    if (this.net) this.net.hidden = null;
     this.bake(this.upload(library), library, visible.hidden);
     this.replaceImage();
     return true;
@@ -947,35 +959,41 @@ export class Raytracer {
 
   /**
    * Tells the shader about all layers that aren't hidden, and copies their maps for distant views.
-   * Cells whose visible layers have changed are baked again.
+   * Cells whose visible layers have changed are baked again. This replaces `before`, and keeps the maps
+   * that it has already. It can only be for the same scene and net.
    */
-  private prepareVisible(scene: Scene, hidden: ReadonlySet<number>): VisibleLayers {
+  private prepareVisible(
+    scene: Scene,
+    hidden: ReadonlySet<number>,
+    before: VisibleLayers | null = null,
+  ): VisibleLayers {
     const { stored, tiles } = scene;
     const { layout, loose, maps } = stored;
     if (loose.length > MAX_LOOSE_LAYERS) throw new Error("The layout has too many layers");
     const library = this.upload(layout.library);
     this.bake(library, layout.library, hidden);
 
-    const places = visibleMaps(stored, hidden);
+    const visible = visibleMaps(stored, hidden);
     const describe = (place: number, map: StoredMap, isNet: boolean) => {
       return { place, layer: layout.loose[place], map, isNet };
     };
-    const mapped: MappedLayer[] = places.map((place) => describe(place, loose[place].map, false));
-    for (const place of places) {
+    const wanted: MappedLayer[] = visible.map((place) => describe(place, loose[place].map, false));
+    for (const place of visible) {
       const map = this.net?.maps.get(place);
-      if (map) mapped.push(describe(place, map, true));
+      if (map) wanted.push(describe(place, map, true));
     }
-    const plan = maps && mapped.length > 0 ? maps : NO_MAPS;
-    const coverage = this.mapper.createTexture(
-      plan,
-      mapped.map(({ map }) => map),
-    );
-
-    const near = this.createNearMaps(scene, mapped);
+    const { places: mapped, added } = placeMaps(before?.mapped ?? [], wanted);
+    const plan = maps ?? NO_MAPS;
+    const coverage = before
+      ? withLayers(this.device, before.coverage, mapped.length)
+      : this.mapper.createTexture(plan, Math.max(mapped.length, 1));
+    for (const index of added) this.mapper.write(coverage, index, mapped[index]!.map);
+    before?.near.change(mapped, added);
+    const near = before?.near ?? this.createNearMaps(scene, mapped);
+    before?.buffers.forEach((buffer) => buffer.destroy());
     // How far a map with squares of this width can be from where rays start to use it.
     const reachOf = (squareBits: number) =>
-      mapped.length > 0 ? (2 ** squareBits / SQUARE_PIXELS) * MIX_FACTOR : Infinity;
-
+      wanted.length > 0 ? (2 ** squareBits / SQUARE_PIXELS) * MIX_FACTOR : Infinity;
     const { UNIFORM } = GPUBufferUsage;
     const hasCells = !library.used.isSubsetOf(hidden);
     const block = this.createBuffer("block", blockData(layout, hasCells), UNIFORM);
@@ -992,15 +1010,16 @@ export class Raytracer {
     const parts = { buffers: [block, looseLayers, covered], coverage, near };
     return {
       ...{ ...parts, mapped, hidden, group: this.createSceneGroup(scene, parts) },
-      coverageBytes: mapped.length * this.mapper.sizeOf(plan),
+      coverageBytes: coverage.depthOrArrayLayers * this.mapper.sizeOf(plan),
       hasTiles: layout.loose.some(({ layer }) => !hidden.has(layer)),
       reach: reachOf(plan.squareBits),
     };
   }
 
-  private createNearMaps({ stored, tiles }: Scene, mapped: MappedLayer[]): NearMaps {
+  private createNearMaps({ stored, tiles }: Scene, mapped: MapPlaces): NearMaps {
     const { layout, maps } = stored;
-    const places = mapped.map(({ place }) => place);
+    // Hiding layers doesn't change the widths of squares, or else all blocks would be drawn again.
+    const places = visibleMaps(stored, new Set());
     return new NearMaps(
       ...([this.device, tiles, stored.tiles] as const),
       ...([planNearMaps(layout.loose, places, maps ?? NO_MAPS), mapped] as const),
@@ -1067,8 +1086,10 @@ export class Raytracer {
       this.device.queue.writeBuffer(layers, 0, data);
       this.bakeColumns(uploaded, library, { buffer: columns }, 0, PLAIN);
     }
-    if (!this.net) return;
-    const { columns: versions } = this.net;
+    const { net } = this;
+    if (!net || net.hidden === changed) return;
+    net.hidden = changed;
+    const { columns: versions } = net;
     for (let rails = 0; rails < RAIL_VERSIONS; rails++) {
       const part = { buffer: versions, offset: (rails * versions.size) / RAIL_VERSIONS };
       this.bakeColumns(uploaded, library, part, rails, this.look);
@@ -1231,14 +1252,16 @@ function blockData(
 /** The WGSL struct `Coverage`. */
 function coverageData(
   { corner, squareBits, width, height }: CoveragePlan,
-  mapped: MappedLayer[],
+  mapped: MapPlaces,
   { library: { tech, nmPerUnit } }: Layout,
   hidden: ReadonlySet<number>,
 ): ArrayBuffer {
   const data = new DataView(
     new ArrayBuffer(COVERED_LIST_OFFSET + MAX_LOOSE_LAYERS * COVERED_LAYER_BYTES),
   );
-  const layers = mapped.filter(({ isNet }) => !isNet);
+  const layers = mapped
+    .flatMap((own, index) => (own && !own.isNet ? [{ ...own, index }] : []))
+    .sort((a, b) => a.place - b.place);
   const heights = layers.map(({ layer: { layer } }) => {
     const { bottom, thickness } = tech.layers[layer];
     return [bottom / nmPerUnit, (bottom + thickness) / nmPerUnit];
@@ -1248,13 +1271,13 @@ function coverageData(
     ...[2 ** squareBits, width * 2 ** squareBits, height * 2 ** squareBits],
     ...[Math.min(...heights.map(([bottom]) => bottom)), Math.max(...heights.map(([, top]) => top))],
   ].forEach((v, i) => data.setFloat32(4 + i * 4, v, true));
-  layers.forEach(({ place, layer: { layer, walls } }, i) => {
-    const ofNet = mapped.findIndex((other) => other.isNet && other.place === place);
+  layers.forEach(({ place, index, layer: { layer, walls } }, i) => {
+    const ofNet = mapped.findIndex((other) => other?.isNet && other.place === place);
     const offset = COVERED_LIST_OFFSET + i * COVERED_LAYER_BYTES;
     [...heights[i], ...walls].forEach((v, i) => data.setFloat32(offset + i * 4, v, true));
     data.setInt32(offset + 16, corner[0], true);
     data.setInt32(offset + 20, corner[1], true);
-    data.setUint32(offset + 24, layer | ((ofNet + 1) << 8), true);
+    data.setUint32(offset + 24, layer | ((ofNet + 1) << 8) | (index << 16), true);
     data.setUint32(offset + 28, coveredEnds(tech, layer, hidden), true);
   });
   return data.buffer as ArrayBuffer;

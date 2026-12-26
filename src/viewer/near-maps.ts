@@ -1,6 +1,7 @@
-import type { CoveragePlan, StoredMap } from "./coverage";
-import { TILE_SIZE, type LayerGrid, type LooseLayer, type TileArea } from "./loose-layers";
+import type { CoveragePlan } from "./coverage";
+import { TILE_SIZE, type LayerGrid, type TileArea } from "./loose-layers";
 import type { Box } from "./drawings";
+import { runsOf, withLayers, type MapPlaces } from "./map-textures";
 import {
   BLOCK_SIDE,
   BLOCK_SQUARES,
@@ -91,27 +92,19 @@ export async function compileNearMaps(
   return (await compileShaders(device, NEAR_MAPS_WGSL, ["draw"], constants)).draw;
 }
 
-/** A block that rays need. */
-interface WantedBlock {
-  key: number;
+interface BlockPlace {
   level: number;
   /** Counts blocks of this level from the corner of the first site. */
   x: number;
   y: number;
+}
+
+/** A block that rays need. */
+interface WantedBlock extends BlockPlace {
+  key: number;
   parts: TilePart[];
   /** Rays don't need it yet. */
   isAhead: boolean;
-}
-
-/** A layer with a map. */
-export interface MappedLayer {
-  /** Where it is in `Layout.loose`. */
-  place: number;
-  layer: LooseLayer;
-  /** The map of the whole layout. */
-  map: StoredMap;
-  /** Whether this is a map of the highlighted net only. */
-  isNet: boolean;
 }
 
 /**
@@ -123,22 +116,25 @@ export interface MappedLayer {
  * always one to three pixels wide. So all widths of squares share the room for a fixed number.
  */
 export class NearMaps {
-  /** One layer for each map. */
-  readonly texture: GPUTexture;
+  /** One layer for each map. If there are more of them, another texture replaces it. */
+  texture: GPUTexture;
   /** Where the blocks are in it. The shader calls it `nearWindow`. */
   readonly window: GPUTexture;
   /** The WGSL struct `NearMaps`. */
   readonly uniforms: GPUBuffer;
-  private readonly layerCount: number;
+  /** The layers of the texture that have a map. */
+  private shown: number[];
   private readonly layers: GPUBuffer;
   private readonly blocks: GPUBuffer;
-  private readonly drawn: GPUBuffer;
+  private drawn: GPUBuffer;
   private parts: GPUBuffer;
   private readonly timer: GpuTimer | null;
   private readonly format: BlockFormat;
   /** Where each block is in the texture, by its key. The ones that rays needed last are at the end. */
   private readonly slots = new Map<number, number>();
   private readonly freeSlots: number[];
+  /** How many of the last ones rays need now. */
+  private inView = 0;
   /** Whether rays need more blocks than those that were found last. */
   private hasMore = false;
   /** Blocks without any shapes. */
@@ -153,22 +149,21 @@ export class NearMaps {
     private readonly tiles: TileCache,
     private readonly area: TileArea,
     readonly plan: NearPlan,
-    private readonly loose: MappedLayer[],
+    private maps: MapPlaces,
     readonly across: number,
     /** From `compileNearMaps`. */
     private readonly pipeline: GPUComputePipeline,
     /** As in `NetMarks`, if a large net is highlighted. */
     private readonly masks: Uint8Array | null,
   ) {
-    const layerCount = loose.length;
-    this.layerCount = layerCount;
+    this.shown = shownIn(maps);
     const isCompressed = device.features.has("texture-compression-bc");
     const side = across * BLOCK_SIDE;
     this.texture = device.createTexture({
       label: "near maps",
-      size: [side, side, Math.max(layerCount, 1)],
+      size: [side, side, Math.max(maps.length, 1)],
       format: isCompressed ? "bc4-r-unorm" : "r8unorm",
-      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
+      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_SRC | GPUTextureUsage.COPY_DST,
     });
     this.window = device.createTexture({
       label: "window of blocks",
@@ -180,7 +175,7 @@ export class NearMaps {
     this.corners = Array.from({ length: plan.levels }, () => [0, 0]);
     this.format = blockFormatOf(isCompressed);
 
-    const { UNIFORM, STORAGE, COPY_SRC, COPY_DST } = GPUBufferUsage;
+    const { UNIFORM, STORAGE, COPY_DST } = GPUBufferUsage;
     const create = (label: string, size: number, usage: number) =>
       device.createBuffer({ label, size, usage });
     this.uniforms = create("near maps", NEAR_NUMBERS * 4, UNIFORM | COPY_DST);
@@ -191,14 +186,51 @@ export class NearMaps {
     );
     this.blocks = create("blocks to draw", MOST_BLOCKS * BLOCK_NUMBERS * 4, STORAGE | COPY_DST);
     this.parts = this.createParts(256);
-    const drawnBytes =
-      BLOCKS_PER_PASS * Math.max(layerCount, 1) * this.format.rows * this.format.bytesPerRow;
-    this.drawn = create("drawn blocks", drawnBytes, STORAGE | COPY_SRC);
-    device.queue.writeBuffer(this.layers, 0, this.describe(loose));
-
+    this.drawn = this.createDrawn();
     this.timer = GpuTimer.create(device, 1);
   }
 
+  /**
+   * Shows other maps, which are new at `added`. Only those are drawn, for the blocks that rays need now,
+   * so that it takes a few ms. All other blocks come back once the camera gets there.
+   */
+  change(maps: MapPlaces, added: number[]): void {
+    const { device, format, slots, texture } = this;
+    this.maps = maps;
+    this.shown = shownIn(maps);
+    this.texture = withLayers(device, texture, maps.length);
+    if (this.texture !== texture) {
+      this.drawn.destroy();
+      this.drawn = this.createDrawn();
+    }
+    if (added.length === 0) return;
+    for (const key of this.empty) {
+      const { level, x, y } = placeOf(key);
+      const hasAny = () => added.some((i) => blockAt(maps[i]!.map.finest, format, x, y));
+      if (this.isStored(level) && hasAny()) this.empty.delete(key);
+    }
+    const blocks: (BlockPlace & { slot: number; parts: TilePart[] })[] = [];
+    let unused = slots.size - this.inView;
+    for (const [key, slot] of slots) {
+      const place = placeOf(key);
+      const isNeeded = unused-- <= 0;
+      if (isNeeded && this.isStored(place.level)) {
+        this.write(place, slot, added);
+        continue;
+      }
+      const parts = isNeeded ? this.tiles.partsIn(this.boxOf(place)) : [];
+      if (isNeeded && this.areLoaded(parts)) {
+        blocks.push({ ...place, slot, parts });
+        continue;
+      }
+      slots.delete(key);
+      this.freeSlots.push(slot);
+      if (isNeeded) this.inView--;
+    }
+    for (let first = 0; first < blocks.length; first += MOST_BLOCKS) {
+      this.drawLayers(blocks.slice(first, first + MOST_BLOCKS), added, null);
+    }
+  }
   /** How many blocks should be side by side in the texture for an image of this size. */
   static acrossFor(width: number, height: number): number {
     const across = Math.ceil(Math.sqrt((width * height) / PIXELS_PER_BLOCK)) + 1;
@@ -228,6 +260,7 @@ export class NearMaps {
     isMoving: boolean,
   ): WantedBlock[] {
     const { plan, area, slots, corners } = this;
+    if (this.shown.length === 0) return [];
     const missing: (WantedBlock & { depth: number })[] = [];
     // How many are there already, and how many of them rays need.
     let [present, needed] = [0, 0];
@@ -272,6 +305,7 @@ export class NearMaps {
         ];
       }
     }
+    this.inView = present;
     // Those that rays need most have the lowest number.
     const rankOf = ({ isAhead, depth }: { isAhead: boolean; depth: number }) =>
       isAhead ? 2 : depth > sharp ? 0 : 1;
@@ -304,7 +338,7 @@ export class NearMaps {
    * done for now.
    */
   add(wanted: WantedBlock[], otherTime: number): boolean {
-    if (this.layerCount === 0) return true;
+    if (this.shown.length === 0) return true;
     const stored = wanted.filter(({ level }) => this.isStored(level));
     const hasStored = this.copy(stored);
     const hasDrawn = this.draw(
@@ -321,45 +355,71 @@ export class NearMaps {
 
   /** Copies blocks from the page's memory. Returns whether that was all that rays need. */
   private copy(wanted: WantedBlock[]): boolean {
-    const { device, texture, loose, format, across } = this;
-    const { rows, rowBytes } = format;
-    const layerBytes = rows * rowBytes;
+    const { maps, shown, format } = this;
     const start = performance.now();
-    for (const { key, x, y, isAhead } of wanted) {
-      if (performance.now() - start > COPY_TIME) return isAhead;
-      const layers = loose.map(({ map }) => blockAt(map.finest, format, x, y));
-      if (layers.every((data) => data === null)) {
+    for (const block of wanted) {
+      if (performance.now() - start > COPY_TIME) return block.isAhead;
+      const { key, x, y } = block;
+      if (shown.some((i) => blockAt(maps[i]!.map.finest, format, x, y))) {
+        this.write(block, this.takeSlot(key), shown);
+      } else {
         this.empty.add(key);
-        continue;
       }
-      const all = new Uint8Array(layerBytes * loose.length);
-      for (const [index, data] of layers.entries()) {
-        if (data) all.set(data, index * layerBytes);
-      }
-      const slot = this.takeSlot();
-      this.slots.set(key, slot);
-      const [column, row] = [slot % across, Math.floor(slot / across)];
-      device.queue.writeTexture(
-        { texture, origin: [column * BLOCK_SIDE, row * BLOCK_SIDE, 0] },
-        all,
-        { bytesPerRow: rowBytes, rowsPerImage: rows },
-        [BLOCK_SIDE, BLOCK_SIDE, loose.length],
-      );
     }
     return true;
   }
 
+  /** Copies these layers of a block from the page's memory. */
+  private write({ x, y }: BlockPlace, slot: number, layers: number[]): void {
+    const { device, texture, maps, format } = this;
+    const { rows, rowBytes } = format;
+    const layerBytes = rows * rowBytes;
+    // Where there is nothing, it has to be cleared, because other blocks were there before.
+    const all = new Uint8Array(layerBytes * layers.length);
+    for (const [i, layer] of layers.entries()) {
+      const data = blockAt(maps[layer]!.map.finest, format, x, y);
+      if (data) all.set(data, i * layerBytes);
+    }
+    let next = 0;
+    for (const { first, count } of runsOf(layers)) {
+      device.queue.writeTexture(
+        { texture, origin: this.originOf(slot, first) },
+        all,
+        { offset: next * layerBytes, bytesPerRow: rowBytes, rowsPerImage: rows },
+        [BLOCK_SIDE, BLOCK_SIDE, count],
+      );
+      next += count;
+    }
+  }
+
+  private areLoaded(parts: TilePart[]): boolean {
+    return parts.every(({ tile }) => this.tiles.startOf(tile) !== undefined);
+  }
   /** Draws the first of these blocks whose tiles are loaded. Returns whether that was all of those. */
   private draw(wanted: WantedBlock[], otherTime: number): boolean {
-    const { device, tiles, layerCount } = this;
-    const ready = wanted.filter(({ parts }) =>
-      parts.every(({ tile }) => tiles.startOf(tile) !== undefined),
-    );
+    const ready = wanted.filter(({ parts }) => this.areLoaded(parts));
     const time = Math.min(Math.max(FRAME_TIME - otherTime, LEAST_TIME), MOST_TIME);
     const most = Math.floor(time / this.timePerBlock);
     const chosen = ready.slice(0, Math.max(most, 1));
     if (chosen.length === 0) return true;
+    const timer = this.timer?.start() ?? null;
+    const placed = chosen.map((block) => ({ ...block, slot: this.takeSlot(block.key) }));
+    this.drawLayers(placed, this.shown, timer);
+    this.latestTime = (timer?.read() ?? Promise.resolve(null)).then((times) => {
+      if (!times) return 0;
+      this.timePerBlock = (this.timePerBlock + times[0] / chosen.length) / 2;
+      return times[0];
+    });
+    return chosen.length === ready.length;
+  }
 
+  /** Draws these layers of up to `MOST_BLOCKS` blocks, whose tiles are all loaded. */
+  private drawLayers(
+    chosen: (BlockPlace & { slot: number; parts: TilePart[] })[],
+    layers: number[],
+    timer: ReturnType<GpuTimer["start"]>,
+  ): void {
+    const { device, tiles, format } = this;
     const partCount = chosen.reduce((sum, { parts }) => sum + parts.length, 0);
     if (this.parts.size < partCount * PART_NUMBERS * 4) {
       this.parts.destroy();
@@ -378,14 +438,18 @@ export class NearMaps {
         partData.set(numbers, next++ * PART_NUMBERS);
       }
     }
+    device.queue.writeBuffer(this.layers, 0, this.describe(layers));
     device.queue.writeBuffer(this.blocks, 0, blockData);
     device.queue.writeBuffer(this.parts, 0, partData);
 
-    const timer = this.timer?.start() ?? null;
+    // There is room for all layers of the texture. With fewer, more blocks fit in.
+    const perPass = BLOCKS_PER_PASS * Math.floor(this.texture.depthOrArrayLayers / layers.length);
+    const layerBytes = format.rows * format.bytesPerRow;
+    const runs = runsOf(layers);
     const encoder = device.createCommandEncoder();
     const groups = Math.ceil(BLOCK_SIDE / BLOCK / WORKGROUP_BLOCKS);
-    for (let first = 0; first < chosen.length; first += BLOCKS_PER_PASS) {
-      const some = chosen.slice(first, first + BLOCKS_PER_PASS);
+    for (let first = 0; first < chosen.length; first += perPass) {
+      const some = chosen.slice(first, first + perPass);
       const ends = { isFirst: first === 0, isLast: first + some.length === chosen.length };
       const pass = encoder.beginComputePass({ timestampWrites: timer?.passes(0, ends) });
       const blocks = { buffer: this.blocks, offset: first * BLOCK_NUMBERS * 4 };
@@ -399,36 +463,26 @@ export class NearMaps {
           entries: resources.map((resource, binding) => ({ binding, resource })),
         }),
       );
-      pass.dispatchWorkgroups(groups, groups, some.length * layerCount);
+      pass.dispatchWorkgroups(groups, groups, some.length * layers.length);
       pass.end();
-      for (const [i, { key }] of some.entries()) {
-        const slot = this.takeSlot();
-        this.slots.set(key, slot);
-        const [column, row] = [slot % this.across, Math.floor(slot / this.across)];
-        encoder.copyBufferToTexture(
-          {
-            ...{
-              buffer: this.drawn,
-              bytesPerRow: this.format.bytesPerRow,
-              rowsPerImage: this.format.rows,
+      let offset = 0;
+      for (const { slot } of some) {
+        for (const { first, count } of runs) {
+          encoder.copyBufferToTexture(
+            {
+              ...{ buffer: this.drawn, offset },
+              ...{ bytesPerRow: format.bytesPerRow, rowsPerImage: format.rows },
             },
-            offset: i * layerCount * this.format.rows * this.format.bytesPerRow,
-          },
-          { texture: this.texture, origin: [column * BLOCK_SIDE, row * BLOCK_SIDE, 0] },
-          [BLOCK_SIDE, BLOCK_SIDE, layerCount],
-        );
+            { texture: this.texture, origin: this.originOf(slot, first) },
+            [BLOCK_SIDE, BLOCK_SIDE, count],
+          );
+          offset += count * layerBytes;
+        }
       }
     }
     timer?.finish(encoder);
     device.queue.submit([encoder.finish()]);
-    this.latestTime = (timer?.read() ?? Promise.resolve(null)).then((times) => {
-      if (!times) return 0;
-      this.timePerBlock = (this.timePerBlock + times[0] / chosen.length) / 2;
-      return times[0];
-    });
-    return chosen.length === ready.length;
   }
-
   /** Tells the shader where the blocks are. `corner` is where x and y of rays start, in grid units. */
   update(corner: [x: number, y: number]): void {
     const { plan, across, corners } = this;
@@ -474,16 +528,25 @@ export class NearMaps {
   }
 
   /** Finds room for a block. If there is none, it drops the one that rays haven't needed for longest. */
-  private takeSlot(): number {
-    const free = this.freeSlots.pop();
-    if (free !== undefined) return free;
-    const [[key, slot]] = this.slots;
-    this.slots.delete(key);
+  private takeSlot(key: number): number {
+    let slot = this.freeSlots.pop();
+    if (slot === undefined) {
+      const [[oldest, own]] = this.slots;
+      this.slots.delete(oldest);
+      slot = own;
+    }
+    this.slots.set(key, slot);
+    this.inView++;
     return slot;
   }
 
+  /** Where a block is in a layer of the texture. */
+  private originOf(slot: number, layer: number): [x: number, y: number, layer: number] {
+    const { across } = this;
+    return [(slot % across) * BLOCK_SIDE, Math.floor(slot / across) * BLOCK_SIDE, layer];
+  }
   /** What a block covers with its border, in grid units from the corner of the first site. */
-  private boxOf({ level, x, y }: Pick<WantedBlock, "level" | "x" | "y">): Box {
+  private boxOf({ level, x, y }: BlockPlace): Box {
     const square = 2 ** (this.plan.squareBits + level);
     const [low, high] = [-BORDER, BLOCK_SQUARES + BORDER];
     return [
@@ -499,12 +562,23 @@ export class NearMaps {
     });
   }
 
-  /** The WGSL struct `Layers`. */
-  private describe(loose: MappedLayer[]): Int32Array<ArrayBuffer> {
+  /** Creates the buffer that blocks are drawn into, with room for all layers of the texture. */
+  private createDrawn(): GPUBuffer {
+    const { rows, bytesPerRow } = this.format;
+    return this.device.createBuffer({
+      label: "drawn blocks",
+      size: BLOCKS_PER_PASS * this.texture.depthOrArrayLayers * rows * bytesPerRow,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC,
+    });
+  }
+
+  /** The WGSL struct `Layers`, with these layers of the texture. */
+  private describe(layers: number[]): Int32Array<ArrayBuffer> {
     const numbers = new Int32Array(LAYERS_HEADER + MAX_MAPPED_LAYERS * LAYER_NUMBERS);
     const stride = this.format.bytesPerRow / 4;
-    numbers.set([loose.length, stride, stride * this.format.rows]);
-    for (const [i, { place, layer, isNet }] of loose.entries()) {
+    numbers.set([layers.length, stride, stride * this.format.rows]);
+    for (const [i, index] of layers.entries()) {
+      const { place, layer, isNet } = this.maps[index]!;
       const at = LAYERS_HEADER + i * LAYER_NUMBERS;
       numbers.set([place, layer.binBits], at);
       numbers[at + 8] = isNet ? 1 : 0;
@@ -516,12 +590,17 @@ export class NearMaps {
   }
 }
 
+/** Lists the layers of a texture that have a map. */
+function shownIn(maps: MapPlaces): number[] {
+  return [...maps.keys()].filter((i) => maps[i]);
+}
+
 /** One number for a block. The place can be negative, but has at most 20 bits. */
 function keyOf(level: number, x: number, y: number): number {
   return (level * 2 ** 21 + y + 2 ** 20) * 2 ** 21 + x + 2 ** 20;
 }
 
-function placeOf(key: number): { level: number; x: number; y: number } {
+function placeOf(key: number): BlockPlace {
   const rest = Math.floor(key / 2 ** 21);
   return {
     level: Math.floor(rest / 2 ** 21),
