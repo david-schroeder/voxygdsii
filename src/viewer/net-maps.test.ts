@@ -17,6 +17,7 @@ const tiles: StoredTiles = new Map([
         marks,
         starts: Uint32Array.of(7, 9, 10),
         wires: Uint32Array.of(1, net(2, 5), 6, net(3, 9), 2, net(2, 4)),
+        origin: 0,
       },
       boxes: {
         marks,
@@ -27,7 +28,10 @@ const tiles: StoredTiles = new Map([
   ],
   [
     2,
-    { wires: { marks, starts: Uint32Array.of(0, 1, 1), wires: Uint32Array.of(1, 2) }, boxes: null },
+    {
+      wires: { marks, starts: Uint32Array.of(0, 1, 1), wires: Uint32Array.of(1, 2), origin: 0 },
+      boxes: null,
+    },
   ],
   [
     5,
@@ -37,6 +41,7 @@ const tiles: StoredTiles = new Map([
         starts: Uint32Array.of(0, 0, 1),
         // Runs have the highest bit set.
         wires: Uint32Array.of(3, net(2, 8) + 2 ** 31),
+        origin: 0,
       },
       boxes: null,
     },
@@ -45,7 +50,8 @@ const tiles: StoredTiles = new Map([
 const area = { x: -1, y: 10, columns: 4, rows: 2 };
 
 test("picks the shapes of a net, with only those tiles that have some", () => {
-  const picked = pickNet(grid, area, tiles, 1 << 2)!;
+  const [picked, ...rest] = pickNet(grid, area, tiles, 1 << 2);
+  expect(rest).toEqual([]);
   // Tiles 1 and 5.
   expect([...picked.tiles]).toEqual([0, 10, 0, 11]);
   expect([...picked.wires!.starts]).toEqual([0, 1, 2, 2, 3]);
@@ -54,13 +60,24 @@ test("picks the shapes of a net, with only those tiles that have some", () => {
 });
 
 test("picks what several numbers stand for", () => {
-  const picked = pickNet(grid, area, tiles, (1 << 2) | (1 << 3))!;
+  const [picked] = pickNet(grid, area, tiles, (1 << 2) | (1 << 3));
   expect([...picked.wires!.starts]).toEqual([0, 2, 3, 3, 4]);
   expect([...picked.boxes!.starts]).toEqual([0, 0, 1, 1, 1]);
   expect([...picked.boxes!.shapes]).toEqual([11, net(3, 1)]);
 });
 
 test("picks nothing where the net has nothing", () => {
-  expect(pickNet(grid, area, tiles, 0)).toBeNull();
-  expect(pickNet(grid, area, tiles, 1 << 6)).toBeNull();
+  expect(pickNet(grid, area, tiles, 0)).toEqual([]);
+  expect(pickNet(grid, area, tiles, 1 << 6)).toEqual([]);
+});
+
+test("keeps tiles apart where tracks begin at different places", () => {
+  const moved: StoredTiles = new Map(tiles);
+  const last = tiles.get(5)!;
+  moved.set(5, { ...last, wires: { ...last.wires!, origin: 7 } });
+  const picked = pickNet(grid, area, moved, 1 << 2);
+  expect(picked.map(({ grid, tiles }) => [grid.tracks!.origin, ...tiles])).toEqual([
+    [0, 0, 10],
+    [7, 0, 11],
+  ]);
 });

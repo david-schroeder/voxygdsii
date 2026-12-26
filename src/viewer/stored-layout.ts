@@ -12,7 +12,14 @@ import {
 } from "./loose-layers";
 import type { MacroStamps } from "./macro-stamps";
 import type { LayerBatch } from "./pack-layer";
-import { binsPerTile, type SortedBatch, type SortedShapes, type Sorter } from "./sorter";
+import {
+  binsPerTile,
+  type SortedBatch,
+  type SortedBoxes,
+  type SortedShapes,
+  type SortedWires,
+  type Sorter,
+} from "./sorter";
 
 /**
  * A layout that is sorted and ready to be drawn. It is in the page's memory, and the raytracer
@@ -39,7 +46,13 @@ export interface StoredLayout {
 }
 
 /** What a layer has in each tile, by the number of the tile. Those without any shapes are missing. */
-export type StoredTiles = Map<number, SortedShapes<Uint32Array>>;
+export type StoredTiles = Map<number, StoredTile>;
+
+export interface StoredTile {
+  /** `origin` is where its tracks begin, as in `TileTracks`. It can be another one in each tile. */
+  wires: (SortedWires<Uint32Array> & { origin: number }) | null;
+  boxes: SortedBoxes<Uint32Array> | null;
+}
 
 /** What a macro has. All of its copies share it. */
 export interface StoredMacro {
@@ -295,7 +308,7 @@ function cutTile(
   grid: LayerGrid,
   { wires, boxes }: SortedShapes<Uint32Array>,
   tile: number,
-): SortedShapes<Uint32Array> {
+): StoredTile {
   const { bins, marks } = binsPerTile(grid);
   const cut = (
     lists: { marks: Uint32Array; starts: Uint32Array },
@@ -314,7 +327,10 @@ function cutTile(
   const ownWires = wires && cut(wires, wires.wires, grid.tracks!.perTile);
   const ownBoxes = boxes && cut(boxes, boxes.pieces, bins);
   return {
-    wires: ownWires && { marks: ownWires.marks, starts: ownWires.starts, wires: ownWires.shapes },
+    wires: ownWires && {
+      ...{ marks: ownWires.marks, starts: ownWires.starts, wires: ownWires.shapes },
+      origin: grid.tracks!.origin,
+    },
     boxes: ownBoxes && { marks: ownBoxes.marks, starts: ownBoxes.starts, pieces: ownBoxes.shapes },
   };
 }

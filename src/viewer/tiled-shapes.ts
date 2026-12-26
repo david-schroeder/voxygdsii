@@ -12,8 +12,7 @@ import {
   type TileArea,
 } from "./loose-layers";
 import { tilesAt } from "./macros";
-import type { SortedShapes } from "./sorter";
-import type { StoredTiles } from "./stored-layout";
+import type { StoredTile, StoredTiles } from "./stored-layout";
 
 /** The highest bit of a wire's start has another meaning. */
 const WIRE_START = 0x7fffffff;
@@ -183,19 +182,19 @@ export function contains(outer: Box, inner: Box): boolean {
 
 function findWires(
   { tracks: inTiles, binBits }: LayerGrid,
-  { marks, starts, wires }: NonNullable<SortedShapes<Uint32Array>["wires"]>,
+  { marks, starts, wires, origin }: NonNullable<StoredTile["wires"]>,
   tile: [column: number, row: number],
   box: Box,
   visit: VisitStored,
 ): void {
-  const { tracks, origin, perTile } = inTiles!;
+  const { tracks, perTile } = inTiles!;
   const { direction, width, period, offsets } = tracks;
   const isUpright = direction === "vertical";
   const [along, across] = isUpright ? [1, 0] : [0, 1];
   const [from, to] = [box[along], box[along + 2]];
   const corner = tile[along] * TILE_SIZE;
   const edge = tile[across] * TILE_SIZE;
-  const first = firstPeriodOf(inTiles!, tile[across]) * offsets.length;
+  const first = firstPeriodOf({ tracks, origin }, tile[across]) * offsets.length;
   const periodAt = (position: number) => Math.floor((position - origin) / period);
   const lowest = periodAt(box[across] - width / 2) * offsets.length - first;
   const highest = (periodAt(box[across + 2] + width / 2) + 1) * offsets.length - first;
@@ -247,7 +246,7 @@ function findWires(
 
 function findPieces(
   binBits: number,
-  { starts, pieces }: NonNullable<SortedShapes<Uint32Array>["boxes"]>,
+  { starts, pieces }: NonNullable<StoredTile["boxes"]>,
   [tileX, tileY]: [column: number, row: number],
   box: Box,
   visit: VisitStored,

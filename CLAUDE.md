@@ -29,6 +29,7 @@ To launch the app and look at it, use the `run-viewer` skill.
   - `pack-layer.ts` turns the shapes of a layer into wires and boxes. `pack-layers.ts` does that for
     all layers, in several `layer.worker.ts` if the design is large. Layers with many shapes are
     split into parts.
+  - `track-origins.ts` finds out where the tracks of a layer begin in each tile.
   - `drawings.ts` has helpers for what a cell draws at all its places.
   - `masks.ts` finds what keeps or cuts a layer outside the standard cells, like gates cut S/D epi.
     `clip-layer.ts` applies that before the layer is packed.
@@ -171,6 +172,10 @@ To launch the app and look at it, use the `run-viewer` skill.
 - **Ends of wires and the second numbers of boxes have bits for a net** (`NET_SHIFT`), up to 7 per macro
   and in the design. They are 0 until `LargeNets` are known, so mask them off with `WIRE_END` or
   `extractBits`.
+- **Tracks can begin at another place in each tile.** Blocks can have several groups of rows that aren't in
+  line, and then neither are the wires above them. With one place for a whole block, half of its vias were
+  boxes, which took ten times as long to pack. All tiles of a batch have the same one, and
+  `StoredTile.wires.origin` keeps it. The one in `LooseLayer.tracks` is only where the PDK has them.
 - **Repeating wires are stored as runs**, such as the vias of power rails and metal fill. A run is one
   pair for many equal shapes. Each layer has one length and step for all its runs. Where a run
   overlaps anything else, `splitRuns` takes the runs on that track apart.

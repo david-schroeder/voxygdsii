@@ -27,12 +27,14 @@ import {
   tileTracks,
   type Extent,
   type LayerGrid,
+  type PackedBatch,
   type Repeat,
-  type ShapeBatch,
   type ShapeSink,
   type ShapeStats,
   type TileArea,
+  type TrackOrigins,
 } from "./loose-layers";
+import { findOrigins } from "./track-origins";
 
 /** Everything that a design has on one layer outside the standard cells. */
 export interface LayerJob {
@@ -52,15 +54,12 @@ export interface LayerJob {
   cutBy?: Mask;
 }
 
-/** Some of a layer's shapes, and how its tiles are arranged. */
-export interface LayerBatch {
-  grid: LayerGrid;
-  batch: ShapeBatch;
-}
+export type LayerBatch = PackedBatch;
 
 /** Some tiles of a layer that has too many shapes to pack all of it at once. */
 export interface LayerPart {
   grid: LayerGrid;
+  origins: TrackOrigins | null;
   /** All tiles of the layer. */
   area: TileArea;
   /** The tiles of this part, counted row by row within the area. */
@@ -120,13 +119,12 @@ export function* packLayer(
   const { job: clipped, slantedCount: slantedBefore } = clipJob(job, (share) =>
     onShare(cut * share),
   );
-  const source = new LayerSource(clipped, part);
-  const { grid } = source;
+  const source = new LayerSource(clipped, { area, ...part });
+  const { grid, origins } = source;
   const slantedCount = source.slantedCount + slantedBefore;
-  const packer = new LayerPacker(grid, area, part?.tiles);
+  const packer = new LayerPacker(grid, area, part?.tiles, origins);
   source.visit(packer, 1, (share) => onShare(cut + (visit - cut) * share));
-  const batches = packer.batches(undefined, (share) => onShare(visit + (boxes - visit) * share));
-  for (const batch of batches) yield { grid, batch };
+  yield* packer.batches(undefined, (share) => onShare(visit + (boxes - visit) * share));
   return { grid, stats: packer.stats, slantedCount };
 }
 
@@ -134,7 +132,8 @@ export function* packLayer(
 export function splitLayer(job: LayerJob, mostHeld = HELD_SHAPES): SplitLayer | null {
   if (countShapes(job) <= mostHeld) return null;
   // To know roughly how many shapes there are, it doesn't matter which of them are hidden.
-  const source = new LayerSource(job, { canSkipCover: true });
+  const area = tilesIn(extentOf(job));
+  const source = new LayerSource(job, { area, canSkipCover: true });
   const count = source.countRows();
   const [keepInside, cutBy] = [job.keepInside, job.cutBy].map(
     (mask) => mask && { ...mask, ...withoutOutlines(mask.drawings) },
@@ -142,15 +141,16 @@ export function splitLayer(job: LayerJob, mostHeld = HELD_SHAPES): SplitLayer | 
   const masks = [keepInside, cutBy].flatMap((mask) => mask ?? []);
   const total = masks.reduce((sum, { drawings }) => sum + countRects(drawings), count);
   if (total <= mostHeld) return null;
-  const { grid, drawings } = source;
+  const { grid, origins, drawings } = source;
   const slantedCount = masks.reduce((sum, mask) => sum + mask.slantedCount, source.slantedCount);
-  const area = tilesIn(extentOf(job));
   const step = Math.ceil(count / SAMPLED_SHAPES);
-  const estimate = new TileEstimate(grid, area);
+  const estimate = new TileEstimate(grid, area, origins);
   source.visit(estimate, step);
   // Masks are about where the shapes are, so every part has its share of them.
   const mostShapes = mostHeld * (count / total);
-  const parts = estimate.planParts(mostShapes / step).map((tiles) => ({ grid, area, tiles }));
+  const parts = estimate.planParts(mostShapes / step).map((tiles) => ({
+    ...{ grid, origins, area, tiles },
+  }));
   return { job: { ...job, drawings, keepInside, cutBy }, parts, slantedCount };
 }
 
@@ -196,9 +196,10 @@ export function joinParts(parts: PackedPart[], slantedCount = 0): PackedLayer {
   };
 }
 
-/** How the tiles of a layer are arranged, without looking for hidden shapes. */
-export function gridOf(job: LayerJob): LayerGrid {
-  return new LayerSource(job, { canSkipCover: true }).grid;
+/** How the tiles of a layer without any shapes would be arranged. */
+export function gridOf(job: Omit<LayerJob, "drawings">): LayerGrid {
+  const area = { x: 0, y: 0, columns: 1, rows: 1 };
+  return new LayerSource({ ...job, drawings: [] }, { area, canSkipCover: true }).grid;
 }
 
 /** What can be handed over to another thread without copying it. */
@@ -237,9 +238,20 @@ export function chooseBinBits(
   return binBitsFor(typical.length > 0 ? Math.min(...typical) : 1);
 }
 
+interface SourceOptions {
+  area: TileArea;
+  /** How the tiles are arranged, if that is known already. */
+  grid?: LayerGrid;
+  origins?: TrackOrigins | null;
+  /** Whether to skip the search for hidden shapes, and to hand them out, too. */
+  canSkipCover?: boolean;
+}
+
 /** The shapes of a layer. */
 class LayerSource {
   readonly grid: LayerGrid;
+  /** Where the tracks begin in each tile. Null if the layer has none. */
+  readonly origins: TrackOrigins | null;
   readonly slantedCount: number;
   /** In grid units. Null if the layer has none. */
   private readonly tracks: Tracks | null;
@@ -249,13 +261,9 @@ class LayerSource {
   /** With all outlines cut into rectangles. */
   readonly drawings: Drawing[];
 
-  /**
-   * Finds out how the tiles are arranged, unless that is known. It can skip the search for hidden
-   * shapes, and then hands them out, too.
-   */
   constructor(
     private readonly job: LayerJob,
-    { grid, canSkipCover = false }: { grid?: LayerGrid; canSkipCover?: boolean } = {},
+    { area, grid, origins, canSkipCover = false }: SourceOptions,
   ) {
     const { library, layer, cells, origin } = job;
     const { tech, nmPerUnit } = library;
@@ -267,10 +275,14 @@ class LayerSource {
       ? []
       : (cells ?? []).map((rows) => new CellCover(library, rows, layer));
     ({ drawings: this.drawings, slantedCount: this.slantedCount } = withoutOutlines(job.drawings));
-    this.grid = grid ?? {
-      ...{ layer, binBits: job.binBits },
-      tracks: this.tracks && tileTracks(this.tracks, origin, this.findRepeat(this.tracks)),
-    };
+    if (grid) {
+      [this.grid, this.origins] = [grid, origins ?? null];
+      return;
+    }
+    const inTiles = this.tracks && tileTracks(this.tracks, origin, null);
+    this.origins = inTiles && findOrigins(inTiles, this.drawings, origin, area);
+    const repeat = this.tracks && this.findRepeat(this.tracks);
+    this.grid = { layer, binBits: job.binBits, tracks: inTiles && { ...inTiles, repeat } };
   }
 
   /** How many shapes `visit` hands out at most, if rows of them count as one. */
@@ -344,20 +356,16 @@ class LayerSource {
         if (edge === null) return;
         const length = first[along + 2] - first[along];
         if (count > 1) {
-          if (trackAt(tracks, edge + drawing.places[0][1 - along]) !== null) {
-            finder.addRun(count * copies, { length, step: Math.abs(step) });
-          }
+          finder.addRun(count * copies, { length, step: Math.abs(step) });
           return;
         }
         finder.countWires(copies);
         for (const chunk of drawing.places) {
           for (let i = 0; i < chunk.length && !finder.isFull; i += 2) {
             const [x, y] = [chunk[i], chunk[i + 1]];
-            const track = trackAt(tracks, edge + chunk[i + 1 - along]);
-            if (track === null) continue;
             if (this.isHidden(first[0] + x, first[1] + y, first[2] + x, first[3] + y)) continue;
             const start = first[along] + chunk[i + along];
-            finder.addWire(track, start, start + length);
+            finder.addWire(edge + chunk[i + 1 - along], start, start + length);
           }
         }
       });
@@ -371,8 +379,8 @@ class LayerSource {
   }
 
   /**
-   * Adds a row of boxes at a place. If it is off the tracks, it is taken apart again. `edge` is the
-   * lower edge of the boxes across the tracks, or null if they aren't as wide as a wire.
+   * Adds a row of boxes at a place. `edge` is their lower edge across the tracks, or null if they aren't as
+   * wide as a wire. Then they are taken apart again.
    */
   private addRow(
     sink: ShapeSink,
@@ -386,11 +394,10 @@ class LayerSource {
     const y = placeY - this.job.origin.y;
     const isHorizontal = tracks.direction === "horizontal";
     const along = isHorizontal ? 0 : 1;
-    const track = edge === null ? null : trackAt(tracks, edge + (isHorizontal ? placeY : placeX));
-    if (track !== null) {
+    if (edge !== null) {
       const start = first[along] + Math.min(step * (count - 1), 0) + (isHorizontal ? x : y);
       const repeat = { length: first[along + 2] - first[along], step: Math.abs(step) };
-      sink.addRun(track, start, count, repeat);
+      sink.addRun(edge + (isHorizontal ? y : x), start, count, repeat);
       return;
     }
     for (let i = 0; i < count; i++) {
@@ -399,7 +406,7 @@ class LayerSource {
     }
   }
 
-  /** Adds a box at a place, as a wire if it lies on a track, unless cells hide it there. */
+  /** Adds a box at a place, as a wire if it is as wide as one, unless cells hide it there. */
   private addBox(
     sink: ShapeSink,
     box: Box,
@@ -417,10 +424,9 @@ class LayerSource {
       return;
     }
     const isHorizontal = tracks?.direction === "horizontal";
-    const track = edge === null ? null : trackAt(tracks!, edge + (isHorizontal ? placeY : placeX));
-    if (track === null) sink.addBox(x0 + x, y0 + y, x1 + x, y1 + y, isFill);
-    else if (isHorizontal) sink.addWire(track, x0 + x, x1 + x, isFill);
-    else sink.addWire(track, y0 + y, y1 + y, isFill);
+    if (edge === null) sink.addBox(x0 + x, y0 + y, x1 + x, y1 + y, isFill);
+    else if (isHorizontal) sink.addWire(edge + y, x0 + x, x1 + x, isFill);
+    else sink.addWire(edge + x, y0 + y, y1 + y, isFill);
   }
 }
 
@@ -451,17 +457,6 @@ function continueRow(row: Row, box: Box, { direction }: Tracks): boolean {
 function edgeAcross({ direction, width }: Tracks, box: Box): number | null {
   const axis = direction === "horizontal" ? 1 : 0;
   return box[axis + 2] - box[axis] === width ? box[axis] : null;
-}
-
-/** The number of the track where wires have this lower edge, or null if there is none. */
-function trackAt({ period, offsets, width }: Tracks, edge: number): number | null {
-  const center = edge + width / 2;
-  const repeat = Math.floor(center / period);
-  const offset = center - repeat * period;
-  for (let i = 0; i < offsets.length; i++) {
-    if (offsets[i] === offset) return repeat * offsets.length + i;
-  }
-  return null;
 }
 
 /** Lengths in a tech file are in nm, and those in a design in grid units. */

@@ -15,7 +15,7 @@ import {
   joinStats,
   NumberList,
   unionOf,
-  type ShapeBatch,
+  type PackedBatch,
   type ShapeStats,
   type LooseLayer,
 } from "./loose-layers";
@@ -85,7 +85,7 @@ interface Point {
   y: number;
 }
 
-type Batches = Map<number, ShapeBatch[]>;
+type Batches = Map<number, PackedBatch[]>;
 
 /**
  * Turns a placed and routed design into a layout. Standard cells are recognized by their
@@ -101,7 +101,7 @@ export function readDesign(
   const packAll = (jobs: LayerJob[]) => {
     const batches: Batches = new Map();
     const layers = jobs.map((job) => {
-      const own: ShapeBatch[] = [];
+      const own: PackedBatch[] = [];
       batches.set(job.layer, own);
       const split = splitLayer(job);
       const packed = (split?.parts ?? [undefined]).map((part) => {
@@ -109,7 +109,7 @@ export function readDesign(
         for (;;) {
           const { done, value } = packer.next();
           if (done) return value;
-          own.push(value.batch);
+          own.push(value);
         }
       });
       return joinParts(packed, split?.slantedCount);
@@ -246,7 +246,7 @@ export function sortDesign(gds: GdsFile, tech: Tech, onSorted: OnShare = () => {
       if (!packed) continue;
       const { binBits } = packed.grid;
       // The tracks of the design are in other places than those of the macro.
-      grid ??= gridOf({ library, layer, origin, binBits, cells: null, drawings: [] });
+      grid ??= gridOf({ library, layer, origin, binBits, cells: null });
       parts.push({ ...packed, stats: statsOfCopies(packed.stats, copies) });
       slantedCount += packed.slantedCount * (copies.length / COPY_NUMBERS);
     }

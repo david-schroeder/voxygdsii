@@ -22,8 +22,10 @@ import {
   type Extent,
   type LayerGrid,
   type Repeat,
+  type PackedBatch,
   type ShapeBatch,
   type ShapeSink,
+  type TrackOrigins,
 } from "./loose-layers";
 
 const vertical: Tracks = { direction: "vertical", width: 4, period: 20, offsets: [2, 13] };
@@ -39,10 +41,21 @@ interface Options {
   extent?: Extent;
   mostShapes?: number;
   mostHeld?: number;
+  origins?: TrackOrigins;
 }
 
+/** The lower edge of the wires on a track, if the first one begins at 0. */
+const edgeOf = (track: number) => centerOf(vertical, track) - vertical.width / 2;
+
 function pack(tracks: Tracks | null, add: (sink: ShapeSink) => void, options: Options = {}) {
-  const { origin = { x: 0, y: 0 }, repeat = null, extent = AROUND, mostShapes, mostHeld } = options;
+  const {
+    origin = { x: 0, y: 0 },
+    repeat = null,
+    extent = AROUND,
+    mostShapes,
+    mostHeld,
+    origins,
+  } = options;
   const grid: LayerGrid = {
     ...{ layer: 0, binBits: 9 },
     tracks: tracks && tileTracks(tracks, origin, repeat),
@@ -50,12 +63,12 @@ function pack(tracks: Tracks | null, add: (sink: ShapeSink) => void, options: Op
   const area = tilesIn(extent);
   let parts: (number[] | undefined)[] = [undefined];
   if (mostHeld) {
-    const estimate = new TileEstimate(grid, area);
+    const estimate = new TileEstimate(grid, area, origins);
     add(estimate);
     parts = estimate.planParts(mostHeld);
   }
   const packed = parts.map((tiles) => {
-    const packer = new LayerPacker(grid, area, tiles);
+    const packer = new LayerPacker(grid, area, tiles, origins);
     add(packer);
     return { stats: packer.stats, batches: [...packer.batches(mostShapes)] };
   });
@@ -67,7 +80,7 @@ function pack(tracks: Tracks | null, add: (sink: ShapeSink) => void, options: Op
 }
 
 /** The wires of a batch with their tile, track and start in it, length, and what they are. */
-function wiresOf({ grid }: { grid: LayerGrid }, { tiles, wires }: ShapeBatch) {
+function wiresOf({ grid, batch: { tiles, wires } }: PackedBatch) {
   return Array.from({ length: wires!.length / 2 }, (_, i) => {
     const { track, start, length, isFill, isRun } = unpackWire(wires![i * 2], wires![i * 2 + 1]);
     const { perTile } = grid.tracks!;
@@ -84,11 +97,11 @@ function wiresOf({ grid }: { grid: LayerGrid }, { tiles, wires }: ShapeBatch) {
 }
 
 /** All shapes, with runs taken apart, as rectangles with a 1 at the end if they are fill. */
-function shapesOf(packed: { grid: LayerGrid; batches: ShapeBatch[] }): number[][] {
-  const { grid, batches } = packed;
+function shapesOf({ batches }: { batches: PackedBatch[] }): number[][] {
   const all: number[][] = [];
-  for (const batch of batches) {
-    for (const { tile, track, start, length, kinds } of batch.wires ? wiresOf(packed, batch) : []) {
+  for (const packed of batches) {
+    const { grid, batch } = packed;
+    for (const { tile, track, start, length, kinds } of batch.wires ? wiresOf(packed) : []) {
       const { tracks, origin, repeat } = grid.tracks!;
       const isHorizontal = tracks.direction === "horizontal";
       const [along, across] = isHorizontal ? tile : tile.toReversed();
@@ -161,15 +174,15 @@ describe("wires", () => {
     const packed = pack(
       vertical,
       (sink) => {
-        sink.addWire(5, -30, 70, false);
-        sink.addWire(8, 100, 101, true);
+        sink.addWire(36, -30, 70, false);
+        sink.addWire(65, 100, 101, true);
       },
       { origin: { x: 15, y: -5 } },
     );
     expect(packed.batches).toHaveLength(1);
     // The first tile has the period that starts at -35, too, and track 5 is in the one at 25.
     expect(firstPeriodOf(packed.grid.tracks!, 0)).toBe(-1);
-    expect(wiresOf(packed, packed.batches[0])).toEqual([
+    expect(wiresOf(packed.batches[0])).toEqual([
       { tile: [0, -1], track: 7, start: TILE_SIZE - 30, length: 30, kinds: [] },
       { tile: [0, 0], track: 7, start: 0, length: 70, kinds: [] },
       { tile: [0, 0], track: 10, start: 100, length: 1, kinds: ["fill"] },
@@ -181,11 +194,10 @@ describe("wires", () => {
   test.each([vertical, horizontal])(
     "are in both tiles if they are on the edge ($direction)",
     (tracks) => {
-      // Track 0 reaches from -2 to 2.
-      const packed = pack(tracks, (sink) => sink.addWire(0, 10, 20, false), {
+      const packed = pack(tracks, (sink) => sink.addWire(-2, 10, 20, false), {
         origin: { x: 2, y: 2 },
       });
-      const wires = wiresOf(packed, packed.batches[0]);
+      const wires = wiresOf(packed.batches[0]);
       const tiles = [
         [-1, 0],
         [0, 0],
@@ -198,21 +210,74 @@ describe("wires", () => {
   );
 });
 
+describe("tracks that begin at different places", () => {
+  // The tiles around the first one, row by row.
+  const ofTile = Uint8Array.of(0, 0, 0, 0, 1, 0, 0, 0, 0);
+  const origins = { list: [0, 5], ofTile };
+
+  test.each([vertical, horizontal])(
+    "let a wire be on a track only in some tiles ($direction)",
+    (tracks) => {
+      const [start, end] = [-50, TILE_SIZE + 30];
+      const packed = pack(
+        tracks,
+        (sink) => {
+          // On a track in the first tile, and in those around it.
+          sink.addWire(edgeOf(6) + 5, start, end, false);
+          sink.addWire(edgeOf(6), start, end, true);
+        },
+        { origins },
+      );
+      const boxAt = (low: number, fill: number) =>
+        tracks === vertical ? [low, start, low + 4, end, fill] : [start, low, end, low + 4, fill];
+      expectToFill(shapesOf(packed), [boxAt(edgeOf(6) + 5, 0), boxAt(edgeOf(6), 1)]);
+      // Tiles are only together if tracks begin at the same place in them.
+      expect(packed.batches.map(({ grid }) => grid.tracks!.origin)).toEqual([0, 5]);
+      expect(packed.batches.map((own) => wiresOf(own).map(({ kinds }) => kinds))).toEqual([
+        [["fill"], ["fill"]],
+        [[]],
+      ]);
+      // Each still counts as one shape.
+      expect(packed.layer).toMatchObject({ count: 2 });
+    },
+  );
+
+  test("take runs apart where they are off the tracks", () => {
+    const start = -repeat.step * 3;
+    const packed = pack(vertical, (sink) => sink.addRun(edgeOf(2), start, 6, repeat), {
+      ...{ repeat, origins },
+    });
+    const all = Array.from({ length: 6 }, (_, i) => {
+      const from = start + i * repeat.step;
+      return [edgeOf(2), from, edgeOf(2) + 4, from + repeat.length, 0];
+    });
+    expect(shapesOf(packed).map(String).sort()).toEqual(all.map(String).sort());
+    const counts = packed.batches.map(({ batch }) => [
+      (batch.wires?.length ?? 0) / 2,
+      (batch.boxes?.pieces.length ?? 0) / 2,
+    ]);
+    expect(counts).toEqual([
+      [1, 0],
+      [0, 3],
+    ]);
+  });
+});
+
 describe("runs", () => {
   test("hold shapes that repeat in the most common way", () => {
     const packed = pack(
       vertical,
       (sink) => {
-        sink.addRun(0, 100, 50, repeat);
-        sink.addRun(1, 100, 2, { length: 6, step: 15 });
-        sink.addWire(1, 20, 40, false);
-        sink.addWire(1, 50, 56, true);
+        sink.addRun(edgeOf(0), 100, 50, repeat);
+        sink.addRun(edgeOf(1), 100, 2, { length: 6, step: 15 });
+        sink.addWire(edgeOf(1), 20, 40, false);
+        sink.addWire(edgeOf(1), 50, 56, true);
       },
       { repeat },
     );
-    const [batch] = packed.batches;
+    const [{ grid, batch }] = packed.batches;
     const listOf = (batch: ShapeBatch) =>
-      wiresOf(packed, batch).map(({ track, start, length, kinds }) => [
+      wiresOf({ grid, batch }).map(({ track, start, length, kinds }) => [
         ...[track, start, length],
         ...kinds,
       ]);
@@ -249,7 +314,7 @@ describe("runs", () => {
     const packed = pack(vertical, (sink) => sink.addRun(0, start, 5, repeat), { repeat });
     // The third shape reaches from 3 before the edge to 3 behind it.
     expect(
-      wiresOf(packed, packed.batches[0]).map(({ tile, start, length, kinds }) => [
+      wiresOf(packed.batches[0]).map(({ tile, start, length, kinds }) => [
         ...[tile[1], start, length],
         ...kinds,
       ]),
@@ -340,15 +405,18 @@ describe("batches", () => {
 
   test.each([vertical, horizontal])("have all shapes together ($direction)", (tracks) => {
     const origin = { x: 7, y: 9 };
+    const lowOf = (track: number) => edgeOf(track) - (tracks === vertical ? origin.x : origin.y);
     const addWires = (sink: ShapeSink) => {
       sink.addHidden(-TILE_SIZE, TILE_SIZE);
-      for (const { track, start, end, isFill } of wires) sink.addWire(track, start, end, isFill);
+      for (const { track, start, end, isFill } of wires) {
+        sink.addWire(lowOf(track), start, end, isFill);
+      }
     };
     const addBoxes = (sink: ShapeSink) => {
       for (const [x0, y0, x1, y1, fill] of boxes) sink.addBox(x0, y0, x1, y1, fill === 1);
     };
     const expected = wires.map(({ track, start, end, isFill }) => {
-      const low = centerOf(tracks, track) - 2 - (tracks === vertical ? origin.x : origin.y);
+      const low = lowOf(track);
       const box = tracks === vertical ? [low, start, low + 4, end] : [start, low, end, low + 4];
       return [...box, isFill ? 1 : 0];
     });
@@ -369,7 +437,7 @@ describe("batches", () => {
       expect(cut.layer).toEqual(whole.layer);
       expect(cut.hiddenCount).toBe(add === addWires ? 1 : 0);
       // No tile is in two of them.
-      const tiles = cut.batches.flatMap(({ tiles }) =>
+      const tiles = cut.batches.flatMap(({ batch: { tiles } }) =>
         Array.from({ length: tiles.length / 2 }, (_, i) => `${tiles[i * 2]}/${tiles[i * 2 + 1]}`),
       );
       expect(new Set(tiles).size).toBe(tiles.length);
@@ -382,8 +450,8 @@ test("walls count what faces each way, compared to the area from above", () => {
     pack(tracks, add, options).layer.walls;
   // Vertical wires that are 4 wide: 160 long in total, with 2 ends.
   const wires = wallsOf(vertical, (sink) => {
-    sink.addWire(0, 0, 100, false);
-    sink.addWire(1, 0, 60, true);
+    sink.addWire(edgeOf(0), 0, 100, false);
+    sink.addWire(edgeOf(1), 0, 60, true);
   });
   expect(wires).toEqual([160 / 640, 8 / 640]);
   // A run counts as its shapes, not as one long wire.

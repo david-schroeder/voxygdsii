@@ -44,13 +44,14 @@ describe("TileCache", () => {
     marks: Uint32Array.of(100 + tile),
     starts: starts.subarray(tile, tile + 2),
     wires: wires.subarray(starts[tile] * 2, starts[tile + 1] * 2),
+    origin: -7,
   });
   const boxes = {
     marks: Uint32Array.of(200),
     starts: Uint32Array.of(5, 6),
     pieces: Uint32Array.of(31, 32),
   };
-  const tracks = { origin: -7, repeat: { length: 2, step: 5 } };
+  const tracks = { repeat: { length: 2, step: 5 } };
   const stored = {
     layout: {
       loose: [

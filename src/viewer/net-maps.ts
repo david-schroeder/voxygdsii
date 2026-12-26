@@ -6,6 +6,7 @@ import type { StoredLayout, StoredTiles } from "./stored-layout";
 
 /** What a net has on a layer in some tiles, sorted like the shapes of the layer. */
 interface PickedShapes {
+  grid: LayerGrid;
   /** The place of each tile. */
   tiles: Int32Array<ArrayBuffer>;
   wires: PickedList | null;
@@ -46,23 +47,24 @@ export async function drawNetMaps(
     let isEmpty = true;
     const own = pickNet(grid, tiles, loose[place].tiles, masks[0]);
     for (const [index, { macro, mask }] of variants.entries()) {
-      // Every macro has its own origin of tracks.
       const inMacro = layout.macros[macro].layers.find(({ layer }) => layer === grid.layer);
       if (!inMacro) continue;
-      const picked = pickNet(inMacro, macros[macro].tiles, macros[macro].layers[place], mask);
-      if (!picked) continue;
-      isEmpty = false;
-      stamps!.add(index, inMacro, picked.tiles, upload(device, picked));
+      for (const picked of pickNet(
+        ...([inMacro, macros[macro].tiles, macros[macro].layers[place], mask] as const),
+      )) {
+        isEmpty = false;
+        stamps!.add(index, picked.grid, picked.tiles, upload(device, picked));
+      }
     }
-    if (isEmpty && !own) {
+    if (isEmpty && own.length === 0) {
       drawn.set(place, null);
       continue;
     }
     const map = mapper.start(plan);
-    if (own) {
-      const batch = upload(device, own);
-      mapper.draw(map, plan, grid, batch);
-      stamps?.drawOver(map, grid, own.tiles, batch);
+    for (const picked of own) {
+      const batch = upload(device, picked);
+      mapper.draw(map, plan, picked.grid, batch);
+      stamps?.drawOver(map, picked.grid, picked.tiles, batch);
       batch.free();
     }
     stamps?.drawRest(map, grid.layer);
@@ -91,14 +93,17 @@ function variantsOf(macros: Macro[], masks: Uint8Array): Variant[] {
   return variants;
 }
 
-/** Picks the shapes of a net. `mask` has a bit for each number that stands for it. */
+/**
+ * Picks the shapes of a net. `mask` has a bit for each number that stands for it. Tiles where tracks begin at
+ * different places are apart from each other.
+ */
 export function pickNet(
   grid: LayerGrid,
   { x, y, columns }: TileArea,
   tiles: StoredTiles,
   mask: number,
-): PickedShapes | null {
-  if (mask === 0) return null;
+): PickedShapes[] {
+  if (mask === 0) return [];
   const isPicked = (second: number) => ((mask >> ((second >>> NET_SHIFT) & MOST_NETS)) & 1) !== 0;
   const countIn = (shapes: Uint32Array | undefined) => {
     let count = 0;
@@ -112,7 +117,8 @@ export function pickNet(
       pieceCount: countIn(boxes?.pieces),
     }))
     .filter(({ wireCount, pieceCount }) => wireCount + pieceCount > 0);
-  if (found.length === 0) return null;
+  const { tracks } = grid;
+  const byOrigin = Map.groupBy(found, ({ wires }) => wires?.origin ?? tracks?.origin ?? 0);
 
   type Lists = { starts: Uint32Array; shapes: Uint32Array } | null;
   const pick = (lists: Lists[], count: number, perTile: number): PickedList | null => {
@@ -138,21 +144,22 @@ export function pickNet(
     return { starts, shapes };
   };
   const sum = (counts: number[]) => counts.reduce((sum, count) => sum + count, 0);
-  return {
+  return [...byOrigin].map(([origin, own]) => ({
+    grid: { ...grid, tracks: tracks && { ...tracks, origin } },
     tiles: Int32Array.from(
-      found.flatMap(({ tile }) => [x + (tile % columns), y + Math.floor(tile / columns)]),
+      own.flatMap(({ tile }) => [x + (tile % columns), y + Math.floor(tile / columns)]),
     ),
     wires: pick(
-      found.map(({ wires }) => wires && { starts: wires.starts, shapes: wires.wires }),
-      sum(found.map(({ wireCount }) => wireCount)),
-      grid.tracks?.perTile ?? 0,
+      own.map(({ wires }) => wires && { starts: wires.starts, shapes: wires.wires }),
+      sum(own.map(({ wireCount }) => wireCount)),
+      tracks?.perTile ?? 0,
     ),
     boxes: pick(
-      found.map(({ boxes }) => boxes && { starts: boxes.starts, shapes: boxes.pieces }),
-      sum(found.map(({ pieceCount }) => pieceCount)),
+      own.map(({ boxes }) => boxes && { starts: boxes.starts, shapes: boxes.pieces }),
+      sum(own.map(({ pieceCount }) => pieceCount)),
       binsPerTile(grid).bins,
     ),
-  };
+  }));
 }
 
 /** Copies shapes to the GPU, in the form that the mapper needs. */

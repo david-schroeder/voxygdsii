@@ -396,7 +396,8 @@ class NetGraph {
       if (boxes) islands.mark(boxes.pieces, numbers);
       const mixed = wires ? islands.mark(wires.wires, numbers) : [];
       if (mixed.length > 0) {
-        tiles.set(tile, { wires: splitRuns(wires!, mixed, islands.patternOf(layer)!), boxes });
+        const split = splitRuns(wires!, mixed, islands.patternOf(layer)!);
+        tiles.set(tile, { wires: { ...split, origin: wires!.origin }, boxes });
       }
       yield;
     }

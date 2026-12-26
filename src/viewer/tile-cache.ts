@@ -381,9 +381,8 @@ class TileSource {
     let size = layers.length * TILE_HEADER;
     for (const { tiles } of layers) {
       const { wires, boxes } = tiles.get(tile - first) ?? {};
-      for (const list of [...Object.values(wires ?? {}), ...Object.values(boxes ?? {})]) {
-        size += list.length;
-      }
+      if (wires) size += wires.marks.length + wires.starts.length + wires.wires.length;
+      if (boxes) size += boxes.marks.length + boxes.starts.length + boxes.pieces.length;
     }
     return size;
   }
@@ -411,8 +410,8 @@ class TileSource {
       if (wires) {
         const [starts, shapes] = [wires.starts, wires.wires].map(add);
         numbers.set([starts, shapes - wires.starts[0] * 2], header + 1);
-        const { origin, repeat } = tracks!;
-        numbers.set([origin, repeat?.length ?? 0, repeat?.step ?? 0], header + 5);
+        const { repeat } = tracks!;
+        numbers.set([wires.origin, repeat?.length ?? 0, repeat?.step ?? 0], header + 5);
       }
       if (boxes) {
         const [starts, shapes] = [boxes.starts, boxes.pieces].map(add);

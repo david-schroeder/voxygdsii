@@ -7,6 +7,7 @@ import {
   tilesIn,
   unpackWire,
   type LayerGrid,
+  type PackedBatch,
   type ShapeBatch,
   type TileArea,
 } from "./loose-layers";
@@ -36,15 +37,16 @@ export function storeForTest({
   return {
     ...{ layout, tiles, ...sortCells(layout), maps: null, sortTime: 0 },
     loose: layout.loose.map((grid) => ({
-      tiles: sortTiles(grid, batches.get(grid.layer) ?? [], tiles),
+      tiles: sortTiles(batches.get(grid.layer) ?? [], tiles),
       map: undefined as never,
     })),
     macros: layout.macros.map(({ extent, layers }, macro) => {
       const area = tilesIn(extent);
-      const own = layout.loose.map(({ layer }) => {
-        const grid = layers.find((grid) => grid.layer === layer);
-        return grid ? sortTiles(grid, inMacros[macro].get(layer) ?? [], area) : new Map();
-      });
+      const own = layout.loose.map(({ layer }) =>
+        layers.some((grid) => grid.layer === layer)
+          ? sortTiles(inMacros[macro].get(layer) ?? [], area)
+          : new Map(),
+      );
       return { tiles: area, layers: own };
     }),
   };
@@ -74,9 +76,10 @@ export function copyCell(from: GdsFile, name: string, to: GdsFile): void {
   to.cells.set(name, { ...cell, names });
 }
 
-function sortTiles(grid: LayerGrid, batches: ShapeBatch[], area: TileArea): StoredTiles {
+function sortTiles(batches: PackedBatch[], area: TileArea): StoredTiles {
   const stored: StoredTiles = new Map();
-  for (const { tiles, wires, boxes } of batches) {
+  for (const { grid, batch } of batches) {
+    const { tiles, wires, boxes } = batch;
     for (let tile = 0; tile < tiles.length / 2; tile++) {
       const at = (tiles[tile * 2 + 1] - area.y) * area.columns + tiles[tile * 2] - area.x;
       stored.set(at, {
@@ -112,7 +115,8 @@ function sortWires({ tracks }: LayerGrid, packed: Uint32Array, tile: number) {
     starts.push(numbers.length / 2);
   }
   const lists = { marks: new Uint32Array(), starts: Uint32Array.from(starts) };
-  return numbers.length > 0 ? { ...lists, wires: Uint32Array.from(numbers) } : null;
+  if (numbers.length === 0) return null;
+  return { ...lists, wires: Uint32Array.from(numbers), origin: tracks!.origin };
 }
 
 function sortBoxes(

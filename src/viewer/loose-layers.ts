@@ -28,7 +28,10 @@ export interface LayerGrid {
 export interface TileTracks {
   /** In grid units, unlike in tech files. */
   tracks: Tracks;
-  /** Where the period of track 0 begins, from the corner of the first site. */
+  /**
+   * Where the period of track 0 begins, from the corner of the first site. This is for the tiles of a batch.
+   * Others can have another one, see `TrackOrigins`.
+   */
   origin: number;
   /** Every tile has this many tracks. The first and last few can be outside of it. */
   perTile: number;
@@ -79,6 +82,12 @@ export interface TileArea {
   rows: number;
 }
 
+/** Some of a layer's shapes, and how its tiles are arranged. */
+export interface PackedBatch {
+  grid: LayerGrid;
+  batch: ShapeBatch;
+}
+
 /** What a layer has in some tiles. The GPU sorts it, so it can have any order. */
 export interface ShapeBatch {
   /** Where the tiles are, as x and y of each. */
@@ -116,8 +125,6 @@ const FIRST_TRACK_BIT = FIRST_START_BIT + START_BITS;
 const TRACK_BITS = 64 - FIRST_TRACK_BIT;
 const FILL = 1;
 const RUN = 2;
-/** Marks tracks that lie on the edge between two tiles. */
-const IN_BOTH = 1 << 31;
 
 /** Shapes per bin follow from how wide bins are, compared to the narrowest wires. */
 const WIRES_PER_BIN = 16;
@@ -189,7 +196,10 @@ export function tileTracks(
 }
 
 /** The first period that a tile has, given how many tiles there are before it across the tracks. */
-export function firstPeriodOf({ tracks, origin }: TileTracks, tile: number): number {
+export function firstPeriodOf(
+  { tracks, origin }: Pick<TileTracks, "tracks" | "origin">,
+  tile: number,
+): number {
   // The last tracks of the period before the tile can reach into it.
   return Math.floor((tile * TILE_SIZE - origin) / tracks.period) - 1;
 }
@@ -198,6 +208,63 @@ export function firstPeriodOf({ tracks, origin }: TileTracks, tile: number): num
 export function centerOf({ offsets, period }: Tracks, track: number): number {
   const repeat = Math.floor(track / offsets.length);
   return repeat * period + offsets[track - repeat * offsets.length];
+}
+
+/**
+ * Where the tracks of a layer begin. Rows of a block can be in several groups that aren't in line, and then
+ * neither are the wires above them. So each tile has the tracks that most of its wires are on.
+ */
+export interface TrackOrigins {
+  /** As `TileTracks.origin`. There is at least one. */
+  list: number[];
+  /** Which of them each tile has. Tiles count row by row within the area. Null if all have the first one. */
+  ofTile: Uint8Array | null;
+}
+
+/** Finds the tracks that wires are on. */
+export class TrackFinder {
+  /** By origin, the first period of every column or row of tiles. */
+  private readonly firstPeriods: Int32Array[];
+  private readonly first: number;
+
+  constructor(
+    private readonly tracks: Tracks,
+    private readonly origins: TrackOrigins,
+    area: TileArea,
+  ) {
+    const isHorizontal = tracks.direction === "horizontal";
+    const count = isHorizontal ? area.rows : area.columns;
+    this.first = isHorizontal ? area.y : area.x;
+    this.firstPeriods = origins.list.map((origin) =>
+      Int32Array.from({ length: count }, (_, i) =>
+        firstPeriodOf({ tracks, origin }, this.first + i),
+      ),
+    );
+  }
+
+  /** Where tracks begin in a tile. */
+  originOf(tile: number): number {
+    const { list, ofTile } = this.origins;
+    return list[ofTile ? ofTile[tile] : 0];
+  }
+
+  /**
+   * The number that a track has in a tile, given the lower edge of its wires. Null if there is no track.
+   * `across` is the column or row of the tile, across the tracks.
+   */
+  trackIn(tile: number, across: number, edge: number): number | null {
+    const { list, ofTile } = this.origins;
+    const index = ofTile ? ofTile[tile] : 0;
+    const { period, offsets, width } = this.tracks;
+    const center = edge + width / 2 - list[index];
+    const repeat = Math.floor(center / period);
+    const offset = center - repeat * period;
+    for (let i = 0; i < offsets.length; i++) {
+      if (offsets[i] !== offset) continue;
+      return (repeat - this.firstPeriods[index][across - this.first]) * offsets.length + i;
+    }
+    return null;
+  }
 }
 
 /** The tiles that an extent reaches into. */
@@ -211,50 +278,41 @@ export function tilesIn([x0, y0, x1, y1]: Extent): TileArea {
 
 /** Takes shapes in any order. Positions count from the corner of the first site. */
 export interface ShapeSink {
-  addWire(track: number, start: number, end: number, isFill: boolean): void;
-  /** Adds a number of equal shapes that are one step apart. */
-  addRun(track: number, start: number, shapes: number, repeat: Repeat): void;
+  /** Adds a shape that is as wide as a wire, given its lower edge across the tracks. */
+  addWire(edge: number, start: number, end: number, isFill: boolean): void;
+  /** Adds a number of such shapes that are equal and one step apart. */
+  addRun(edge: number, start: number, shapes: number, repeat: Repeat): void;
   addBox(x0: number, y0: number, x1: number, y1: number, isFill: boolean): void;
   /** Counts a box that can't be seen, given its lower left corner. */
   addHidden(x0: number, y0: number): void;
 }
 
-/** Cuts shapes along the edges of tiles, and boxes along those of bins, too. */
+/**
+ * Cuts shapes along the edges of tiles, and boxes along those of bins, too. In tiles where a wire isn't on a
+ * track, it is a box.
+ */
 abstract class TileCutter implements ShapeSink {
   private readonly isHorizontal: boolean;
   private readonly repeat: Repeat | null;
-  /** The number of the first track in the tables below. */
-  private readonly firstTrack: number = 0;
-  /**
-   * By track: the first tile across the tracks that it reaches into, and its number there. The
-   * highest bit of the number is set if it reaches into the next tile, too.
-   */
-  private readonly tileOf: Int32Array = new Int32Array();
-  private readonly numberIn: Int32Array = new Int32Array();
+  private readonly finder: TrackFinder | null;
 
   constructor(
     protected readonly grid: LayerGrid,
     /** Has to have all shapes in it. */
     protected readonly area: TileArea,
+    origins: TrackOrigins | null = null,
   ) {
-    this.isHorizontal = grid.tracks?.tracks.direction === "horizontal";
-    this.repeat = grid.tracks?.repeat ?? null;
-    if (!grid.tracks) return;
-    const { tracks, origin, perTile } = grid.tracks;
-    const [first, count] = this.isHorizontal ? [area.y, area.rows] : [area.x, area.columns];
-    const { length } = tracks.offsets;
-    this.firstTrack = firstPeriodOf(grid.tracks, first) * length;
-    const end = firstPeriodOf(grid.tracks, first + count - 1) * length + perTile;
-    this.tileOf = new Int32Array(end - this.firstTrack);
-    this.numberIn = new Int32Array(end - this.firstTrack);
-    for (let i = 0; i < this.tileOf.length; i++) {
-      const track = this.firstTrack + i;
-      const low = origin + centerOf(tracks, track) - tracks.width / 2;
-      const tile = Math.floor(low / TILE_SIZE);
-      this.tileOf[i] = tile;
-      this.numberIn[i] = track - firstPeriodOf(grid.tracks, tile) * length;
-      if (low + tracks.width > (tile + 1) * TILE_SIZE) this.numberIn[i] |= IN_BOTH;
-    }
+    const { tracks } = grid;
+    this.isHorizontal = tracks?.tracks.direction === "horizontal";
+    this.repeat = tracks?.repeat ?? null;
+    this.finder =
+      tracks &&
+      new TrackFinder(tracks.tracks, origins ?? { list: [tracks.origin], ofTile: null }, area);
+  }
+
+  /** Where tracks begin in a tile. */
+  protected originOf(tile: number): number {
+    return this.finder?.originOf(tile) ?? 0;
   }
 
   abstract addHidden(x0: number, y0: number): void;
@@ -278,23 +336,39 @@ abstract class TileCutter implements ShapeSink {
     fill: number,
   ): void;
 
-  addWire(track: number, start: number, end: number, isFill: boolean): void {
-    // A single shape can become part of a run. Fill can't, to keep it apart from the rest.
-    if (!isFill && end - start === this.repeat?.length) this.cutRun(track, start, 1);
-    else this.cutWire(track, start, end, isFill ? FILL : 0);
-  }
+  /** Whether anybody needs the shapes in a tile. */
+  protected abstract isNeeded(tile: number): boolean;
 
-  addRun(track: number, start: number, shapes: number, { length, step }: Repeat): void {
-    const { repeat } = this;
-    if (length === repeat?.length && step === repeat.step) this.cutRun(track, start, shapes);
-    else {
-      for (let i = 0; i < shapes; i++) {
-        this.addWire(track, start + i * step, start + i * step + length, false);
-      }
+  addWire(edge: number, start: number, end: number, isFill: boolean): void {
+    const across = edge >> TILE_BITS;
+    const isInBoth = edge + this.grid.tracks!.tracks.width > (across + 1) * TILE_SIZE;
+    for (let i = 0; i < (isInBoth ? 2 : 1); i++) {
+      // A single shape can become part of a run. Fill can't, to keep it apart from the rest.
+      if (!isFill && end - start === this.repeat?.length) this.cutRun(across + i, edge, start, 1);
+      else this.cutWire(across + i, edge, start, end, isFill);
     }
   }
 
+  addRun(edge: number, start: number, shapes: number, { length, step }: Repeat): void {
+    const { repeat } = this;
+    if (length !== repeat?.length || step !== repeat.step) {
+      for (let i = 0; i < shapes; i++) {
+        this.addWire(edge, start + i * step, start + i * step + length, false);
+      }
+      return;
+    }
+    const across = edge >> TILE_BITS;
+    this.cutRun(across, edge, start, shapes);
+    const isInBoth = edge + this.grid.tracks!.tracks.width > (across + 1) * TILE_SIZE;
+    if (isInBoth) this.cutRun(across + 1, edge, start, shapes);
+  }
+
   addBox(x0: number, y0: number, x1: number, y1: number, isFill: boolean): void {
+    this.cutBox(x0, y0, x1, y1, isFill);
+  }
+
+  /** Cuts a box along bins. */
+  protected cutBox(x0: number, y0: number, x1: number, y1: number, isFill: boolean): void {
     const { area } = this;
     const { binBits } = this.grid;
     const size = 2 ** binBits;
@@ -314,32 +388,21 @@ abstract class TileCutter implements ShapeSink {
     }
   }
 
-  private cutWire(track: number, start: number, end: number, flags: number): void {
-    const i = track - this.firstTrack;
-    const tile = this.tileOf[i];
-    const local = this.numberIn[i];
-    this.cutAlong(tile, local & ~IN_BOTH, start, end, flags);
-    if (local < 0) this.cutAlong(tile + 1, this.numberInNext(tile, local), start, end, flags);
-  }
-
-  private cutAlong(across: number, track: number, start: number, end: number, flags: number): void {
+  /** Cuts a wire in one column or row of tiles along the tracks. */
+  private cutWire(across: number, edge: number, start: number, end: number, isFill: boolean): void {
     for (let along = start >> TILE_BITS; along * TILE_SIZE < end; along++) {
+      const tile = this.tileAt(along, across);
+      if (!this.isNeeded(tile)) continue;
       const from = Math.max(start - along * TILE_SIZE, 0);
       const to = Math.min(end - along * TILE_SIZE, TILE_SIZE);
-      this.putWire(this.tileAt(along, across), track, from, to - from, flags);
+      const track = this.finder!.trackIn(tile, across, edge);
+      if (track === null) this.cutOffTrack(along, across, edge, from, to, isFill);
+      else this.putWire(tile, track, from, to - from, isFill ? FILL : 0);
     }
   }
 
-  private cutRun(track: number, start: number, shapes: number): void {
-    const i = track - this.firstTrack;
-    const tile = this.tileOf[i];
-    const local = this.numberIn[i];
-    this.cutRunAlong(tile, local & ~IN_BOTH, start, shapes);
-    if (local < 0) this.cutRunAlong(tile + 1, this.numberInNext(tile, local), start, shapes);
-  }
-
   /** Cuts a run between its shapes. A shape on the edge of a tile is cut as a wire. */
-  private cutRunAlong(across: number, track: number, start: number, shapes: number): void {
+  private cutRun(across: number, edge: number, start: number, shapes: number): void {
     const { length, step } = this.repeat!;
     let next = 0;
     while (next < shapes) {
@@ -347,27 +410,46 @@ abstract class TileCutter implements ShapeSink {
       const along = from >> TILE_BITS;
       const left = (along + 1) * TILE_SIZE - from;
       const whole = Math.min(Math.floor((left - length) / step) + 1, shapes - next);
-      if (whole > 0) {
-        const reach = (whole - 1) * step + length;
-        this.putWire(this.tileAt(along, across), track, TILE_SIZE - left, reach, RUN);
-        next += whole;
-      } else {
-        this.cutAlong(across, track, from, from + length, 0);
+      if (whole <= 0) {
+        this.cutWire(across, edge, from, from + length, false);
         next++;
+        continue;
+      }
+      next += whole;
+      const tile = this.tileAt(along, across);
+      if (!this.isNeeded(tile)) continue;
+      const track = this.finder!.trackIn(tile, across, edge);
+      if (track !== null) {
+        const reach = (whole - 1) * step + length;
+        this.putWire(tile, track, TILE_SIZE - left, reach, RUN);
+        continue;
+      }
+      for (let i = 0; i < whole; i++) {
+        const own = TILE_SIZE - left + i * step;
+        this.cutOffTrack(along, across, edge, own, own + length, false);
       }
     }
   }
 
-  /** The number of a track in the tile after the first one that it reaches into. */
-  private numberInNext(tile: number, local: number): number {
-    const tracks = this.grid.tracks!;
-    const periods = firstPeriodOf(tracks, tile + 1) - firstPeriodOf(tracks, tile);
-    return (local & ~IN_BOTH) - periods * tracks.tracks.offsets.length;
+  /** Cuts what a wire has in a tile where there is no track for it, given from where to where it goes. */
+  private cutOffTrack(
+    along: number,
+    across: number,
+    edge: number,
+    from: number,
+    to: number,
+    isFill: boolean,
+  ): void {
+    const [start, end] = [along * TILE_SIZE + from, along * TILE_SIZE + to];
+    const low = Math.max(edge, across * TILE_SIZE);
+    const high = Math.min(edge + this.grid.tracks!.tracks.width, (across + 1) * TILE_SIZE);
+    if (this.isHorizontal) this.cutBox(start, low, end, high, isFill);
+    else this.cutBox(low, start, high, end, isFill);
   }
 
   /** The tile where a wire starts. If it is on the edge of two, it is the first one. */
-  protected tileOfWire(track: number, start: number): number {
-    return this.tileAt(start >> TILE_BITS, this.tileOf[track - this.firstTrack]);
+  protected tileOfWire(edge: number, start: number): number {
+    return this.tileAt(start >> TILE_BITS, edge >> TILE_BITS);
   }
 
   /** The tile that a point is in. */
@@ -505,12 +587,16 @@ class TileBuckets {
 export class TileEstimate extends TileCutter {
   private readonly counts: Uint32Array;
 
-  constructor(grid: LayerGrid, area: TileArea) {
-    super(grid, area);
+  constructor(grid: LayerGrid, area: TileArea, origins?: TrackOrigins | null) {
+    super(grid, area, origins);
     this.counts = new Uint32Array(area.columns * area.rows);
   }
 
   override addHidden(): void {}
+
+  protected override isNeeded(): boolean {
+    return true;
+  }
 
   protected override putWire(tile: number): void {
     this.counts[tile]++;
@@ -541,15 +627,15 @@ export class LayerPacker extends TileCutter {
   private readonly pieceCounts: Uint32Array;
   private count = 0;
   private hiddenCount = 0;
-  // The extent of the boxes, that of the wires along their tracks, and the first and last track.
+  // The extent of the boxes, and that of the wires along and across their tracks.
   private readonly boxExtent: Extent = [Infinity, Infinity, -Infinity, -Infinity];
   private along = [Infinity, -Infinity];
   private across = [Infinity, -Infinity];
   private readonly sums: ShapeStats["sums"] = [0, 0, 0];
 
   /** Tiles count row by row within the area. Packs all if there is no list. */
-  constructor(grid: LayerGrid, area: TileArea, tiles?: number[]) {
-    super(grid, area);
+  constructor(grid: LayerGrid, area: TileArea, tiles?: number[], origins?: TrackOrigins | null) {
+    super(grid, area, origins);
     const count = area.columns * area.rows;
     this.isWanted = new Uint8Array(count).fill(tiles ? 0 : 1);
     for (const tile of tiles ?? []) this.isWanted[tile] = 1;
@@ -561,12 +647,16 @@ export class LayerPacker extends TileCutter {
   // Shapes can reach into several parts, but only one of them has the tile where they start. The
   // statistics count them there.
 
-  override addWire(track: number, start: number, end: number, isFill: boolean): void {
-    if (this.isWanted[this.tileOfWire(track, start)] === 1) this.countWires(track, start, end, 1);
-    super.addWire(track, start, end, isFill);
+  protected override isNeeded(tile: number): boolean {
+    return this.isWanted[tile] === 1;
   }
 
-  override addRun(track: number, start: number, shapes: number, repeat: Repeat): void {
+  override addWire(edge: number, start: number, end: number, isFill: boolean): void {
+    if (this.isWanted[this.tileOfWire(edge, start)] === 1) this.countWires(edge, start, end, 1);
+    super.addWire(edge, start, end, isFill);
+  }
+
+  override addRun(edge: number, start: number, shapes: number, repeat: Repeat): void {
     const { length, step } = repeat;
     const ownRepeat = this.grid.tracks!.repeat;
     // Others are taken apart, and then count as single wires.
@@ -576,12 +666,12 @@ export class LayerPacker extends TileCutter {
       const from = start + next * step;
       const left = TILE_SIZE - (from & (TILE_SIZE - 1));
       const count = Math.min(Math.ceil(left / step), shapes - next);
-      if (this.isWanted[this.tileOfWire(track, from)] === 1) {
-        this.countWires(track, from, from + (count - 1) * step + length, count, length);
+      if (this.isWanted[this.tileOfWire(edge, from)] === 1) {
+        this.countWires(edge, from, from + (count - 1) * step + length, count, length);
       }
       next += count;
     }
-    super.addRun(track, start, shapes, repeat);
+    super.addRun(edge, start, shapes, repeat);
   }
 
   override addBox(x0: number, y0: number, x1: number, y1: number, isFill: boolean): void {
@@ -596,6 +686,11 @@ export class LayerPacker extends TileCutter {
       sums[1] += x1 - x0;
       sums[2] += y1 - y0;
     }
+    super.addBox(x0, y0, x1, y1, isFill);
+  }
+
+  /** Boxes are merged before they are cut. */
+  protected override cutBox(x0: number, y0: number, x1: number, y1: number, isFill: boolean): void {
     this.boxes[isFill ? 1 : 0].append([x0, y0, x1, y1]);
   }
 
@@ -628,9 +723,9 @@ export class LayerPacker extends TileCutter {
     this.held.putPiece(tile, column, row, corner, end, fill);
   }
 
-  /** Counts equal wires that lie between two places on a track. */
+  /** Counts equal wires that lie between two places. */
   private countWires(
-    track: number,
+    edge: number,
     start: number,
     end: number,
     count: number,
@@ -639,8 +734,8 @@ export class LayerPacker extends TileCutter {
     const { along, across, sums } = this;
     if (start < along[0]) along[0] = start;
     if (end > along[1]) along[1] = end;
-    if (track < across[0]) across[0] = track;
-    if (track > across[1]) across[1] = track;
+    if (edge < across[0]) across[0] = edge;
+    if (edge > across[1]) across[1] = edge;
     const { direction, width } = this.grid.tracks!.tracks;
     const isHorizontal = direction === "horizontal";
     this.count += count;
@@ -649,16 +744,22 @@ export class LayerPacker extends TileCutter {
     sums[2] += (isHorizontal ? width : length) * count;
   }
 
-  /** Hands out the shapes, in batches for the GPU. Boxes that overlap are merged. */
-  *batches(mostShapes: number = BATCH_SHAPES, onBoxes: OnShare = () => {}): Generator<ShapeBatch> {
+  /**
+   * Hands out the shapes, in batches for the GPU. Boxes that overlap are merged. In all tiles of a batch,
+   * tracks begin at the same place.
+   */
+  *batches(mostShapes: number = BATCH_SHAPES, onBoxes: OnShare = () => {}): Generator<PackedBatch> {
     this.placeBoxes(onBoxes);
     const { area, isWanted, wireCounts, pieceCounts, grid } = this;
     const sizeOf = (tile: number) => wireCounts[tile] + pieceCounts[tile];
     const used = nearbyTiles(area).filter((tile) => isWanted[tile] === 1 && sizeOf(tile) > 0);
     const mostTiles = Math.floor(2 ** TRACK_BITS / (grid.tracks?.perTile ?? 1));
-    for (const tiles of groupTiles(used, sizeOf, mostShapes, mostTiles)) {
-      const sum = (counts: Uint32Array) => tiles.reduce((sum, tile) => sum + counts[tile], 0);
-      yield this.held.take(tiles, sum(wireCounts), sum(pieceCounts));
+    for (const [origin, own] of Map.groupBy(used, (tile) => this.originOf(tile))) {
+      const inBatch = { ...grid, tracks: grid.tracks && { ...grid.tracks, origin } };
+      for (const tiles of groupTiles(own, sizeOf, mostShapes, mostTiles)) {
+        const sum = (counts: Uint32Array) => tiles.reduce((sum, tile) => sum + counts[tile], 0);
+        yield { grid: inBatch, batch: this.held.take(tiles, sum(wireCounts), sum(pieceCounts)) };
+      }
     }
   }
 
@@ -682,7 +783,7 @@ export class LayerPacker extends TileCutter {
       done += all.length;
       for (const chunk of merged.chunks()) {
         for (let i = 0; i < chunk.length; i += 4) {
-          super.addBox(chunk[i], chunk[i + 1], chunk[i + 2], chunk[i + 3], fill === 1);
+          super.cutBox(chunk[i], chunk[i + 1], chunk[i + 2], chunk[i + 3], fill === 1);
         }
       }
     }
@@ -697,9 +798,8 @@ export class LayerPacker extends TileCutter {
   private extent(): Extent {
     const { boxExtent, along, across } = this;
     if (along[0] > along[1]) return boxExtent;
-    const { tracks, origin } = this.grid.tracks!;
-    const [low, high] = across.map((track) => origin + centerOf(tracks, track));
-    const [first, last] = [low - tracks.width / 2, high + tracks.width / 2];
+    const { tracks } = this.grid.tracks!;
+    const [first, last] = [across[0], across[1] + tracks.width];
     const wires =
       tracks.direction === "horizontal"
         ? [along[0], first, along[1], last]
@@ -803,8 +903,8 @@ const REPEAT_SAMPLE = 0x4000;
  */
 export class RepeatFinder {
   private readonly counts = new Map<string, { repeat: Repeat; count: number }>();
-  /** Track, start and end of single wires. */
-  private readonly sample: [track: number, start: number, end: number][] = [];
+  /** The lower edge, start and end of single wires. */
+  private readonly sample: [edge: number, start: number, end: number][] = [];
   private wireCount = 0;
   private runCount = 0;
 
@@ -813,8 +913,8 @@ export class RepeatFinder {
     return this.sample.length >= REPEAT_SAMPLE;
   }
 
-  addWire(track: number, start: number, end: number): void {
-    this.sample.push([track, start, end]);
+  addWire(edge: number, start: number, end: number): void {
+    this.sample.push([edge, start, end]);
   }
 
   /** Counts all single wires, also those that aren't in the sample. */
@@ -839,10 +939,10 @@ export class RepeatFinder {
     const { sample, wireCount, runCount } = this;
     const sorted = sample.toSorted((a, b) => a[0] - b[0] || a[1] - b[1]);
     for (let i = 1; i < sorted.length; i++) {
-      const [track, start, end] = sorted[i - 1];
+      const [edge, start, end] = sorted[i - 1];
       const next = sorted[i];
       const repeat = { length: end - start, step: next[1] - start };
-      const isAlike = next[0] === track && next[2] - next[1] === repeat.length;
+      const isAlike = next[0] === edge && next[2] - next[1] === repeat.length;
       if (isAlike && repeat.step > repeat.length) this.add(repeat, wireCount / sample.length);
     }
     const [best] = [...this.counts.values()].sort((a, b) => b.count - a.count);

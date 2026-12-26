@@ -9,7 +9,7 @@ import { PDKS } from "@/pdk";
 import { clipJob } from "./clip-layer";
 import { readDesign, sortDesign, techOf } from "./design";
 import { unpackCell, type Layout } from "./layout";
-import { unpackWire, type ShapeBatch } from "./loose-layers";
+import { unpackWire, type PackedBatch } from "./loose-layers";
 import { COPY_NUMBERS } from "./macros";
 import type { LayerJob } from "./pack-layer";
 import { PlacedShapes } from "./placed-shapes";
@@ -20,8 +20,8 @@ const load = (url: string) => parseGds(gunzipSync(readFileSync(`public${url}`)))
 
 type Design = ReturnType<typeof readDesign>;
 
-const unpackAll = (batches: ShapeBatch[]) =>
-  batches.flatMap(({ wires }) =>
+const unpackAll = (batches: PackedBatch[]) =>
+  batches.flatMap(({ batch: { wires } }) =>
     Array.from({ length: (wires?.length ?? 0) / 2 }, (_, i) =>
       unpackWire(wires![i * 2], wires![i * 2 + 1]),
     ),
@@ -33,7 +33,7 @@ function countsOf({ layout: { loose, library }, batches }: Design) {
       const own = batches.get(layer)!;
       const wires = unpackAll(own);
       const runs = wires.filter(({ isRun }) => isRun).length;
-      const pieces = own.reduce((sum, { boxes }) => sum + (boxes?.pieces.length ?? 0) / 2, 0);
+      const pieces = own.reduce((sum, { batch }) => sum + (batch.boxes?.pieces.length ?? 0) / 2, 0);
       const counts = { wires: wires.length - runs, runs, pieces };
       return [
         library.tech.layers[layer].name,
@@ -549,11 +549,11 @@ describe.skipIf(!existsSync(`public${designs[0].url}`))("gcd", () => {
         },
         "V3": {
           "pieces": 354,
-          "wires": 173,
+          "runs": 155,
         },
         "V4": {
           "pieces": 390,
-          "wires": 35,
+          "runs": 35,
         },
         "V5": {
           "pieces": 70,
