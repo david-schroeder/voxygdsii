@@ -1,3 +1,4 @@
+import { REPORT_PAUSE } from "./load-progress";
 import {
   buffersOf,
   packLayer,
@@ -11,6 +12,8 @@ import {
 export type LayerRequest = { kind: "pack"; job: LayerJob; part?: LayerPart } | { kind: "next" };
 
 export type LayerReply =
+  /** How much of the layer or part is done, from 0 to 1. Comes in between, and needs no answer. */
+  | { kind: "share"; share: number }
   | { kind: "batch"; batch: LayerBatch }
   | { kind: "done"; packed: PackedPart }
   | { kind: "error"; error: string };
@@ -21,7 +24,15 @@ self.onmessage = ({ data }: MessageEvent<LayerRequest>) => {
   const reply = (message: LayerReply, transfer: Transferable[] = []) =>
     self.postMessage(message, { transfer });
   try {
-    if (data.kind === "pack") packer = packLayer(data.job, data.part);
+    if (data.kind === "pack") {
+      let latest = performance.now();
+      packer = packLayer(data.job, data.part, (share) => {
+        const now = performance.now();
+        if (now - latest < REPORT_PAUSE) return;
+        latest = now;
+        reply({ kind: "share", share });
+      });
+    }
     const { done, value } = packer!.next();
     if (done) {
       // Frees the shapes.

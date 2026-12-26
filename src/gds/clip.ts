@@ -9,9 +9,15 @@ const STRIP = 2 ** STRIP_BITS;
 
 /**
  * Like `toRects`, for millions of rectangles: merges shapes, keeps only what is inside `keep` and
- * outside `cut`, and splits the result into rectangles that don't overlap.
+ * outside `cut`, and splits the result into rectangles that don't overlap. `onShare` learns how much is
+ * done, from 0 to 1.
  */
-export function clipRects(shapes: Rects, keep: Rects | null, cut: Rects | null): RecordList {
+export function clipRects(
+  shapes: Rects,
+  keep: Rects | null,
+  cut: Rects | null,
+  onShare: (share: number) => void = () => {},
+): RecordList {
   const clipped = new RecordList();
   if (shapes.length === 0) return clipped;
   let [left, right] = [Infinity, -Infinity];
@@ -34,6 +40,7 @@ export function clipRects(shapes: Rects, keep: Rects | null, cut: Rects | null):
       ownKeep && ownKeep.sweep(strip),
       ownCut && ownCut.sweep(strip),
     );
+    onShare((strip + 1) / count);
   }
   joiner.finish();
   return clipped;

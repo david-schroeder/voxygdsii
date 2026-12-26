@@ -45,12 +45,13 @@ export function SearchStatus({ viewport }: { viewport: Viewport }) {
 /** `share` is from 0 to 1, or null if it isn't known. */
 function Bar(props: { label: string; step: string | null; share: number | null }) {
   const { label, step, share } = props;
-  const percent = share === null ? null : Math.floor(share * 100);
+  // A percent of a large design can take many seconds, so this has to be finer.
+  const percent = share === null ? null : Math.floor(share * 1000) / 10;
   return (
     <>
       <p className={styles.step}>
         <span>{step}</span>
-        {percent !== null && <span>{percent}%</span>}
+        {percent !== null && <span>{percent.toFixed(1)}%</span>}
       </p>
       {/* Without a value, it only shows that something is going on. */}
       <progress aria-label={label} value={percent ?? undefined} max={100} />

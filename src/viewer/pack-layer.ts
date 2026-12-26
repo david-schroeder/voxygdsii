@@ -14,6 +14,7 @@ import {
   type Box,
   type Drawing,
 } from "./drawings";
+import type { OnShare } from "./load-progress";
 import {
   binBitsFor,
   extentOfTiles,
@@ -99,18 +100,33 @@ const WIDTH_SAMPLE = 10_000;
 const SAMPLED_SHAPES = 3e5;
 
 /**
+ * About how much of the time has passed after cutting a layer with others, after going through its
+ * shapes, and after merging boxes. The rest is for the batches.
+ */
+const PACK_ENDS = { cut: [0.9, 0.95, 0.98], whole: [0, 0.3, 0.95] };
+
+/**
  * Turns shapes into wires where they lie on the tracks of the layer, and into boxes elsewhere. This
  * holds all of them at once. For large layers, use `splitLayer` and `cutJob` first.
  */
-export function* packLayer(job: LayerJob, part?: LayerPart): Generator<LayerBatch, PackedPart> {
+export function* packLayer(
+  job: LayerJob,
+  part?: LayerPart,
+  onShare: OnShare = () => {},
+): Generator<LayerBatch, PackedPart> {
   const area = part?.area ?? tilesIn(extentOf(job));
-  const { job: clipped, slantedCount: slantedBefore } = clipJob(job);
+  const isCut = job.keepInside !== undefined || job.cutBy !== undefined;
+  const [cut, visit, boxes] = PACK_ENDS[isCut ? "cut" : "whole"];
+  const { job: clipped, slantedCount: slantedBefore } = clipJob(job, (share) =>
+    onShare(cut * share),
+  );
   const source = new LayerSource(clipped, part);
   const { grid } = source;
   const slantedCount = source.slantedCount + slantedBefore;
   const packer = new LayerPacker(grid, area, part?.tiles);
-  source.visit(packer);
-  for (const batch of packer.batches()) yield { grid, batch };
+  source.visit(packer, 1, (share) => onShare(cut + (visit - cut) * share));
+  const batches = packer.batches(undefined, (share) => onShare(visit + (boxes - visit) * share));
+  for (const batch of batches) yield { grid, batch };
   return { grid, stats: packer.stats, slantedCount };
 }
 
@@ -264,7 +280,10 @@ class LayerSource {
   }
 
   /** Hands out all shapes. With a step, it only hands out about one in so many. */
-  visit(sink: ShapeSink, step = 1): void {
+  visit(sink: ShapeSink, step = 1, onShare: OnShare = () => {}): void {
+    const total = countRects(this.drawings);
+    let done = 0;
+    let nextReport = 0;
     let skip = 0;
     // Copies of a block often follow each other in a regular order. Equal steps could miss some of
     // them all the time, so take random ones. They are the same every time.
@@ -284,7 +303,12 @@ class LayerSource {
             else this.addBox(sink, row.first, edge, drawing.isFill, x, y);
           }
           skip = next - chunk.length / 2;
+          done += (row.count * chunk.length) / 2;
         }
+        // There can be many millions of rows, and most of them have few shapes.
+        if (done < nextReport) return;
+        onShare(done / total);
+        nextReport = done + total / 100;
       });
     }
   }

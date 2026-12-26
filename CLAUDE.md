@@ -141,7 +141,8 @@ To launch the app and look at it, use the `run-viewer` skill.
 - **Layouts without macros have pipelines without them** (`HAS_MACROS`), so that they cost nothing.
 - **Copies that differ are stored flat.** Where a mask from outside, or from another macro, changes a
   copy, `ChangeFinder` finds it, and `takeChanged` makes it a part of the block that the mask is in. In
-  a macro, that happens once for all of its copies.
+  a macro, that happens once for all of its copies. Macros can be whole cores with many millions of
+  gates, so this only cuts the shapes near what reaches into a copy.
 - **Images are the same with and without macros.** To check that, compare a design with one where every
   copy has a cell with a name of its own. Rays that just touch an edge can differ, in a few pixels per
   million. So can the shapes that cells hide: a macro only drops those that all copies hide.

@@ -10,6 +10,7 @@ import {
   type Box,
   type Drawing,
 } from "./drawings";
+import type { OnShare } from "./load-progress";
 import { NumberList } from "./loose-layers";
 import type { ShapeMap } from "./masks";
 import type { LayerJob } from "./pack-layer";
@@ -26,7 +27,7 @@ export interface Mask {
  * without masks stay as they are. Also counts masks that are left out, because they have slanted
  * edges.
  */
-export function clipJob(job: LayerJob): { job: LayerJob; slantedCount: number } {
+export function clipJob(job: LayerJob, onShare?: OnShare): { job: LayerJob; slantedCount: number } {
   const { keepInside, cutBy } = job;
   if (!keepInside && !cutBy) return { job, slantedCount: 0 };
   const own = withoutOutlines(job.drawings);
@@ -37,7 +38,7 @@ export function clipJob(job: LayerJob): { job: LayerJob; slantedCount: number } 
     slantedCount += slanted;
     return flatten(drawings, mask.growX);
   });
-  const clipped = clipRects(flatten(own.drawings, 0), keep, cut);
+  const clipped = clipRects(flatten(own.drawings, 0), keep, cut, onShare);
   return {
     job: {
       ...job,

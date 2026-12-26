@@ -2,6 +2,8 @@ import { clipRects } from "@/gds/clip";
 import { RecordList } from "@/gds/record-list";
 import type { Tracks } from "@/pdk/tech";
 
+import type { OnShare } from "./load-progress";
+
 /**
  * Layers are cut into square tiles that are this many grid units wide, as a power of two. The
  * first one starts at the corner of the first site. Tiles are sorted on the GPU and then kept in
@@ -648,8 +650,8 @@ export class LayerPacker extends TileCutter {
   }
 
   /** Hands out the shapes, in batches for the GPU. Boxes that overlap are merged. */
-  *batches(mostShapes: number = BATCH_SHAPES): Generator<ShapeBatch> {
-    this.placeBoxes();
+  *batches(mostShapes: number = BATCH_SHAPES, onBoxes: OnShare = () => {}): Generator<ShapeBatch> {
+    this.placeBoxes(onBoxes);
     const { area, isWanted, wireCounts, pieceCounts, grid } = this;
     const sizeOf = (tile: number) => wireCounts[tile] + pieceCounts[tile];
     const used = nearbyTiles(area).filter((tile) => isWanted[tile] === 1 && sizeOf(tile) > 0);
@@ -664,7 +666,9 @@ export class LayerPacker extends TileCutter {
    * Splits what the boxes cover into some that don't overlap. Cells next to each other often draw the
    * same boxes. That saves memory and work for rays, and areas of boxes can simply be added up.
    */
-  private placeBoxes(): void {
+  private placeBoxes(onShare: OnShare): void {
+    const total = this.boxes.reduce((sum, { length }) => sum + length, 0);
+    let done = 0;
     for (const [fill, boxes] of this.boxes.entries()) {
       const all = new Int32Array(boxes.length);
       let next = 0;
@@ -673,7 +677,10 @@ export class LayerPacker extends TileCutter {
         next += chunk.length;
       }
       this.boxes[fill] = new RecordList();
-      for (const chunk of clipRects(all, null, null).chunks()) {
+      const report = (share: number) => onShare((done + all.length * share) / total);
+      const merged = clipRects(all, null, null, report);
+      done += all.length;
+      for (const chunk of merged.chunks()) {
         for (let i = 0; i < chunk.length; i += 4) {
           super.addBox(chunk[i], chunk[i + 1], chunk[i + 2], chunk[i + 3], fill === 1);
         }

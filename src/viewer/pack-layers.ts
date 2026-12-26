@@ -1,6 +1,7 @@
 import type { LayerReply, LayerRequest } from "./layer.worker";
 import type { Mask } from "./clip-layer";
 import type { Drawing } from "./drawings";
+import type { OnShare } from "./load-progress";
 import { HELD_SHAPES } from "./loose-layers";
 import {
   countShapes,
@@ -57,7 +58,13 @@ export async function packLayers(
   const total = jobs.reduce((sum, job) => sum + countShapes(job), 0);
   const totalCost = jobs.reduce((sum, job) => sum + costOf(job), 0);
   let doneCost = 0;
-  const report = (cost: number) => onPacked((doneCost += cost) / Math.max(totalCost, 1));
+  /** What the workers have done of their tasks. */
+  const started = new Map<LayerWorker, number>();
+  const report = (cost: number) => {
+    doneCost += cost;
+    const done = [...started.values()].reduce((sum, own) => sum + own, doneCost);
+    onPacked(done / Math.max(totalCost, 1));
+  };
   const layers: PackedLayer[] = [];
   if (total < MIN_SHAPES) {
     for (const [index, job] of jobs.entries()) {
@@ -91,7 +98,12 @@ export async function packLayers(
     const work = async (worker: LayerWorker, task: Task) => {
       const { index } = task;
       const parts = packed[index];
-      parts.push(await worker.pack(task));
+      const onShare = (share: number) => {
+        started.set(worker, task.cost * share);
+        report(0);
+      };
+      parts.push(await worker.pack(task, onShare));
+      started.delete(worker);
       report(task.cost);
       if (parts.length === partCounts[index]) {
         layers[index] = joinParts(parts, slantedCounts[index]);
@@ -220,12 +232,13 @@ class LayerWorker {
 
   constructor(private readonly take: TakeBatch) {}
 
-  pack({ index, prepare, part }: Task): Promise<PackedPart> {
+  pack({ index, prepare, part }: Task, onShare: OnShare): Promise<PackedPart> {
     const { worker, unsorted } = this;
     return new Promise((resolve, reject) => {
       const post = (request: LayerRequest, transfer: Transferable[] = []) =>
         worker.postMessage(request, transfer);
       const handle = async (reply: LayerReply) => {
+        if (reply.kind === "share") return onShare(reply.share);
         if (reply.kind === "error") throw new Error(reply.error);
         if (reply.kind === "done") return resolve(reply.packed);
         const sorted = this.take(index, reply.batch).then(() => void unsorted.delete(sorted));

@@ -40,9 +40,15 @@ function pack(job: LayerJob, mostHeld?: number) {
   const split = mostHeld ? splitLayer(job, mostHeld) : null;
   const batches: ShapeBatch[] = [];
   const packed = (split?.parts ?? [undefined]).map((part) => {
-    const packer = packLayer(split && part ? cutJob(split, part) : job, part);
+    const shares = [0];
+    const own = split && part ? cutJob(split, part) : job;
+    const packer = packLayer(own, part, (share) => shares.push(share));
     let next = packer.next();
     for (; !next.done; next = packer.next()) batches.push(next.value.batch);
+    // Whoever waits for it sees that it goes on, and never back.
+    expect(shares.length).toBeGreaterThan(1);
+    expect(shares).toEqual(shares.toSorted((a, b) => a - b));
+    expect(shares.at(-1)).toBeLessThanOrEqual(1);
     return next.value;
   });
   const { tracks, binBits } = packed[0].grid;
