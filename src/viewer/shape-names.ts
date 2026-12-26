@@ -166,10 +166,12 @@ export function nameBuffers({ cells, texts }: LayoutNames): ArrayBuffer[] {
 }
 
 /**
- * Finds the names of nets and instances. It goes through all of a cell's names, which takes some
- * milliseconds for millions of them. So they need no lists to search them.
+ * Finds the names of nets and instances. For a net, it goes through all of a cell's names, which takes some
+ * milliseconds for millions of them. Lists show many instances at once, so those have a table.
  */
 export class NameFinder {
+  /** Made when an instance in a cell is looked up. */
+  private readonly tables = new Map<NamedCell, PlaceTable>();
   /** The layer of each key in `LayoutNames.layers`, as an index into `Tech.layers`, or -1. */
   private readonly layers: number[];
 
@@ -250,15 +252,16 @@ export class NameFinder {
     if (index < 0) return null;
     for (const outer of this.names.cells) {
       const { cells, copies } = outer;
+      if (cells.length === 0) continue;
+      const table = this.tables.get(outer) ?? new PlaceTable(cells);
+      this.tables.set(outer, table);
       for (let at = 0; at < copies.length; at += COPY_NUMBERS) {
         const [originX, originY] = [copies[at], copies[at + 1]];
         const turned = unpackOrientation(copies[at + 2]);
         const [x, y] = turnBack(turned, place.x - originX, place.y - originY);
         const bits = packReference(index, orientationIn(turned, place));
-        for (let i = 0; i < cells.length; i += 4) {
-          if (cells[i + 1] !== x || cells[i + 2] !== y || cells[i] !== bits) continue;
-          return this.pathOf(outer, at, textAt(this.names.texts, cells[i + 3]));
-        }
+        const found = table.find(bits, x, y);
+        if (found >= 0) return this.pathOf(outer, at, textAt(this.names.texts, cells[found + 3]));
       }
     }
     return null;
@@ -269,6 +272,42 @@ export class NameFinder {
     const orientation = unpackOrientation(copies[at + 2]);
     const outer = this.pathAt(cell, { ...orientation, x: copies[at], y: copies[at + 1] });
     return [...(outer ?? []), name];
+  }
+}
+
+/** Finds instances by where they are. It takes 8 to 12 bytes for each. */
+class PlaceTable {
+  /** The first instance for each hash, and the next one with the same hash after each instance, or -1. */
+  private readonly first: Int32Array;
+  private readonly next: Int32Array;
+  private readonly shift: number;
+
+  /** Takes a list like `NamedCell.cells`. */
+  constructor(private readonly cells: Int32Array) {
+    const count = cells.length / 4;
+    this.shift = Math.min(Math.clz32(count), 31);
+    this.first = new Int32Array(2 ** (32 - this.shift)).fill(-1);
+    this.next = new Int32Array(count);
+    // From the end, so that the first ones in the file are found first.
+    for (let i = count - 1; i >= 0; i--) {
+      const hash = this.hashOf(cells[i * 4 + 1], cells[i * 4 + 2]);
+      this.next[i] = this.first[hash];
+      this.first[hash] = i;
+    }
+  }
+
+  /** Where an instance is in the list, or -1. */
+  find(reference: number, x: number, y: number): number {
+    const { cells, first, next } = this;
+    for (let i = first[this.hashOf(x, y)]; i >= 0; i = next[i]) {
+      const at = i * 4;
+      if (cells[at + 1] === x && cells[at + 2] === y && cells[at] === reference) return at;
+    }
+    return -1;
+  }
+
+  private hashOf(x: number, y: number): number {
+    return (Math.imul(x, 0x9e3779b1) + Math.imul(y, 0x85ebca6b)) >>> this.shift;
   }
 }
 

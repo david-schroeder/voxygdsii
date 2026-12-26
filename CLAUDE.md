@@ -362,3 +362,6 @@ To launch the app and look at it, use the `run-viewer` skill.
 ## TypeScript
 
 Stay on a version `eslint-config-next` supports. As of 16.5 that means below 6.1, so not 7.
+
+Don't end the body of a `for` loop with `return` after a `continue`. Turbopack takes the loop's step for
+unreachable then, and an import in there isn't defined in the browser. Types and unit tests don't notice.
