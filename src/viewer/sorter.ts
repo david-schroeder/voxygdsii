@@ -10,6 +10,7 @@ import {
   type ShapeBatch,
   type TileTracks,
 } from "./loose-layers";
+import { countRows } from "./rows";
 import { compileShaders } from "./shaders";
 import {
   BLOCK_SIZE,
@@ -104,13 +105,33 @@ export class Sorter {
   constructor(private readonly device: GPUDevice) {
     this.ready = compileSorter(device).then((shaders) => void (this.shaders = shaders));
   }
-  /** Sorts cells by row and site. Returns the start of every row, and the cells. */
+  /**
+   * Sorts cells by row and site, one group of rows after the other. Returns the start of every row, and the
+   * cells.
+   */
   async sortCells({
     cells,
-    rowCount,
-  }: Pick<Layout, "cells" | "rowCount">): Promise<{ starts: Uint32Array; placed: Uint32Array }> {
+    groups,
+  }: Pick<Layout, "cells" | "groups">): Promise<{ starts: Uint32Array; placed: Uint32Array }> {
+    if (cells.length === 0) return { starts: new Uint32Array(1), placed: new Uint32Array(1) };
+    const starts = new Uint32Array(countRows(groups) + 1);
+    const placed = new Uint32Array(cells.length / 2);
+    let first = 0;
+    for (const { firstRow, rowCount, cellCount } of groups) {
+      const own = cells.subarray(first * 2, (first + cellCount) * 2);
+      const sorted = await this.sortRows(own, rowCount);
+      placed.set(sorted.placed, first);
+      for (let row = 0; row <= rowCount; row++) starts[firstRow + row] = first + sorted.starts[row];
+      first += cellCount;
+    }
+    return { starts, placed };
+  }
+
+  private async sortRows(
+    cells: Layout["cells"],
+    rowCount: number,
+  ): Promise<{ starts: Uint32Array; placed: Uint32Array }> {
     const count = cells.length / 2;
-    if (count === 0) return { starts: new Uint32Array(1), placed: new Uint32Array(1) };
     const job = new Job(this.device);
     const sorted = this.sort(job, cells, SITE_SHIFT, 32 + bitsFor(rowCount - 1));
     const placed = job.createBuffer(count);

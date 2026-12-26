@@ -527,7 +527,7 @@ function totalOf(parts: Part[]): number {
 
 /** Counts what is missing from the picture, and says why. */
 function missingIn({ skipped, library }: Layout): { count: number; reasons: string[] } {
-  const { cells, shapes, other, missing, tops } = skipped;
+  const { shapes, other, missing, tops } = skipped;
   const { layers } = library.tech;
   const reasons = [...shapes]
     .sort(([a], [b]) => layers[a].bottom - layers[b].bottom)
@@ -535,7 +535,6 @@ function missingIn({ skipped, library }: Layout): { count: number; reasons: stri
       ([layer, count]) =>
         `${layers[layer].name}: ${formatCount(count)} shapes with slanted edges or cut by other layers`,
     );
-  if (cells > 0) reasons.push(`${formatCount(cells)} cells off the rows`);
   if (other > 0) reasons.push(`${formatCount(other)} paths or cells at odd angles`);
   if (tops > 0) reasons.push(`${formatCount(tops)} cells outside the largest one`);
   const names = [...missing].map(
@@ -544,6 +543,6 @@ function missingIn({ skipped, library }: Layout): { count: number; reasons: stri
   reasons.push(...names.slice(0, LISTED_NAMES));
   const unlisted = names.length - LISTED_NAMES;
   if (unlisted > 0) reasons.push(`${formatCount(unlisted)} other cells that aren’t in the file`);
-  const counts = [cells, other, tops, ...shapes.values(), ...missing.values()];
+  const counts = [other, tops, ...shapes.values(), ...missing.values()];
   return { count: sumOf(counts, (count) => count), reasons };
 }

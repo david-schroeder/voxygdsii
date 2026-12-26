@@ -408,15 +408,16 @@ describe("names", () => {
   });
 });
 
-test("finds standard cells off the rows, also in repeated blocks that are turned", () => {
+test("finds standard cells in repeated blocks that are turned, and those off the rows", () => {
   const wires = Array.from({ length: 10_201 }, (_, i) => {
     const [x, y] = [(i % 101) * 1536, Math.floor(i / 101) * 1536];
     return rect(40, x, y + 4048, x + 1000, y + 4144);
   });
-  // Two inverters side by side, one of them mirrored.
+  // Two inverters side by side, one of them mirrored, and one that isn't in line with them.
   const pair = [
     named("u_a", reference(INVERTER, 100, 50)),
     named("u_b", reference(INVERTER, 100 + 2 * 648, 50, { mirrored: true, angle: 180 })),
+    named("u_c", reference(INVERTER, 9000, 70, { angle: 90 })),
   ];
   const spacing = 400_000;
   const places = ORIENTATIONS.concat(ORIENTATIONS).map((orientation, i) => {
@@ -424,13 +425,12 @@ test("finds standard cells off the rows, also in repeated blocks that are turned
   });
   const top = [
     ...places.map(({ x, y, ...turned }, i) => named(`u_${i}`, reference("block", x, y, turned))),
-    // More than those in blocks, so the rows are here.
     ...Array.from({ length: 40 }, (_, i) => reference(INVERTER, i * 648, -300 * 1080)),
     named("alone", reference(INVERTER, 5000, -290 * 1080 + 7, { angle: 90 })),
   ];
   const { finder, layout } = finderOf(load({ block: [...wires, ...pair], top }));
   expect(layout.macros.map(({ name }) => name)).toEqual(["block"]);
-  expect(layout).toMatchObject({ cellCount: 40, flatCellCount: 33, skipped: { cells: 0 } });
+  expect(layout).toMatchObject({ cellCount: 40 + 2 * 16, flatCellCount: 16 + 1 });
 
   const kind = layout.library.cells.get(INVERTER)!;
   const own = [...kind.layers].map((layer) => {
@@ -461,27 +461,35 @@ test("finds standard cells off the rows, also in repeated blocks that are turned
     }
     return found;
   };
+  const inBlock = [
+    { x: 100, y: 50 },
+    { mirrored: true, angle: 180, x: 1396, y: 50 },
+    { angle: 90, x: 9000, y: 70 },
+  ];
   const cells = places.map((block, i) => {
-    const a = check((box) => turned(block, turned({ x: 100, y: 50 }, box)), `u_${i}/u_a`, [
-      "block",
-    ]);
-    const flip = { mirrored: true, angle: 180, x: 1396, y: 50 };
-    const b = check((box) => turned(block, turned(flip, box)), `u_${i}/u_b`, ["block"]);
-    expect(isSameGroup(a, b)).toBe(false);
-    return a;
+    const found = inBlock.map((own, k) =>
+      check((box) => turned(block, turned(own, box)), `u_${i}/u_${"abc"[k]}`, ["block"]),
+    );
+    expect(isSameGroup(found[0], found[1])).toBe(false);
+    return found;
   });
-  expect(new Set(cells.map(({ wholeCell }) => wholeCell!.index)).size).toBe(places.length);
+  const numbers = cells.flat().map(({ wholeCell }) => wholeCell!.index);
+  expect(new Set(numbers).size).toBe(places.length * 3);
   check((box) => turned({ angle: 90, x: 5000, y: -290 * 1080 + 7 }, box), "alone", []);
-  // Other tools see their shapes as those outside of cells, but nets know where they end.
+  // Other tools see shapes of those off the rows as if they were outside of cells, but nets know where
+  // they end.
   const m1 = own.find(([layer]) => layer === layerOf("M1"))![1];
-  for (const [i, block] of places.entries()) {
+  const flat = [0, 2].flatMap((k) => places.map((block, i) => ({ block, i, k })));
+  for (const { block, i, k } of flat) {
     for (const box of m1) {
-      const [x0, y0, x1, y1] = inFile(turned(block, turned({ x: 100, y: 50 }, fromCell(box))));
+      const [x0, y0, x1, y1] = inFile(turned(block, turned(inBlock[k], fromCell(box))));
       const origin: SightLine["origin"] = [(x0 + x1) / 2, (y0 + y1) / 2, 99_999];
       const found = finder.findOn({ origin, direction: [0, 0, -1] }, show)!;
-      expect(found).toMatchObject({ layer: layerOf("M1"), cell: null, net: { size: "whole" } });
+      expect(found).toMatchObject({ layer: layerOf("M1"), cell: k === 0 ? INVERTER : null });
+      // In rows, some of these boxes are rails.
+      if (k > 0) expect(found.net!.size).toBe("whole");
       const ends = found.net!.ends.map(({ cell }) => cell.index);
-      expect(ends).toContain(cells[i].wholeCell!.index);
+      expect(ends).toContain(cells[i][k].wholeCell!.index);
       expect(found.net!.cellCount).toBe(new Set(ends).size);
     }
   }

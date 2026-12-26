@@ -130,7 +130,7 @@ export class NetFinder {
     };
     const addInCell = (index: number, row: number, net: number) => {
       if (!addEnd(index, row, net)) return;
-      const { boxes, rail } = this.inCells.of(this.shapes.cellAt(index).index).nets[net];
+      const { boxes, rail } = this.inCells.of(this.shapes.kindOf(index)).nets[net];
       if (large) number ||= large.netInCell(index, net);
       else if (rail !== NO_RAIL) isPower = true;
       const place = this.shapes.placeIn(index, row);
@@ -141,11 +141,7 @@ export class NetFinder {
     if (owner.cell) {
       const { index, row } = owner.cell;
       const place = this.shapes.rectsOf(index, row, layer).findIndex((own) => isSame(own, box));
-      addInCell(
-        index,
-        row,
-        this.inCells.of(this.shapes.cellAt(index).index).netOf.get(layer)![place],
-      );
+      addInCell(index, row, this.inCells.of(this.shapes.kindOf(index)).netOf.get(layer)![place]);
     } else {
       let own = 0;
       this.shapes.findOutside(layer, box, (found, { copy }, number) => {
@@ -178,7 +174,7 @@ export class NetFinder {
         // What is in the same cell is known already.
         if (isPower || isInside || !this.inCells.inCells.has(layer)) continue;
         this.shapes.findCells(around, (index, row) => {
-          const { netOf } = this.inCells.of(this.shapes.cellAt(index).index);
+          const { netOf } = this.inCells.of(this.shapes.kindOf(index));
           const nets = netOf.get(layer);
           if (!nets) return;
           for (const [i, box] of this.shapes.rectsOf(index, row, layer).entries()) {

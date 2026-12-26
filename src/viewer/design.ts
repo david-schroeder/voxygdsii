@@ -1,27 +1,34 @@
 import { layerKey, type GdsFile } from "@/gds/parse";
 import { rangeOf } from "@/gds/ranges";
-import { placeCells, placeInside, topCells, turn, type PlacedCell } from "@/gds/walk";
+import { combine, placeCells, placeInside, topCells, turn, type PlacedCell } from "@/gds/walk";
 import type { Tech } from "@/pdk/tech";
 
-import { isStandardCell, packCells, type CellInfo, type CellLibrary } from "./cell-library";
+import { isStandardCell, packCells, type CellLibrary } from "./cell-library";
 import { ChangeFinder, type Block, type CheckedMacro } from "./changed-copies";
 import { CopyList } from "./copy-list";
 import { extentOfAll, turnBox, type Drawing } from "./drawings";
-import { FLAT_NUMBERS, listFlatCells } from "./flat-cells";
-import { chooseRows, shiftsOf, splitRows } from "./rows";
-import { LayoutBuilder, type Layout } from "./layout";
+import { FLAT_NUMBERS, listFlatCells, spaceIn } from "./flat-cells";
+import { LayoutBuilder, type AddedRows, type Layout } from "./layout";
 import type { OnShare } from "./load-progress";
 import {
   describeLayer,
   joinStats,
+  NumberList,
   unionOf,
-  type Extent,
   type ShapeBatch,
   type ShapeStats,
   type LooseLayer,
 } from "./loose-layers";
-import { boxOfCopy, chooseMacros, COPY_NUMBERS, packOrientation, type Macro } from "./macros";
+import {
+  boxOfCopy,
+  chooseMacros,
+  COPY_NUMBERS,
+  packOrientation,
+  unpackOrientation,
+  type Macro,
+} from "./macros";
 import { MaskFinder, ShapeMap } from "./masks";
+import { cornerOfGrid, countPlaces, splitByGrid, type RowGroup } from "./rows";
 import { collectNames, type LayoutNames } from "./shape-names";
 import {
   chooseBinBits,
@@ -34,20 +41,6 @@ import {
   type LayerJob,
   type PackedLayer,
 } from "./pack-layer";
-
-/** How many places are enough to find the grid that cells are on. */
-const SAMPLED_PLACES = 100_000;
-
-/** All places of a standard cell where it has the same orientation. */
-interface PlacedStandardCell {
-  info: CellInfo;
-  flipX: boolean;
-  flipY: boolean;
-  /** From the cell's place to the lower left corner of its space. */
-  corner: [x: number, y: number];
-  count: number;
-  places: Int32Array[];
-}
 
 /** A design that is sorted by layer. */
 export interface SortedDesign {
@@ -79,11 +72,13 @@ export type SortedMacro = Omit<Macro, "layers"> & { jobs: LayerJob[] };
 interface OpenBlock extends Block {
   /** How much of what isn't in other macros can't be placed. */
   skipped: number;
+  /** Those of its standard cells that are off the rows. They are drawn like everything else. */
+  flat: PlacedCell[];
 }
 
 /** The same before anything is known about the macros in it. */
 type NewBlock = Omit<OpenBlock, "copies"> & { name: string; macros: PlacedCell[] };
-type OpenMacro = OpenBlock & CheckedMacro;
+type OpenMacro = OpenBlock & CheckedMacro & { rows: AddedRows[] };
 
 interface Point {
   x: number;
@@ -131,8 +126,11 @@ export function readDesign(
   return { layout, batches, inMacros: inMacros.map(({ batches }) => batches) };
 }
 
+/** How many places of standard cells in macros to look at together. */
+const CELLS_AT_ONCE = 1e6;
+
 /** About how much of the time has passed after each step of `sortDesign`, from 0 to 1. */
-const SORT_ENDS = { library: 0.15, rows: 0.25, cells: 0.95 };
+const SORT_ENDS = { library: 0.15, blocks: 0.95 };
 
 /** The first part of `readDesign`. Packing the layers takes the most time. */
 export function sortDesign(gds: GdsFile, tech: Tech, onSorted: OnShare = () => {}): SortedDesign {
@@ -148,56 +146,48 @@ export function sortDesign(gds: GdsFile, tech: Tech, onSorted: OnShare = () => {
   // Those inside of others come first, so everything in a block is known when it is its turn.
   const chosen = chooseMacros(gds, top, isClosed, new Set(drawnAs.keys()));
   const blocks = [...chosen, top].map((name) => openBlock(gds, name, isClosed, new Set(chosen)));
-  // Standard cells are in the rows of the design, wherever they are. Those that don't fit there are
-  // drawn like everything else.
-  const shifts = shiftsOf(blocks, library);
-  const rows = chooseRows(blocks, shifts, library);
-  for (const block of blocks) {
-    const { inRows, others } = splitRows(
-      block.standardCells,
-      shifts.get(block.name)!,
-      rows,
-      library,
-    );
-    block.standardCells = inRows;
-    block.loose = block.loose.concat(
-      others.flatMap((cell) => placeInside(placeCells(gds, cell.name).placed, [cell])),
-    );
-  }
-
   const macros: OpenMacro[] = [];
+  const builder = new LayoutBuilder(library);
+  builder.reserve(blocks.reduce((sum, { standardCells }) => sum + countPlaces(standardCells), 0));
   // A macro can be a small SRAM or a large part of a chip. The more it has, the longer it takes.
   const sizes = blocks.map(({ loose, standardCells }) => countPlaces([...loose, ...standardCells]));
-  const cellCounts = blocks.map(({ name, standardCells }) => {
-    const copies = shifts.get(name)!.reduce((sum, { count }) => sum + count, 0);
-    return countPlaces(standardCells) * copies;
-  });
-  // The design lists the cells of all copies again, but that is about five times as fast.
-  sizes[sizes.length - 1] += cellCounts.reduce((sum, count) => sum + count, 0) / 5;
-  const { rows: before, cells: end } = SORT_ENDS;
+  const { library: before, blocks: end } = SORT_ENDS;
   const total = sizes.reduce((sum, size) => sum + size, 0);
   let sorted = 0;
-  const report = (size: number) =>
-    onSorted(before + ((end - before) * (sorted + size)) / Math.max(total, 1));
+  const report = (size: number) => {
+    sorted += size;
+    onSorted(before + ((end - before) * sorted) / Math.max(total, 1));
+  };
   report(0);
-  for (const { name, ...opened } of blocks.slice(0, -1)) {
+  for (const [i, { name, ...opened }] of blocks.slice(0, -1).entries()) {
     const block = { ...opened, copies: listCopies(opened.macros, macros) };
     takeChanged(block, macros, finder);
     const cell = gds.cells.get(name)!;
-    const macro = { ...block, name, cell, ...sortMacro(gds, library, drawnAs, block, macros) };
+    const macro = {
+      ...block,
+      name,
+      cell,
+      ...sortMacro(gds, builder, library, drawnAs, block, macros),
+    };
     macros.push(macro);
     finder.add(macro);
-    sorted += sizes[macros.length - 1];
-    report(0);
+    report(sizes[i]);
   }
   const last = blocks.at(-1)!;
   const design: OpenBlock = { ...last, copies: listCopies(last.macros, macros) };
-  const builder = new LayoutBuilder(library);
-  const standardCells = standardCellsIn(design, macros);
-  const origin = addStandardCells(builder, library, standardCells, undefined, (share) =>
-    report(sizes.at(-1)! * share),
-  );
   takeChanged(design, macros, finder);
+  const { grids, others } = splitByGrid(design.standardCells, library);
+  design.flat = others;
+  const origin = { x: 0, y: 0 };
+  if (grids.length > 0) {
+    const [first] = grids;
+    [origin.x, origin.y] = turn(
+      { mirrored: false, quarterTurns: first.quarterTurns },
+      ...cornerOfGrid(first, library),
+    );
+  }
+  const designRows = grids.flatMap((grid) => builder.addGrid(grid, origin));
+  report(sizes.at(-1)!);
   const placed = design.copies.placesOf(macros);
   const used = macros
     .map((macro, i) => {
@@ -208,11 +198,12 @@ export function sortDesign(gds: GdsFile, tech: Tech, onSorted: OnShare = () => {
     .filter(({ copies }) => copies.length > 0)
     // Outer macros often hide those inside of them, so rays should search them first.
     .reverse();
+  builder.placedGroups = placeGroups(builder.groups, designRows, used);
 
   const jobs = layerJobs(gds, library, {
-    ...{ origin, cells: builder.placedCells, standardCells, macros: used },
-    drawings: drawingsByLayer(design.loose, drawnAs),
-    loose: design.loose,
+    ...{ origin, rows: designRows, macros: used },
+    drawings: drawingsByLayer(drawnIn(gds, design), drawnAs),
+    ...{ loose: design.loose, standardCells: design.standardCells },
   });
   chooseBins([...jobs, ...used.flatMap(({ jobs }) => jobs)]);
 
@@ -220,8 +211,7 @@ export function sortDesign(gds: GdsFile, tech: Tech, onSorted: OnShare = () => {
   const collected = collectNames(
     gds,
     [design, ...used].flatMap((block) => {
-      // Those in standard cells are names of pins.
-      const named = block.loose.filter(({ name, cell }) => cell?.names.length && !isClosed(name));
+      const named = block.loose.filter(({ cell }) => cell?.names.length);
       return "placed" in block ? placeInside(named, block.placed) : named;
     }),
     origin,
@@ -237,16 +227,10 @@ export function sortDesign(gds: GdsFile, tech: Tech, onSorted: OnShare = () => {
       if (!cell) skipped.missing.set(name, (skipped.missing.get(name) ?? 0) + count * copies);
     }
   };
-  const flatCellsIn = ({ loose }: Pick<Block, "loose">, corner: Macro["corner"]) =>
-    listFlatCells(
-      loose.filter(({ name }) => isClosed(name)),
-      library,
-      corner,
-    );
   countSkipped(design, 1);
-  builder.flatCells = flatCellsIn(design, [origin.x, origin.y]);
+  builder.flatCells = listFlatCells(design.flat, library, [origin.x, origin.y]);
   builder.flatCellCount = builder.flatCells.length / FLAT_NUMBERS;
-  const flatInMacros = used.map((macro) => flatCellsIn(macro, macro.corner));
+  const flatInMacros = used.map(({ flat, corner }) => listFlatCells(flat, library, corner));
   for (const [i, macro] of used.entries()) {
     const copies = countPlaces(macro.placed);
     countSkipped(macro, copies);
@@ -311,7 +295,7 @@ function openBlock(
     (inner) => isStandardCell(inner) || isMacro(inner),
   );
   return {
-    ...{ name, skipped },
+    ...{ name, skipped, flat: [] },
     loose: placed.filter(({ name }) => !isStandardCell(name) && !isMacro(name)),
     standardCells: placed.filter(({ name }) => isStandardCell(name)),
     macros: placed.filter(({ name }) => isMacro(name)),
@@ -329,39 +313,63 @@ function listCopies(placed: PlacedCell[], macros: OpenMacro[]): CopyList {
   return copies;
 }
 
-/** All standard cells in a block, with those in its macros. */
-function standardCellsIn({ standardCells, copies }: Block, macros: OpenMacro[]): PlacedCell[] {
-  const placed = copies.placesOf(macros);
-  return [
-    ...standardCells,
-    ...macros.flatMap((macro, i) => placeInside(macro.standardCells, placed[i])),
-  ];
+/** Everything that a block draws outside of rows. */
+function drawnIn(gds: GdsFile, { loose, flat }: Pick<OpenBlock, "loose" | "flat">): PlacedCell[] {
+  const inFlat = flat.flatMap((cell) => placeInside(placeCells(gds, cell.name).placed, [cell]));
+  return [...loose, ...inFlat];
 }
 
-function countPlaces(placed: PlacedCell[]): number {
-  return placed.reduce((sum, { count }) => sum + count, 0);
-}
-
-/** Sorts what is in a macro. Its corner is on its own rows, to the lower left of everything. */
+/** Sorts what is in a macro. Its corner is to the lower left of everything outside of rows. */
 function sortMacro(
   gds: GdsFile,
+  builder: LayoutBuilder,
   library: CellLibrary,
   drawnAs: LayersByKey,
   block: OpenBlock,
   macros: OpenMacro[],
-): { jobs: LayerJob[]; extent: Extent } {
-  const { loose, copies } = block;
-  const drawings = drawingsByLayer(loose, drawnAs);
+): Pick<OpenMacro, "jobs" | "extent" | "rows" | "flat"> {
+  const { loose, standardCells, copies } = block;
+  const { grids, others: flat } = splitByGrid(standardCells, library);
+  const drawings = drawingsByLayer(drawnIn(gds, { loose, flat }), drawnAs);
   const [x, y] = extentOfAll([...drawings.values()].flat());
-  const builder = new LayoutBuilder(library);
-  const standardCells = standardCellsIn(block, macros);
-  const origin = addStandardCells(builder, library, standardCells, { x, y });
+  const origin = { x, y };
+  const rows = grids.flatMap((grid) => builder.addGrid(grid, origin));
   const placed = copies.placesOf(macros);
   const jobs = layerJobs(gds, library, {
-    ...{ origin, cells: builder.placedCells, loose, standardCells, drawings },
+    ...{ origin, rows, loose, standardCells, drawings },
     macros: macros.map((macro, i) => ({ ...macro, placed: placed[i] })),
   });
-  return { jobs, extent: jobs.map(extentOf).reduce(unionOf) };
+  return { jobs, extent: jobs.map(extentOf).reduce(unionOf), rows, flat };
+}
+
+/**
+ * Lists where the groups of rows are, as in `Layout.placedGroups`: those of the design, and those of each
+ * macro in all of its copies.
+ */
+function placeGroups(
+  groups: RowGroup[],
+  inDesign: AddedRows[],
+  macros: { rows: AddedRows[]; copies: Int32Array }[],
+): Int32Array {
+  const placed = new NumberList();
+  for (const { group } of inDesign) {
+    for (const number of [...groups[group].place, group, -1]) placed.push(number);
+  }
+  let copy = 0;
+  for (const { rows, copies } of macros) {
+    for (let at = 0; at < copies.length; at += COPY_NUMBERS) {
+      const outer = unpackOrientation(copies[at + 2]);
+      for (const { group } of rows) {
+        const [x, y, inner] = groups[group].place;
+        const [right, up] = turn(outer, x, y);
+        const orientation = packOrientation(combine(outer, unpackOrientation(inner)));
+        const place = [copies[at] + right, copies[at + 1] + up, orientation];
+        for (const number of [...place, group, copy]) placed.push(number);
+      }
+      copy++;
+    }
+  }
+  return placed.values.slice();
 }
 
 /** Lists the copies of a macro as in `Macro.copies`, given its corner and that of the first site. */
@@ -418,52 +426,6 @@ function statsOfCopies(
   };
 }
 
-/**
- * Adds the standard cells in rows. Returns the corner of the first site. If `low` is given, the
- * corner is at the last site and row before it.
- */
-function addStandardCells(
-  builder: LayoutBuilder,
-  { tech, nmPerUnit, cells }: CellLibrary,
-  placed: PlacedCell[],
-  low?: Point,
-  onAdded: OnShare = () => {},
-): Point {
-  const { skipped } = builder;
-  const inLine: PlacedStandardCell[] = [];
-  for (const { name, count, places, mirrored, quarterTurns } of placed) {
-    const info = cells.get(name)!;
-    if (quarterTurns % 2 === 1) {
-      skipped.cells += count;
-      continue;
-    }
-    const [left, bottom] = info.corner;
-    const space = [left, bottom, left + info.space[0], bottom + info.space[1]];
-    const [x, y] = turnBox({ mirrored, quarterTurns }, space, 0);
-    // Half a turn flips both ways, and mirroring flips once more upside down.
-    const flipX = quarterTurns === 2;
-    inLine.push({ info, flipX, flipY: flipX !== mirrored, corner: [x, y], count, places });
-  }
-
-  const site = { x: tech.site.width / nmPerUnit, y: tech.site.height / nmPerUnit };
-  const start = (axis: "x" | "y") => {
-    const first = firstLine(inLine, axis === "x" ? 0 : 1, site[axis]);
-    if (!low) return first;
-    const before = first + Math.floor((low[axis] - first) / site[axis]) * site[axis];
-    return inLine.length > 0 ? Math.min(first, before) : before;
-  };
-  const origin = { x: start("x"), y: start("y") };
-  const total = placed.reduce((sum, { count }) => sum + count, 0);
-  builder.reserve(total);
-  let added = 0;
-  for (const { info, flipX, flipY, corner, count, places } of inLine) {
-    builder.addCells(info, places, [corner[0] - origin.x, corner[1] - origin.y], flipX, flipY);
-    added += count;
-    onAdded(added / total);
-  }
-  return origin;
-}
-
 /** By the key of a layer in the file: the layers that are drawn on it. */
 type LayersByKey = Map<number, { layer: number; isFill: boolean }[]>;
 
@@ -497,15 +459,15 @@ function drawingsByLayer(cells: PlacedCell[], drawnAs: LayersByKey): Map<number,
 }
 
 /** A macro, and where it is placed in a block. */
-type PlacedMacro = Pick<OpenMacro, "loose" | "extent" | "jobs"> & { placed: PlacedCell[] };
+type PlacedMacro = Pick<OpenMacro, "loose" | "standardCells" | "extent" | "jobs"> & {
+  placed: PlacedCell[];
+};
 
-interface JobSource extends Pick<Block, "loose"> {
-  /** All in the block, with those in its macros. */
-  standardCells: PlacedCell[];
+interface JobSource extends Pick<Block, "loose" | "standardCells"> {
   drawings: Map<number, Drawing[]>;
   origin: Point;
-  /** The standard cells, as in `Layout.cells`. */
-  cells: Int32Array;
+  /** The rows of the block itself. What its macros hide is still drawn. */
+  rows: AddedRows[];
   macros: PlacedMacro[];
 }
 
@@ -513,44 +475,83 @@ interface JobSource extends Pick<Block, "loose"> {
 function layerJobs(
   gds: GdsFile,
   library: CellLibrary,
-  { drawings, origin, cells, loose, standardCells, macros }: JobSource,
+  { drawings, origin, rows, loose, standardCells, macros }: JobSource,
 ): LayerJob[] {
   const { layers } = library.tech;
   // Most designs have such layers only in standard cells, and then there is nothing to do.
   const masked = [...drawings.keys()].filter((i) => layers[i].keepInside || layers[i].cutBy);
   const near = new ShapeMap(masked.flatMap((layer) => drawings.get(layer)!));
-  const around = masked.length > 0 ? macros.flatMap((macro) => cellsNear(gds, macro, near)) : [];
-  const masks = new MaskFinder(gds, [...loose, ...around], standardCells, near);
+  const around = masked.length > 0 ? macros.map((macro) => cellsNear(gds, macro, near)) : [];
+  const masks = new MaskFinder(
+    gds,
+    [...loose, ...around.flatMap((own) => own.loose)],
+    [...standardCells, ...around.flatMap((own) => own.standardCells)],
+    near,
+  );
   const inCells = new Set([...library.cells.values()].flatMap(({ layers }) => [...layers]));
+  const cells = rows.flatMap(({ origin, cells }) => (origin ? [{ origin, cells }] : []));
   return [...drawings].map(([layer, own]) => {
     const { keepInside, cutBy } = layers[layer];
     return {
       ...{ library, layer, origin, drawings: own, binBits: 0 },
       // Only cells that have the layer can hide something on it.
-      cells: inCells.has(layer) ? cells : null,
+      cells: inCells.has(layer) && cells.length > 0 ? cells : null,
       keepInside: keepInside && masks.find(keepInside),
       cutBy: cutBy && masks.find(cutBy),
     };
   });
 }
 
-/** The cells in those copies of a macro that are close to some shapes. */
+/** The cells in those copies of a macro that are close to some shapes. Not all of them have to be. */
 function cellsNear(
   gds: GdsFile,
-  { loose, placed, extent, jobs: [{ origin, library }] }: PlacedMacro,
+  { loose, standardCells, placed, extent, jobs: [{ origin, library }] }: PlacedMacro,
   near: ShapeMap,
-): PlacedCell[] {
+): Pick<Block, "loose" | "standardCells"> {
   const rules = library.tech.layers.flatMap(({ keepInside, cutBy }) => [keepInside, cutBy]);
   const reach = Math.max(...rules.map((rule) => (rule?.growX ?? 0) / gds.nmPerUnit));
+  const placesNear = (cells: PlacedCell[], [x0, y0, x1, y1]: number[]) =>
+    cells.flatMap((cell) => {
+      const places = near.placesNear(
+        cell.places,
+        turnBox(cell, [x0 - reach, y0 - reach, x1 + reach, y1 + reach], 0),
+      );
+      const count = places.reduce((sum, { length }) => sum + length / 2, 0);
+      return count > 0 ? [{ ...cell, places, count }] : [];
+    });
   const box = [
-    ...[extent[0] + origin.x - reach, extent[1] + origin.y - reach],
-    ...[extent[2] + origin.x + reach, extent[3] + origin.y + reach],
+    ...[extent[0] + origin.x, extent[1] + origin.y],
+    ...[extent[2] + origin.x, extent[3] + origin.y],
   ];
-  const closest = placed.map((cell) => {
-    const places = near.placesNear(cell.places, turnBox(cell, box, 0));
-    return { ...cell, places };
+  const { overhang } = library;
+  const inRows = standardCells.flatMap((own) => {
+    const [x0, y0, x1, y1] = spaceIn(library.cells.get(own.name)!);
+    const space = [x0 - overhang.x, y0 - overhang.y, x1 + overhang.x, y1 + overhang.y];
+    const inCell = turnBox(own, space, 0);
+    const [low, high] = [0, 2].map((i) =>
+      own.places
+        .map((list) => rangeOf(list, 2))
+        .map((range) => [inCell[i] + range[i], inCell[i + 1] + range[i + 1]]),
+    );
+    const all = [
+      ...[Math.min(...low.map(([x]) => x)), Math.min(...low.map(([, y]) => y))],
+      ...[Math.max(...high.map(([x]) => x)), Math.max(...high.map(([, y]) => y))],
+    ];
+    // Macros can have millions of standard cells, so this only looks at those of some copies at once.
+    const most = Math.max(Math.floor(CELLS_AT_ONCE / own.count), 1) * 2;
+    return placesNear(placed, all).flatMap((copies) => {
+      const parts = copies.places.flatMap((list) =>
+        Array.from({ length: Math.ceil(list.length / most) }, (_, i) => {
+          const some = { ...copies, places: [list.subarray(i * most, (i + 1) * most)] };
+          return placesNear(placeInside([own], [some]), space);
+        }).flat(),
+      );
+      if (parts.length === 0) return [];
+      const places = parts.flatMap((part) => part.places);
+      return [{ ...parts[0], count: countPlaces(parts), places }];
+    });
   });
-  return placeInside(loose, closest);
+  return { loose: placeInside(loose, placesNear(placed, box)), standardCells: inRows };
 }
 
 /** Chooses how wide the bins of each layer are. It is the same everywhere, also in macros. */
@@ -582,47 +583,4 @@ export function techOf(gds: GdsFile, techs: Tech[]): Tech | null {
     if (count > best.count) best = { tech, count };
   }
   return best.tech;
-}
-
-/**
- * Finds the grid that most cells are on, and the first line of it that has a cell. Without any
- * cells, that is 0. For the grid, it only looks at a sample.
- */
-function firstLine(placed: PlacedStandardCell[], axis: 0 | 1, step: number): number {
-  // A whole number, so that rounding doesn't matter.
-  const phaseOf = (position: number) =>
-    Math.round((position - Math.floor(position / step + 1e-6) * step) * 1e3);
-
-  const total = placed.reduce((sum, { count }) => sum + count, 0);
-  const stride = Math.ceil(total / SAMPLED_PLACES) * 2;
-  const counts = new Map<number, number>();
-  let next = axis as number;
-  for (const { corner, places } of placed) {
-    for (const chunk of places) {
-      for (; next < chunk.length; next += stride) {
-        const phase = phaseOf(chunk[next] + corner[axis]);
-        counts.set(phase, (counts.get(phase) ?? 0) + 1);
-      }
-      next -= chunk.length;
-    }
-  }
-  const [best] = [...counts].sort(([, a], [, b]) => b - a);
-  if (!best) return 0;
-
-  let first = Infinity;
-  for (const { corner, places } of placed) {
-    for (const chunk of places) {
-      const low = rangeOf(chunk, 2)[axis] + corner[axis];
-      if (low >= first) continue;
-      if (phaseOf(low) === best[0]) {
-        first = low;
-        continue;
-      }
-      for (let i = axis as number; i < chunk.length; i += 2) {
-        const position = chunk[i] + corner[axis];
-        if (position < first && phaseOf(position) === best[0]) first = position;
-      }
-    }
-  }
-  return first;
 }

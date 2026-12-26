@@ -1,23 +1,39 @@
+import { rangeOf } from "@/gds/ranges";
+import { turn } from "@/gds/walk";
+
 import type { CellInfo, CellLibrary } from "./cell-library";
-import { NumberList, type LooseLayer } from "./loose-layers";
-import type { Macro } from "./macros";
+import { NumberList, unionOf, type Extent, type LooseLayer } from "./loose-layers";
+import { boxOfCopy, COPY_NUMBERS, type Macro } from "./macros";
+import {
+  cornerOf,
+  cornerOfGrid,
+  countPlaces,
+  countRows,
+  PLACED_NUMBERS,
+  siteOf,
+  type CellGrid,
+  type RowGroup,
+} from "./rows";
 import type { LayoutNames } from "./shape-names";
 
 // How a placed cell fits into 32 bits. The site comes first, so sorting the numbers
 // sorts the cells by x.
 export const SITE_SHIFT = 14;
 const CELL_SHIFT = 2;
-const MAX_SITE = 2 ** (32 - SITE_SHIFT) - 1;
 const MAX_CELL = 2 ** (SITE_SHIFT - CELL_SHIFT) - 1;
+/**
+ * Rows are cut into groups of this many sites, as a power of two. There are bits for twice as many. In
+ * ASAP7, this is about 7 mm.
+ */
+const GROUP_BITS = 31 - SITE_SHIFT;
 
 /**
- * Standard cells in rows, and the wires and other shapes outside of them. The rows touch, and
- * row 0 starts at y = 0. The raytracer sorts everything on the GPU, so the lists can have any
- * order.
+ * Standard cells in rows, and the wires and other shapes outside of them. The raytracer sorts everything
+ * on the GPU, so the lists can have any order.
  */
 export interface Layout {
   library: CellLibrary;
-  /** The standard cells in rows. */
+  /** The standard cells in rows, with those of all copies of macros. The same goes for boxes and rows. */
   cellCount: number;
   /** How many more there are that don't fit the rows. Their shapes are with those outside of cells. */
   flatCellCount: number;
@@ -25,18 +41,26 @@ export interface Layout {
   flatCells: Int32Array;
   boxCount: number;
   rowCount: number;
-  /** Where the corner of the first site is in the file, in grid units. Everything counts from there. */
+  /**
+   * Where the corner of the design is in the file, in grid units. Everything counts from there. If the
+   * design has rows outside of macros, it is the corner of the first site.
+   */
   origin: [x: number, y: number];
   /** Extent in nm. */
   min: [x: number, y: number, z: number];
   max: [x: number, y: number, z: number];
   /** Extent of the cells alone, from bottom to top. */
   cellHeights: [bottom: number, top: number];
-  /** Length of the longest row, in sites. */
-  sites: number;
+  /** The rows that the standard cells are in. */
+  groups: RowGroup[];
+  /** Where these are, with those in all copies of macros. See `PLACED_NUMBERS`. */
+  placedGroups: Int32Array;
   /** Indices into `Tech.layers` of the layers that are used. */
   layers: Set<number>;
-  /** Two numbers per cell: flipX | flipY << 1 | cell << 2 | site << 14, and the row. */
+  /**
+   * Two numbers per cell: flipX | flipY << 1 | cell << 2 | site << 14, and the row in its group. They are
+   * listed group by group, and what is in macros is only listed once.
+   */
   cells: Uint32Array<ArrayBuffer>;
   /**
    * The layers that have shapes outside the cells or in macros, from the lowest to the highest. The
@@ -56,8 +80,6 @@ export interface Layout {
 
 /** What a file has, but can't be drawn yet. */
 export interface Skipped {
-  /** Standard cells that are turned by 90° or not in line with the rows. */
-  cells: number;
   /**
    * Shapes with slanted edges, or on layers that other layers cut, by their index into
    * `Tech.layers`.
@@ -86,31 +108,54 @@ function bitsOf({ index }: CellInfo, flipX: boolean, flipY: boolean): number {
   return (index << CELL_SHIFT) | (flipY ? 2 : 0) | (flipX ? 1 : 0);
 }
 
+/** Cells that were added to a group of rows. */
+export interface AddedRows {
+  /** The index of the group. */
+  group: number;
+  /** Null if the rows run along y. Otherwise, the corner of the first site, in the same place as the cells. */
+  origin: { x: number; y: number } | null;
+  /** As in `Layout.cells`. */
+  cells: Int32Array;
+}
+
 /** Collects cells in any order. */
 export class LayoutBuilder {
   /** As in `Layout`. */
   origin: Layout["origin"] = [0, 0];
   readonly skipped: Skipped = {
-    ...{ cells: 0, shapes: new Map(), other: 0, missing: new Map(), tops: 0 },
+    ...{ shapes: new Map(), other: 0, missing: new Map(), tops: 0 },
   };
   hiddenCount = 0;
   flatCellCount = 0;
   flatCells: Int32Array = new Int32Array();
+  readonly groups: RowGroup[] = [];
+  /** If this isn't set, each group is placed once. */
+  placedGroups: Int32Array | null = null;
   private readonly cells = new NumberList();
   /** The cell types that occur, by their index. */
   private readonly used: CellInfo[] = [];
-  private readonly low = { x: Infinity, y: Infinity };
-  private readonly high = { x: -Infinity, y: -Infinity };
-  private boxCount = 0;
-  private rowCount = 0;
-  private sites = 0;
 
   constructor(private readonly library: CellLibrary) {}
 
+  /** Adds a single cell to the first group of rows, which starts at the corner of the design. */
   addCell(cell: CellInfo, row: number, site: number, flipX: boolean, flipY: boolean): void {
     this.cells.push((site << SITE_SHIFT) | bitsOf(cell, flipX, flipY));
     this.cells.push(row);
-    this.countCells(cell, 1, [site, row, site, row], flipX, flipY);
+    this.use(cell);
+    const extent = this.extentOf(cell, [site, row, site, row], flipX, flipY);
+    const [group] = this.groups;
+    if (!group) {
+      this.groups.push({
+        ...{ place: [0, 0, 0], firstRow: 0, rowCount: row + 1, sites: site + cell.sites },
+        ...{ cellCount: 1, boxCount: cell.boxCount, extent },
+      });
+    } else {
+      group.rowCount = Math.max(group.rowCount, row + 1);
+      group.sites = Math.max(group.sites, site + cell.sites);
+      group.cellCount++;
+      group.boxCount += cell.boxCount;
+      group.extent = unionOf(group.extent, extent);
+    }
   }
 
   /** Makes room for this many more cells. */
@@ -119,82 +164,129 @@ export class LayoutBuilder {
   }
 
   /**
-   * Adds a cell at many places, each with x and y in grid units. The lower left corner of its space
-   * is at `corner` from there, counted from the first site. Those between sites or rows are skipped.
-   * Designs can have many millions of places, so this doesn't call anything for each.
+   * Adds cells that are in line. `corner` is that of the design or macro that has them. Long rows are cut
+   * into several groups.
    */
-  addCells(
-    cell: CellInfo,
-    places: Int32Array[],
-    corner: readonly [x: number, y: number],
-    flipX: boolean,
-    flipY: boolean,
-  ): void {
-    const { cells } = this;
-    const { tech, nmPerUnit } = this.library;
-    const [width, height] = [tech.site.width / nmPerUnit, tech.site.height / nmPerUnit];
-    const [left, bottom] = corner;
-    const bits = bitsOf(cell, flipX, flipY);
-    const before = cells.length;
-    let next = before;
-    let [firstSite, firstRow, lastSite, lastRow] = [Infinity, Infinity, 0, 0];
-    for (const chunk of places) {
-      const list = cells.open(chunk.length);
-      for (let i = 0; i < chunk.length; i += 2) {
-        const across = (chunk[i] + left) / width;
-        const up = (chunk[i + 1] + bottom) / height;
-        // Adding a half and cutting off the rest is much faster than Math.round.
-        const site = (across + 0.5) | 0;
-        const row = (up + 0.5) | 0;
-        const isInLine = Math.abs(across - site) < 1e-6 && Math.abs(up - row) < 1e-6;
-        if (!isInLine || site < 0 || row < 0) {
-          this.skipped.cells++;
-          continue;
-        }
-        list[next] = (site << SITE_SHIFT) | bits;
-        list[next + 1] = row;
-        next += 2;
-        if (site < firstSite) firstSite = site;
-        if (site > lastSite) lastSite = site;
-        if (row < firstRow) firstRow = row;
-        if (row > lastRow) lastRow = row;
+  addGrid(grid: CellGrid, corner: { x: number; y: number }): AddedRows[] {
+    const { library, cells: list } = this;
+    const [width, height] = siteOf(library);
+    const start = cornerOfGrid(grid, library);
+    const kinds = grid.cells.map((cell) => {
+      const info = library.cells.get(cell.name)!;
+      const [x, y] = cornerOf(cell, library);
+      // Half a turn flips both ways, and mirroring flips once more upside down.
+      const flipX = cell.quarterTurns === 2;
+      const flipY = flipX !== cell.mirrored;
+      let range = [Infinity, Infinity, -Infinity, -Infinity];
+      for (const chunk of cell.places) {
+        const [x0, y0, x1, y1] = rangeOf(chunk, 2);
+        range = unionOf(range as Extent, [x0, y0, x1, y1]);
       }
-      cells.length = next;
+      const [left, bottom] = [x - start[0], y - start[1]];
+      const [firstSite, firstRow, lastSite, lastRow] = [
+        ...[(range[0] + left) / width, (range[1] + bottom) / height],
+        ...[(range[2] + left) / width, (range[3] + bottom) / height],
+      ].map(Math.round);
+      this.use(info);
+      const extent = this.extentOf(info, [firstSite, firstRow, lastSite, lastRow], flipX, flipY);
+      return { ...{ info, cell, flipX, flipY, left, bottom, lastSite, lastRow, extent } };
+    });
+    const rowCount = Math.max(...kinds.map(({ lastRow }) => lastRow)) + 1;
+    const sites = Math.max(...kinds.map(({ info, lastSite }) => lastSite + info.sites));
+    const groupCount = (Math.max(...kinds.map(({ lastSite }) => lastSite)) >> GROUP_BITS) + 1;
+    const extent = kinds.map((kind) => kind.extent).reduce(unionOf);
+
+    const before = list.length;
+    const cellCounts = new Float64Array(groupCount);
+    const boxCounts = new Float64Array(groupCount);
+    const total = countPlaces(grid.cells);
+    const groupSites = 2 ** GROUP_BITS;
+    // Cells of the same group stay together, if there are several.
+    const nexts = new Float64Array(groupCount).fill(before);
+    if (groupCount > 1) {
+      for (const { cell, left } of kinds) {
+        for (const chunk of cell.places) {
+          for (let i = 0; i < chunk.length; i += 2) {
+            const site = ((chunk[i] + left) / width + 0.5) | 0;
+            cellCounts[site >> GROUP_BITS]++;
+          }
+        }
+      }
+      for (let k = 1; k < groupCount; k++) nexts[k] = nexts[k - 1] + cellCounts[k - 1] * 2;
+      cellCounts.fill(0);
     }
-    const count = (next - before) / 2;
-    if (count === 0) return;
-    this.countCells(cell, count, [firstSite, firstRow, lastSite, lastRow], flipX, flipY);
+    const starts = nexts.slice();
+    const data = list.open(total * 2);
+    for (const { info, cell, flipX, flipY, left, bottom } of kinds) {
+      const bits = bitsOf(info, flipX, flipY);
+      // Designs can have many millions of places, so this doesn't call anything for each.
+      for (const chunk of cell.places) {
+        for (let i = 0; i < chunk.length; i += 2) {
+          // Adding a half and cutting off the rest is much faster than Math.round.
+          const site = ((chunk[i] + left) / width + 0.5) | 0;
+          const row = ((chunk[i + 1] + bottom) / height + 0.5) | 0;
+          const group = site >> GROUP_BITS;
+          const next = nexts[group];
+          data[next] = ((site & (groupSites - 1)) << SITE_SHIFT) | bits;
+          data[next + 1] = row;
+          nexts[group] = next + 2;
+          cellCounts[group]++;
+          boxCounts[group] += info.boxCount;
+        }
+      }
+    }
+    list.length = before + total * 2;
+
+    const orientation = { mirrored: false, quarterTurns: grid.quarterTurns };
+    const { overhang } = library;
+    const widest = Math.max(...kinds.map(({ info }) => info.sites));
+    const added: AddedRows[] = [];
+    for (let k = 0; k < groupCount; k++) {
+      if (cellCounts[k] === 0) continue;
+      const [x, y] = [start[0] + k * groupSites * width, start[1]];
+      const turned = turn(orientation, x, y);
+      const own = Math.min(sites - k * groupSites, groupSites + widest);
+      const shift = k * groupSites * width;
+      const firstRow = countRows(this.groups);
+      added.push({
+        group: this.groups.length,
+        origin: grid.quarterTurns === 0 ? { x, y } : null,
+        cells: data.subarray(starts[k], nexts[k]),
+      });
+      this.groups.push({
+        place: [turned[0] - corner.x, turned[1] - corner.y, grid.quarterTurns],
+        ...{ firstRow, rowCount, sites: own, cellCount: cellCounts[k], boxCount: boxCounts[k] },
+        extent: [
+          Math.max(extent[0] - shift, -overhang.x),
+          extent[1],
+          Math.min(extent[2] - shift, own * width + overhang.x),
+          extent[3],
+        ],
+      });
+    }
+    return added;
   }
 
-  /** Takes note of cells that have been added. `range` has their first and last sites and rows. */
-  private countCells(
-    cell: CellInfo,
-    count: number,
+  private use(cell: CellInfo): void {
+    if (cell.index > MAX_CELL) throw new Error("The design has too many different standard cells");
+    this.used[cell.index] = cell;
+  }
+
+  /** What cells of a kind cover, given their first and last sites and rows. */
+  private extentOf(
+    { sites, min, max }: CellInfo,
     [firstSite, firstRow, lastSite, lastRow]: [number, number, number, number],
     flipX: boolean,
     flipY: boolean,
-  ): void {
-    this.sites = Math.max(this.sites, lastSite + cell.sites);
-    this.rowCount = Math.max(this.rowCount, lastRow + 1);
+  ): Extent {
+    const { nmPerUnit } = this.library;
     const { width, height } = this.library.tech.site;
-    if (cell.index > MAX_CELL) throw new Error("The design has too many different standard cells");
-    if (this.sites > MAX_SITE) {
-      const [own, most] = [this.sites, MAX_SITE].map((sites) => ((sites * width) / 1e6).toFixed(1));
-      throw new Error(`The design is too large. Its rows are ${own} mm long, and ${most} mm fit.`);
-    }
-    const { min, max } = cell;
-    this.include(
-      firstSite * width + (flipX ? cell.sites * width - max[0] : min[0]),
+    return [
+      firstSite * width + (flipX ? sites * width - max[0] : min[0]),
       firstRow * height + (flipY ? height - max[1] : min[1]),
-      lastSite * width + (flipX ? cell.sites * width - min[0] : max[0]),
+      lastSite * width + (flipX ? sites * width - min[0] : max[0]),
       lastRow * height + (flipY ? height - min[1] : max[1]),
-    );
-    this.used[cell.index] = cell;
-    this.boxCount += cell.boxCount * count;
-  }
-  /** The cells so far, in the same form as `Layout.cells`. */
-  get placedCells(): Int32Array {
-    return this.cells.values;
+    ].map((nm) => nm / nmPerUnit) as Extent;
   }
 
   /** Counts shapes that can't be drawn. The layer is null if it isn't known. */
@@ -212,17 +304,26 @@ export class LayoutBuilder {
 
   /** The cells so far, without anything else. */
   start(): Layout {
-    return this.build([], []);
+    return this.build([], [], this.cells.values.slice());
   }
 
-  private build(looseLayers: LooseLayer[], macros: Macro[]): Layout {
-    const { library, low, high } = this;
+  private build(looseLayers: LooseLayer[], macros: Macro[], cells = this.cells.values): Layout {
+    const { library, groups } = this;
     const { layers } = library.tech;
     const loose = looseLayers.toSorted((a, b) => layers[a.layer].bottom - layers[b.layer].bottom);
-    for (const { extent } of loose) {
-      const [x0, y0, x1, y1] = extent.map((v) => v * library.nmPerUnit);
-      this.include(x0, y0, x1, y1);
+    const placedGroups =
+      this.placedGroups ?? Int32Array.from(groups.flatMap(({ place }, i) => [...place, i, -1]));
+    const counts = { cells: 0, boxes: 0, rows: 0 };
+    let extent: Extent = [Infinity, Infinity, -Infinity, -Infinity];
+    for (const layer of loose) extent = unionOf(extent, layer.extent);
+    for (let at = 0; at < placedGroups.length; at += PLACED_NUMBERS) {
+      const group = groups[placedGroups[at + COPY_NUMBERS]];
+      counts.cells += group.cellCount;
+      counts.boxes += group.boxCount;
+      counts.rows += group.rowCount;
+      extent = unionOf(extent, boxOfCopy(group.extent, placedGroups, at));
     }
+    const [x0, y0, x1, y1] = extent.map((v) => v * library.nmPerUnit);
 
     const used = this.used.filter(Boolean);
     const bottom = Math.min(...used.map(({ min }) => min[2]));
@@ -230,31 +331,22 @@ export class LayoutBuilder {
     const above = loose.map(({ layer }) => layers[layer]);
     return {
       ...{ library, origin: this.origin, names: null },
-      cellCount: this.cells.length / 2,
+      ...{ cellCount: counts.cells, boxCount: counts.boxes, rowCount: counts.rows },
       ...{ flatCellCount: this.flatCellCount, flatCells: this.flatCells },
-      boxCount: this.boxCount,
-      rowCount: this.rowCount,
-      min: [low.x, low.y, Math.min(bottom, ...above.map((layer) => layer.bottom))],
-      max: [high.x, high.y, Math.max(top, ...above.map((layer) => layer.bottom + layer.thickness))],
+      min: [x0, y0, Math.min(bottom, ...above.map((layer) => layer.bottom))],
+      max: [x1, y1, Math.max(top, ...above.map((layer) => layer.bottom + layer.thickness))],
       cellHeights: used.length > 0 ? [bottom, top] : [0, 0],
-      sites: this.sites,
+      ...{ groups, placedGroups },
       layers: new Set([
         ...used.flatMap((cell) => [...cell.layers]),
         ...loose.map(({ layer }) => layer),
       ]),
-      cells: new Uint32Array(this.cells.values.slice().buffer),
+      cells: new Uint32Array(cells.buffer as ArrayBuffer, cells.byteOffset, cells.length),
       ...{ loose, macros },
       looseCount: loose.reduce((sum, { count }) => sum + count, 0),
       hiddenCount: this.hiddenCount,
       skipped: this.skipped,
     };
-  }
-
-  private include(x0: number, y0: number, x1: number, y1: number): void {
-    this.low.x = Math.min(this.low.x, x0);
-    this.low.y = Math.min(this.low.y, y0);
-    this.high.x = Math.max(this.high.x, x1);
-    this.high.y = Math.max(this.high.y, y1);
   }
 }
 

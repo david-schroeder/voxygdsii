@@ -1,9 +1,13 @@
+import { BlockNets, findRail, MOST_PARTS, RAIL, type Part } from "./block-nets";
+import { BoxMap } from "./box-map";
 import { HIGH_RAIL, NO_RAIL, type CellNets } from "./cell-nets";
 import type { Box } from "./drawings";
-import { boxOf, Islands, type Island, type OuterBox, type Pattern } from "./islands";
+import { boxOf, type Island, type Islands, type Pattern } from "./islands";
 import type { OnShare } from "./load-progress";
 import { MOST_NETS, NET_SHIFT } from "./loose-layers";
-import { overlaps, type Owner, type PlacedShapes } from "./placed-shapes";
+import { boxOfCopy, COPY_NUMBERS } from "./macros";
+import type { Owner, PlacedShapes } from "./placed-shapes";
+import { PLACED_NUMBERS } from "./rows";
 import type { NameFinder } from "./shape-names";
 import type { SortedWires } from "./sorter";
 import type { StoredTiles } from "./stored-layout";
@@ -16,16 +20,12 @@ const MOST_FOUND = 2 ** 16 - 1;
 const NAMED_ISLANDS = 20;
 /** Looks at what blocks have in common in squares of this width, so that it can stop in between. */
 const WINDOW = 2 ** 16;
-/** There are fewer islands than this in the design and in every macro. */
-const MOST_ISLANDS = 2 ** 26;
-/** How many cells to look at in one step. */
-const CELLS_PER_STEP = 100;
 /** About how much of the search is done once the rails are, from 0 to 1. */
 const RAILS_END = 0.95;
 /** Numbers per copy in `meanings`. */
 const PER_COPY = MOST_NETS + 1;
-/** Numbers per rail in a list of rails. */
-const RAIL = { first: 0, end: 1, place: 2, net: 3, numbers: 4 };
+/** Where the number of a rail is in `NetMarks.rows`, behind the end of the rail. */
+export const RAIL_SHIFT = 29;
 
 /** Where an island is: in which copy of a macro, or -1 for the design, and its number there. */
 interface PlacedIsland {
@@ -50,7 +50,10 @@ export interface NetMarks {
    * nets there.
    */
   masks: Uint8Array;
-  /** `StoredLayout.rows`, and then the cells whose rail is part of the nets. The shader has the format. */
+  /**
+   * `StoredLayout.rows`, and then the numbers of all rails, which count like those of shapes. This is the
+   * same for all nets. The shader has the format.
+   */
   rows: Uint32Array<ArrayBuffer>;
 }
 
@@ -60,6 +63,7 @@ export interface NetMarks {
  */
 export class LargeNets {
   private readonly names = new Map<number, string | null>();
+  private rows: NetMarks["rows"] | null = null;
 
   constructor(
     /** They are numbered from 1 on. */
@@ -69,11 +73,7 @@ export class LargeNets {
      * each number in the shapes stands for, or 0.
      */
     private readonly meanings: Uint16Array,
-    /**
-     * Cells side by side whose rails touch, row by row, with RAIL.numbers for each. They have the
-     * numbers of its cells in `StoredLayout.cells`, from the first to before the last. Then comes twice
-     * the number of the row, and one more for the rail at the upper edge. The last one is the net.
-     */
+    /** As in `BlockNets.rails`, for all groups of rows. The last number is like those in the shapes. */
     private readonly rails: Uint32Array,
     private readonly cells: CellNets,
     private readonly shapes: PlacedShapes,
@@ -108,7 +108,7 @@ export class LargeNets {
 
   /** The box around the copies of macros that a net is in. Null if it is also outside of them. */
   extentOf(net: number): Box | null {
-    const { meanings, rails, shapes } = this;
+    const { meanings, shapes } = this;
     const extent: Box = [Infinity, Infinity, -Infinity, -Infinity];
     const add = ([x0, y0, x1, y1]: Box) => {
       extent[0] = Math.min(extent[0], x0);
@@ -116,48 +116,55 @@ export class LargeNets {
       extent[2] = Math.max(extent[2], x1);
       extent[3] = Math.max(extent[3], y1);
     };
+    const copies = new Set<number>();
     for (let at = 0; at < meanings.length; at++) {
       if (meanings[at] !== net) continue;
       const copy = Math.floor(at / PER_COPY) - 1;
       if (copy < 0) return null;
+      copies.add(copy);
       add(shapes.boxOfCopyAt(copy));
     }
-    for (let at = 0; at < rails.length; at += RAIL.numbers) {
-      if (rails[at + RAIL.net] !== net) continue;
-      const row = rails[at + RAIL.place] >> 1;
-      add(shapes.spaceOf(rails[at + RAIL.first], row));
-      add(shapes.spaceOf(rails[at + RAIL.end] - 1, row));
+    const { groups, placedGroups } = shapes.layout;
+    for (let at = 0; at < placedGroups.length; at += PLACED_NUMBERS) {
+      if (!copies.has(placedGroups[at + COPY_NUMBERS + 1])) continue;
+      add(boxOfCopy(groups[placedGroups[at + COPY_NUMBERS]].extent, placedGroups, at));
     }
     return extent;
   }
 
   /** What the raytracer needs to highlight these nets together. */
   marksOf(nets: number[]): NetMarks {
-    const { meanings, rails } = this;
+    const { meanings } = this;
     const masks = new Uint8Array(meanings.length / PER_COPY);
     meanings.forEach((other, i) => {
       if (nets.includes(other)) masks[Math.floor(i / PER_COPY)] |= 1 << (i % PER_COPY);
     });
+    return { nets, masks, rows: (this.rows ??= this.listRails()) };
+  }
+
+  /**
+   * Behind the rows, this has where the list of each edge starts, with one more at the end. The lists have
+   * the first cell of each rail, and the one after its last with the number of the rail.
+   */
+  private listRails(): NetMarks["rows"] {
+    const { rails } = this;
     const { rows } = this.shapes.stored;
     const edgeCount = 2 * (rows.length - 1);
-    const pairs: number[] = [];
-    const starts = [0];
-    // The rails are listed edge by edge, from left to right.
+    const listed = new Uint32Array(rows.length + edgeCount + 1 + (rails.length / RAIL.numbers) * 2);
+    listed.set(rows);
+    const starts = listed.subarray(rows.length, rows.length + edgeCount + 1);
+    let next = rows.length + starts.length;
+    let edge = 0;
     for (let at = 0; at < rails.length; at += RAIL.numbers) {
-      if (!nets.includes(rails[at + RAIL.net])) continue;
-      while (starts.length <= rails[at + RAIL.place]) starts.push(pairs.length);
-      const [first, end] = [rails[at + RAIL.first], rails[at + RAIL.end]];
-      const isNext = pairs.length > starts.at(-1)! && pairs.at(-1) === first;
-      if (isNext) pairs[pairs.length - 1] = end;
-      else pairs.push(first, end);
+      const number = rails[at + RAIL.number];
+      // All others aren't part of any large net.
+      if (number === 0) continue;
+      while (edge <= rails[at + RAIL.place]) starts[edge++] = next;
+      listed[next++] = rails[at + RAIL.first];
+      listed[next++] = rails[at + RAIL.end] + number * 2 ** RAIL_SHIFT;
     }
-    while (starts.length <= edgeCount) starts.push(pairs.length);
-    const firstPair = rows.length + starts.length;
-    return {
-      nets,
-      masks,
-      rows: Uint32Array.from([...rows, ...starts.map((start) => firstPair + start), ...pairs]),
-    };
+    while (edge <= edgeCount) starts[edge++] = next;
+    return listed.slice(0, next);
   }
 
   /** The net of a box from `PlacedShapes.find`, given its number there. It is 0 if it isn't large. */
@@ -166,22 +173,22 @@ export class LargeNets {
     const place = this.shapes
       .rectsOf(cell.index, cell.row, layer)
       .findIndex((own) => own.every((v, i) => v === box[i]));
-    const net = this.cells.of(this.shapes.cellAt(cell.index).index).netOf.get(layer)?.[place];
+    const net = this.cells.of(this.shapes.kindOf(cell.index)).netOf.get(layer)?.[place];
     return net === undefined ? 0 : this.netInCell(cell.index, net);
   }
 
   /** The net that one of the nets inside a placed cell is a part of, or 0 if it isn't large. */
   netInCell(cell: number, inside: number): number {
-    const { index, flipY } = this.shapes.cellAt(cell);
-    const { rail } = this.cells.of(index).nets[inside];
+    // Those off the rows are also shapes outside of cells.
+    if (!this.shapes.isInRow(cell)) return 0;
+    const { cells, index, copy } = this.shapes.storedCell(cell);
+    const { rail } = this.cells.of(cells.kindOf(index)).nets[inside];
     if (rail === NO_RAIL) return 0;
-    const isTop = (rail === HIGH_RAIL) !== flipY;
-    const { rails } = this;
-    for (let at = 0; at < rails.length; at += RAIL.numbers) {
-      const isIn = rails[at + RAIL.first] <= cell && cell < rails[at + RAIL.end];
-      if (isIn && rails[at + RAIL.place] % 2 === Number(isTop)) return rails[at + RAIL.net];
-    }
-    return 0;
+    const isTop = (rail === HIGH_RAIL) !== cells.isFlipped(index);
+    const row = cells.group.firstRow + cells.rowOf(index);
+    const at = findRail(this.rails, index, row * 2 + (isTop ? 1 : 0));
+    if (at === null) return 0;
+    return this.meanings[(copy + 1) * PER_COPY + this.rails[at + RAIL.number]];
   }
 }
 
@@ -203,50 +210,69 @@ export function* findLargeNets(
 }
 
 /**
- * Connects the islands of the design, those in every copy of a macro, and the rails of cells. All of
- * them are nodes, and those that are connected have the same root.
+ * Connects the islands and rails of the design with those in every copy of a macro. What is connected within
+ * one of them is one node. Nodes that are connected have the same root.
  */
 class NetGraph {
-  private readonly design: Islands;
-  private readonly macros: Islands[];
-  /** The layers that can touch anything outside of cells. */
-  private readonly touching: Set<number>;
-  /** As in `LargeNets.rails`, but with the node instead of the net. */
-  private readonly rails: number[] = [];
+  /** The design, and then the macros. */
+  private readonly blocks: BlockNets[];
   /** For each node one that is closer to the root. That of the root is itself. */
   private readonly parents: number[] = [];
-  /** The nodes of islands, by what `placeOf` takes apart. */
+  /** The nodes, by what `placeOf` takes apart. */
   private readonly nodes = new Map<number, number>();
-  /** Which islands of two macros touch, for each way that they lie on each other. */
+  /** Which islands and rails of two macros touch, for each way that they lie on each other. */
   private readonly contacts = new Map<string, Contacts>();
+  /** The boxes around the copies of macros, with their rows. */
+  private readonly boxes: Int32Array;
+  private readonly map: BoxMap;
 
   constructor(
     private readonly shapes: PlacedShapes,
     private readonly cells: CellNets,
   ) {
-    this.design = new Islands(shapes.design, cells.neighbors);
-    this.macros = shapes.macros.map((own) => new Islands(own, cells.neighbors));
-    const all = [this.design, ...this.macros];
-    this.touching = new Set(
-      cells.layers.filter((layer) => all.some((islands) => islands.canTouch(layer))),
+    const { copies, rows, layout } = shapes;
+    const { groups, placedGroups } = layout;
+    const groupsIn = [shapes.design, ...shapes.macros].map(() => new Set<number>());
+    this.boxes = copies.boxes.slice();
+    for (let at = 0; at < placedGroups.length; at += PLACED_NUMBERS) {
+      const [group, copy] = placedGroups.subarray(at + COPY_NUMBERS, at + PLACED_NUMBERS);
+      groupsIn[copy < 0 ? 0 : copies.macroOf[copy] + 1].add(group);
+      if (copy < 0) continue;
+      const [x0, y0, x1, y1] = boxOfCopy(groups[group].extent, placedGroups, at);
+      const own = this.boxOf(copy);
+      const box = [
+        ...[Math.min(own[0], Math.floor(x0)), Math.min(own[1], Math.floor(y0))],
+        ...[Math.max(own[2], Math.ceil(x1)), Math.max(own[3], Math.ceil(y1))],
+      ];
+      this.boxes.set(box, copy * 4);
+    }
+    this.map = new BoxMap(this.boxes);
+    this.blocks = [shapes.design, ...shapes.macros].map(
+      (own, i) =>
+        new BlockNets(
+          own,
+          [...groupsIn[i]].sort((a, b) => a - b).map((group) => rows[group]),
+          cells,
+        ),
     );
   }
 
-  /** Finds the rails of all rows, and what touches them. */
+  /** Finds the rails of all rows, and what touches them. Those of macros are only searched once. */
   *addRails(onAdded: OnShare): Generator<void> {
-    const { rows } = this.shapes.stored;
-    let below: number[] = [];
-    for (let row = 0; row + 1 < rows.length; row++) {
-      const sides = [false, true].map((isTop) => this.railsIn(row, isTop));
-      this.joinRows(below, sides[0]);
-      below = sides[1];
+    const total = this.blocks.reduce((sum, { cellCount }) => sum + cellCount, 0);
+    let done = 0;
+    const onCells = (count: number) => {
+      done += count;
+      onAdded(done / total);
+    };
+    const roots: number[][] = [];
+    for (const block of this.blocks) {
+      yield* block.addRails(onCells);
+      roots.push([...block.rootsOfRails()]);
+    }
+    for (let copy = -1; copy < this.shapes.copies.count; copy++) {
+      for (const root of roots[this.blockOf(copy)]) this.nodeOf(copy, root);
       yield;
-      for (let cell = rows[row]; cell < rows[row + 1]; cell += CELLS_PER_STEP) {
-        const end = Math.min(cell + CELLS_PER_STEP, rows[row + 1]);
-        yield* this.joinTouching(this.boxesOfRails(row, cell, end, sides));
-        onAdded(end / rows[rows.length - 1]);
-        yield;
-      }
     }
   }
 
@@ -254,7 +280,7 @@ class NetGraph {
   *addPoint(layer: number, x: number, y: number): Generator<void> {
     const around: Box = [x - 1, y - 1, x + 1, y + 1];
     for (const copy of [-1, ...this.shapes.copiesAt(around)]) {
-      const islands = this.islandsIn(copy);
+      const { islands } = this.blocks[this.blockOf(copy)];
       for (const part of islands.partsIn(layer, this.shapes.toCopy(copy, around))) {
         for (const island of yield* islands.islandsOf(part)) this.nodeOf(copy, island);
       }
@@ -263,61 +289,71 @@ class NetGraph {
 
   /** Joins what touches where macros lie on the design or on each other. */
   *followIslands(): Generator<void> {
-    if (this.macros.length === 0) return;
+    if (this.shapes.copies.count === 0) return;
+    /** For each copy, those that touch it. */
+    const near = new Map<number, { other: number; contacts: Contacts[0] }[]>();
     let steps = 0;
     // This also goes through those that are added in the meantime.
     for (const [place, node] of this.nodes) {
-      const [copy, island] = placeOf(place);
-      for (const other of this.copiesNear(copy)) {
-        const contacts = yield* this.contactsOf(copy, other);
-        contacts.get(island)?.forEach((island) => this.join(node, this.nodeOf(other, island)));
-        if (++steps % 200 === 0) yield;
+      const [copy, number] = placeOf(place);
+      let others = near.get(copy);
+      if (!others) {
+        near.set(copy, (others = []));
+        for (const other of this.copiesNear(copy)) {
+          const contacts = yield* this.contactsOf(copy, other);
+          if (contacts.size > 0) others.push({ other, contacts });
+        }
       }
+      for (const { other, contacts } of others) {
+        contacts.get(number)?.forEach((touched) => this.join(node, this.nodeOf(other, touched)));
+      }
+      if (++steps % 500 === 0) yield;
     }
   }
 
   /** Numbers the largest nets, and writes that into the shapes. */
   *number(names: NameFinder | null): Generator<void, LargeNets> {
     const { stored, copies } = this.shapes;
-    const { rails } = this;
-    const sizes = new Uint32Array(this.parents.length);
-    const cellCounts = new Uint32Array(this.parents.length);
-    for (let at = 0; at < rails.length; at += RAIL.numbers) {
-      cellCounts[this.rootOf(rails[at + RAIL.net])] +=
-        rails[at + RAIL.end] - rails[at + RAIL.first];
-    }
-    for (const [place, node] of this.nodes) {
-      sizes[this.rootOf(node)] += this.islandAt(place).shapeCount;
+    const parts = this.blocks.map((block) => block.parts());
+    for (const own of parts) {
+      for (const { islands } of own.values()) {
+        islands.sort((a, b) => b.shapeCount - a.shapeCount).splice(NAMED_ISLANDS);
+      }
     }
     yield;
-    const sizeOf = (root: number) => sizes[root] + cellCounts[root];
+    const partAt = (copy: number, number: number) => parts[this.blockOf(copy)].get(number)!;
+    const sizes = new Float64Array(this.parents.length);
+    const cellCounts = new Float64Array(this.parents.length);
+    for (const [place, node] of this.nodes) {
+      const { shapeCount, cellCount } = partAt(...placeOf(place));
+      const root = this.rootOf(node);
+      sizes[root] += shapeCount + cellCount;
+      cellCounts[root] += cellCount;
+    }
+    yield;
     const roots = [...sizes.keys()]
-      .filter((node) => sizeOf(node) >= LEAST_SIZE)
-      .sort((a, b) => sizeOf(b) - sizeOf(a))
+      .filter((node) => sizes[node] >= LEAST_SIZE)
+      .sort((a, b) => sizes[b] - sizes[a])
       .slice(0, MOST_FOUND);
     const nets = new Map(roots.map((root, i) => [root, i + 1]));
-    const netOf = (node: number) => nets.get(this.rootOf(node)) ?? 0;
-    for (let at = 0; at < rails.length; at += RAIL.numbers) {
-      rails[at + RAIL.net] = netOf(rails[at + RAIL.net]);
-    }
     yield;
 
-    // For each island, its net in each copy that has it in one.
-    const inCopies = [this.design, ...this.macros].map(() => new Map<number, NetInCopy[]>());
+    // For each part of a block, its net in each copy that has it in one.
+    const inCopies = this.blocks.map(() => new Map<number, NetInCopy[]>());
     const placed = roots.map((): (PlacedIsland & { rank: number })[] => []);
     for (const [place, node] of this.nodes) {
-      const net = netOf(node);
+      const net = nets.get(this.rootOf(node)) ?? 0;
       if (net === 0) continue;
       const [copy, number] = placeOf(place);
-      const own = inCopies[copy < 0 ? 0 : copies.macroOf[copy] + 1];
+      const own = inCopies[this.blockOf(copy)];
       const known = own.get(number);
       if (known) known.push({ copy, net });
       else own.set(number, [{ copy, net }]);
-      // The names of the design count more than those in macros.
-      const island = this.islandAt(place);
-      const rank = island.shapeCount + (copy < 0 ? 2 ** 40 : 0);
       const largest = placed[net - 1];
-      if (largest.length < NAMED_ISLANDS || rank > largest.at(-1)!.rank) {
+      for (const island of partAt(copy, number).islands) {
+        // The names of the design count more than those in macros.
+        const rank = island.shapeCount + (copy < 0 ? 2 ** 40 : 0);
+        if (largest.length === NAMED_ISLANDS && rank <= largest.at(-1)!.rank) break;
         largest.push({ copy, island, rank });
         largest.sort((a, b) => b.rank - a.rank).splice(NAMED_ISLANDS);
       }
@@ -325,17 +361,27 @@ class NetGraph {
     yield;
 
     const meanings = new Uint16Array((copies.count + 1) * PER_COPY);
-    for (const [i, islands] of [this.design, ...this.macros].entries()) {
-      const numbers = numberIslands(inCopies[i], islands, meanings);
+    const rails = this.shapes.rows.map((): number[] => []);
+    for (const [i, block] of this.blocks.entries()) {
+      const byRoot = numberParts(inCopies[i], parts[i], meanings);
+      const numberOf = (number: number) => byRoot.get(block.rootOf(number)) ?? 0;
+      const numbers = Uint8Array.from(block.islands.all, (_, island) => numberOf(island));
+      for (const [k, own] of block.rails.entries()) {
+        for (let at = 0; at < own.length; at += RAIL.numbers) {
+          own[at + RAIL.number] = numberOf(own[at + RAIL.number]);
+        }
+        rails[this.shapes.rows.indexOf(block.groups[k])] = own;
+      }
+      yield;
       const layers = i === 0 ? stored.loose.map(({ tiles }) => tiles) : stored.macros[i - 1].layers;
       for (const [index, tiles] of layers.entries()) {
         const { layer } = stored.layout.loose[index];
-        yield* this.mark(islands, layer, tiles, numbers);
+        yield* this.mark(block.islands, layer, tiles, numbers);
       }
     }
     const all = roots.map((root, i) => ({ cellCount: cellCounts[root], islands: placed[i] }));
     const { cells, shapes } = this;
-    return new LargeNets(all, meanings, Uint32Array.from(rails), cells, shapes, names);
+    return new LargeNets(all, meanings, joinLists(rails), cells, shapes, names);
   }
 
   /** Writes the numbers of islands into the shapes on a layer. Tiles with mixed runs get larger. */
@@ -374,133 +420,22 @@ class NetGraph {
     return this.parents.push(this.parents.length) - 1;
   }
 
-  private nodeOf(copy: number, island: number): number {
-    const place = (copy + 1) * MOST_ISLANDS + island;
+  /** The node of an island or a rail in a copy, or in the design for -1. */
+  private nodeOf(copy: number, number: number): number {
+    const place = (copy + 1) * MOST_PARTS + this.blocks[this.blockOf(copy)].rootOf(number);
     let node = this.nodes.get(place);
     if (node === undefined) this.nodes.set(place, (node = this.addNode()));
     return node;
   }
 
-  /** Those of a copy, or of the design for -1. */
-  private islandsIn(copy: number): Islands {
-    return copy < 0 ? this.design : this.macros[this.shapes.copies.macroOf[copy]];
+  /** The index of the block that a copy is one of. */
+  private blockOf(copy: number): number {
+    return copy < 0 ? 0 : this.shapes.copies.macroOf[copy] + 1;
   }
 
-  private islandAt(place: number): Island {
-    const [copy, island] = placeOf(place);
-    return this.islandsIn(copy).all[island];
-  }
-
-  /** Finds the rails at one edge of a row. Returns where they are in the list. */
-  private railsIn(row: number, isTop: boolean): number[] {
-    const { rails } = this;
-    const { rows } = this.shapes.stored;
-    const found: number[] = [];
-    let before: { end: number; layers: number[] } | null = null;
-    for (let cell = rows[row]; cell < rows[row + 1]; cell++) {
-      const { index, flipY } = this.shapes.cellAt(cell);
-      const own = this.cells.of(index).rails[isTop !== flipY ? 1 : 0];
-      if (own.length === 0) {
-        before = null;
-        continue;
-      }
-      const [start, , end] = this.shapes.spaceOf(cell, row);
-      const layers = own.filter(({ isAcross }) => isAcross).map(({ layer }) => layer);
-      if (before?.end === start && before.layers.some((other) => layers.includes(other))) {
-        rails[found.at(-1)! + RAIL.end] = cell + 1;
-      } else {
-        found.push(rails.length);
-        rails.push(cell, cell + 1, row * 2 + (isTop ? 1 : 0), this.addNode());
-      }
-      before = { end, layers };
-    }
-    return found;
-  }
-
-  /** Joins rails that are on the same edge between two rows. Both lists go from left to right. */
-  private joinRows(below: number[], above: number[]): void {
-    let next = 0;
-    for (const lower of below) {
-      const [start, end] = this.spanOf(lower);
-      for (; next < above.length; next++) {
-        const [otherStart, otherEnd] = this.spanOf(above[next]);
-        if (otherStart >= end) break;
-        if (otherEnd > start) this.join(this.railNode(lower), this.railNode(above[next]));
-        // This one can also touch the next rail below.
-        if (otherEnd > end) break;
-      }
-    }
-  }
-
-  private railNode(rail: number): number {
-    return this.rails[rail + RAIL.net];
-  }
-
-  private spanOf(rail: number): [start: number, end: number] {
-    const row = this.rails[rail + RAIL.place] >> 1;
-    const [first, end] = [this.rails[rail + RAIL.first], this.rails[rail + RAIL.end]];
-    return [this.shapes.spaceOf(first, row)[0], this.shapes.spaceOf(end - 1, row)[2]];
-  }
-
-  /** Lists the rails in some cells of a row, and all that is connected to them there. */
-  private boxesOfRails(row: number, first: number, end: number, sides: number[][]): OuterBox[] {
-    const boxes: OuterBox[] = [];
-    const canTouch = ({ layer }: { layer: number }) => this.touching.has(layer);
-    for (const [side, rails] of sides.entries()) {
-      let next = 0;
-      // The same rails of cells side by side are one box.
-      let open: OuterBox[] = [];
-      for (let cell = first; cell < end; cell++) {
-        while (next < rails.length && this.rails[rails[next] + RAIL.end] <= cell) next++;
-        if (next === rails.length || this.rails[rails[next] + RAIL.first] > cell) continue;
-        const node = this.railNode(rails[next]);
-        const { index, flipY } = this.shapes.cellAt(cell);
-        const own = side === (flipY ? 0 : 1) ? 1 : 0;
-        const kind = this.cells.of(index);
-        const place = this.shapes.placeIn(cell, row);
-        const added = kind.rails[own].filter(canTouch).map(({ layer, box: inCell }): OuterBox => {
-          const box = place(inCell);
-          const known = open.find(
-            (other) =>
-              other.node === node &&
-              other.layer === layer &&
-              other.box[1] === box[1] &&
-              other.box[3] === box[3] &&
-              other.box[2] >= box[0],
-          );
-          if (!known) {
-            const rail = { layer, box, node };
-            boxes.push(rail);
-            return rail;
-          }
-          known.box[2] = Math.max(known.box[2], box[2]);
-          return known;
-        });
-        open = added;
-        for (const other of kind.besideRails[own]) {
-          if (canTouch(other)) boxes.push({ layer: other.layer, box: place(other.box), node });
-        }
-      }
-    }
-    return boxes;
-  }
-
-  /** Joins the nodes of boxes with all islands that touch these. */
-  private *joinTouching(boxes: OuterBox[]): Generator<void> {
-    for (const [island, node] of yield* this.design.touchingAny(boxes)) {
-      this.join(node, this.nodeOf(-1, island));
-    }
-    if (this.macros.length === 0 || boxes.length === 0) return;
-    const { copies } = this.shapes;
-    for (const copy of this.shapes.copiesAt(grow(extentOf(boxes.map(({ box }) => box))))) {
-      const extent = grow([...copies.boxes.subarray(copy * 4, copy * 4 + 4)] as Box);
-      const near = boxes
-        .filter(({ box }) => overlaps(box, extent))
-        .map(({ layer, box, node }) => ({ layer, box: this.shapes.toCopy(copy, box), node }));
-      for (const [island, node] of yield* this.islandsIn(copy).touchingAny(near)) {
-        this.join(node, this.nodeOf(copy, island));
-      }
-    }
+  private boxOf(copy: number): Box {
+    const [x0, y0, x1, y1] = this.boxes.subarray(copy * 4, copy * 4 + 4);
+    return [x0, y0, x1, y1];
   }
 
   /** The copies that something in a copy can touch, or in the design, which is -1. */
@@ -510,12 +445,13 @@ class NetGraph {
       return;
     }
     yield -1;
-    for (const other of this.shapes.copiesAt(grow(this.shapes.boxOfCopyAt(copy)))) {
-      if (other !== copy) yield other;
-    }
+    const near = new Set<number>();
+    this.map.find(grow(this.boxOf(copy)), (other) => void near.add(other));
+    near.delete(copy);
+    yield* near;
   }
 
-  /** Which islands of the second touch those of the first, by the number of those. */
+  /** What of the second touches islands and rails of the first, by the roots of those. */
   private *contactsOf(copy: number, other: number): Generator<void, Contacts[0]> {
     const key = this.relationOf(copy, other);
     const known = this.contacts.get(key);
@@ -542,46 +478,65 @@ class NetGraph {
   }
 
   private areaOf(copy: number): number {
-    const [x0, y0, x1, y1] = this.shapes.boxOfCopyAt(copy);
+    const [x0, y0, x1, y1] = this.boxOf(copy);
     return (x1 - x0) * (y1 - y0);
   }
 
   /** Goes through everything in the outer one that is where the inner one is. */
   private *findContacts(outer: number, inner: number): Generator<void, Contacts> {
     const { shapes } = this;
-    const [own, others] = [this.islandsIn(outer), this.islandsIn(inner)];
+    const [own, others] = [outer, inner].map((copy) => this.blocks[this.blockOf(copy)]);
     const found: Contacts = [new Map(), new Map()];
-    let [x0, y0, x1, y1] = grow(shapes.boxOfCopyAt(inner));
+    const add = (a: number, b: number) => {
+      const [first, second] = [own.rootOf(a), others.rootOf(b)];
+      addTo(found[0], first, second);
+      addTo(found[1], second, first);
+    };
+    let [x0, y0, x1, y1] = grow(this.boxOf(inner));
     if (outer >= 0) {
-      const box = grow(shapes.boxOfCopyAt(outer));
+      const box = grow(this.boxOf(outer));
       [x0, y0] = [Math.max(x0, box[0]), Math.max(y0, box[1])];
       [x1, y1] = [Math.min(x1, box[2]), Math.min(y1, box[3])];
     }
-    const layers = this.cells.layers.filter((layer) => own.has(layer) && others.canTouch(layer));
-    for (const layer of layers) {
+    const layers = this.cells.layers.filter(
+      (layer) =>
+        own.islands.has(layer) && (others.islands.canTouch(layer) || others.canTouchRails(layer)),
+    );
+    const eachWindow = function* (): Generator<Box> {
       for (let y = y0; y < y1; y += WINDOW) {
         for (let x = x0; x < x1; x += WINDOW) {
-          const window: Box = [x, y, Math.min(x + WINDOW, x1), Math.min(y + WINDOW, y1)];
-          for (const part of own.partsIn(layer, shapes.toCopy(outer, window))) {
-            const box = shapes.toCopy(inner, shapes.fromCopy(outer, boxOf(part)));
-            const touched = yield* others.touching(layer, box);
-            if (touched.size === 0) continue;
-            for (const a of yield* own.islandsOf(part)) {
-              for (const b of touched) {
-                addTo(found[0], a, b);
-                addTo(found[1], b, a);
-              }
-            }
-          }
-          yield;
+          yield [x, y, Math.min(x + WINDOW, x1), Math.min(y + WINDOW, y1)];
         }
       }
+    };
+    for (const layer of layers) {
+      for (const window of eachWindow()) {
+        for (const part of own.islands.partsIn(layer, shapes.toCopy(outer, window))) {
+          const box = shapes.toCopy(inner, shapes.fromCopy(outer, boxOf(part)));
+          const touched = yield* others.islands.touching(layer, box);
+          for (const rail of others.railsTouching(layer, box)) touched.add(rail);
+          if (touched.size === 0) continue;
+          for (const a of yield* own.islands.islandsOf(part)) for (const b of touched) add(a, b);
+        }
+        yield;
+      }
+    }
+    if (own.groups.length === 0) return found;
+    for (const window of eachWindow()) {
+      const rails = own.railsNear(shapes.toCopy(outer, window)).map(({ layer, box, node }) => ({
+        ...{ layer, node, box: shapes.toCopy(inner, shapes.fromCopy(outer, box)) },
+      }));
+      for (const [island, rail] of yield* others.islands.touchingAny(rails)) add(rail, island);
+      for (const { layer, box, node } of rails) {
+        for (const rail of others.railsTouching(layer, box)) add(node, rail);
+      }
+      yield;
     }
     return found;
   }
 }
 
-/** For each island of one, the islands of the other that touch it, and the other way round. */
+/** For each part of one, by its root, the parts of the other that touch it, and the other way round. */
 type Contacts = [Map<number, Set<number>>, Map<number, Set<number>>];
 
 function addTo(map: Map<number, Set<number>>, key: number, value: number): void {
@@ -590,19 +545,18 @@ function addTo(map: Map<number, Set<number>>, key: number, value: number): void 
   else map.set(key, new Set([value]));
 }
 
-function placeOf(place: number): [copy: number, island: number] {
-  return [Math.floor(place / MOST_ISLANDS) - 1, place % MOST_ISLANDS];
+function placeOf(place: number): [copy: number, number: number] {
+  return [Math.floor(place / MOST_PARTS) - 1, place % MOST_PARTS];
 }
 
-function extentOf(boxes: Box[]): Box {
-  const extent: Box = [Infinity, Infinity, -Infinity, -Infinity];
-  for (const box of boxes) {
-    extent[0] = Math.min(extent[0], box[0]);
-    extent[1] = Math.min(extent[1], box[1]);
-    extent[2] = Math.max(extent[2], box[2]);
-    extent[3] = Math.max(extent[3], box[3]);
+function joinLists(lists: number[][]): Uint32Array {
+  const joined = new Uint32Array(lists.reduce((sum, { length }) => sum + length, 0));
+  let next = 0;
+  for (const list of lists) {
+    joined.set(list, next);
+    next += list.length;
   }
-  return extent;
+  return joined;
 }
 
 function grow([x0, y0, x1, y1]: Box): Box {
@@ -615,31 +569,33 @@ interface NetInCopy {
 }
 
 /**
- * Chooses the numbers for the islands of a macro or of the design. Those that are on the same net in
- * every copy share one. Writes to `meanings` what they are in each copy, as in `LargeNets`.
+ * Chooses the numbers for the parts of a macro or of the design, by their roots. Those that are on the same
+ * net in every copy share one. Writes to `meanings` what they are in each copy, as in `LargeNets`.
  */
-function numberIslands(
+function numberParts(
   nets: Map<number, NetInCopy[]>,
-  { all }: Islands,
+  parts: Map<number, Part>,
   meanings: Uint16Array,
-): Uint8Array {
-  const alike = new Map<string, { islands: number[]; size: number }>();
-  for (const [island, own] of nets) {
+): Map<number, number> {
+  const alike = new Map<string, { roots: number[]; size: number }>();
+  for (const [root, own] of nets) {
     const key = own
       .sort((a, b) => a.copy - b.copy)
       .map(({ copy, net }) => `${copy}:${net}`)
       .join();
-    const known = alike.get(key) ?? { islands: [], size: 0 };
+    const known = alike.get(key) ?? { roots: [], size: 0 };
     alike.set(key, known);
-    known.islands.push(island);
-    known.size += all[island].shapeCount;
+    known.roots.push(root);
+    const { shapeCount, cellCount } = parts.get(root)!;
+    known.size += shapeCount + cellCount;
   }
-  const numbers = new Uint8Array(all.length);
+  const numbers = new Map<number, number>();
   const largest = [...alike.values()].sort((a, b) => b.size - a.size).slice(0, MOST_NETS);
-  for (const [i, { islands }] of largest.entries()) {
-    for (const island of islands) numbers[island] = i + 1;
-    for (const { copy, net } of nets.get(islands[0])!)
+  for (const [i, { roots }] of largest.entries()) {
+    for (const root of roots) numbers.set(root, i + 1);
+    for (const { copy, net } of nets.get(roots[0])!) {
       meanings[(copy + 1) * PER_COPY + i + 1] = net;
+    }
   }
   return numbers;
 }

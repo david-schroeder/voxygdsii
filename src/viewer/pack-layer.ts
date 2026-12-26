@@ -1,6 +1,6 @@
 import { tracksOf, type Tracks } from "@/pdk/tech";
 
-import { CellCover } from "./cell-cover";
+import { CellCover, type CoveringRows } from "./cell-cover";
 import type { CellLibrary } from "./cell-library";
 import { clipJob, type Mask } from "./clip-layer";
 import {
@@ -39,10 +39,10 @@ export interface LayerJob {
   library: CellLibrary;
   /** Index into `Tech.layers`. */
   layer: number;
-  /** The corner of the first site, from the design's origin. */
+  /** The corner that everything counts from in the end, from the design's origin. */
   origin: { x: number; y: number };
-  /** All standard cells, as in `Layout.cells`, or null if they have nothing on this layer. */
-  cells: Int32Array | null;
+  /** The standard cells in rows. Null if they have nothing on this layer. */
+  cells: CoveringRows[] | null;
   /** Bins are 2 ** binBits units wide on all of a layer. */
   binBits: number;
   drawings: Drawing[];
@@ -171,9 +171,12 @@ export function cutJob({ job }: SplitLayer, { area, tiles }: LayerPart): LayerJo
   };
   if (!cells) return part;
   // Cells can only hide what lies within one row, but the row can reach far out of the window.
-  const row = library.tech.site.height / library.nmPerUnit;
-  const rows: Box = [-Infinity, bottom / row - 2, Infinity, top / row + 1];
-  return { ...part, cells: pairsIn([cells], rows) };
+  const height = library.tech.site.height / library.nmPerUnit;
+  const near = cells.map(({ origin, cells }): CoveringRows => {
+    const [low, high] = [window[1], window[3]].map((y) => (y - origin.y) / height);
+    return { origin, cells: pairsIn([cells], [-Infinity, low - 2, Infinity, high + 1]) };
+  });
+  return { ...part, cells: near.filter(({ cells }) => cells.length > 0) };
 }
 
 /** How many shapes a job has, with those of its masks. */
@@ -241,7 +244,7 @@ class LayerSource {
   /** In grid units. Null if the layer has none. */
   private readonly tracks: Tracks | null;
   /** Finds what standard cells hide. */
-  private readonly cover: CellCover | null;
+  private readonly covers: CellCover[];
   private readonly isVia: boolean;
   /** With all outlines cut into rectangles. */
   readonly drawings: Drawing[];
@@ -260,7 +263,9 @@ class LayerSource {
     const inNm = tracksOf(tech, tech.layers[layer]);
     this.tracks = inNm && toUnits(inNm, nmPerUnit);
     this.isVia = tracks !== undefined && "of" in tracks;
-    this.cover = cells && !canSkipCover ? new CellCover(library, cells, layer, origin) : null;
+    this.covers = canSkipCover
+      ? []
+      : (cells ?? []).map((rows) => new CellCover(library, rows, layer));
     ({ drawings: this.drawings, slantedCount: this.slantedCount } = withoutOutlines(job.drawings));
     this.grid = grid ?? {
       ...{ layer, binBits: job.binBits },
@@ -350,7 +355,7 @@ class LayerSource {
             const [x, y] = [chunk[i], chunk[i + 1]];
             const track = trackAt(tracks, edge + chunk[i + 1 - along]);
             if (track === null) continue;
-            if (this.cover?.hides(first[0] + x, first[1] + y, first[2] + x, first[3] + y)) continue;
+            if (this.isHidden(first[0] + x, first[1] + y, first[2] + x, first[3] + y)) continue;
             const start = first[along] + chunk[i + along];
             finder.addWire(track, start, start + length);
           }
@@ -358,6 +363,11 @@ class LayerSource {
       });
     }
     return finder.finish();
+  }
+
+  private isHidden(x0: number, y0: number, x1: number, y1: number): boolean {
+    for (const cover of this.covers) if (cover.hides(x0, y0, x1, y1)) return true;
+    return false;
   }
 
   /**
@@ -398,11 +408,11 @@ class LayerSource {
     placeX: number,
     placeY: number,
   ): void {
-    const { tracks, cover } = this;
+    const { tracks } = this;
     const x = placeX - this.job.origin.x;
     const y = placeY - this.job.origin.y;
     const [x0, y0, x1, y1] = box;
-    if (cover?.hides(x0 + placeX, y0 + placeY, x1 + placeX, y1 + placeY)) {
+    if (this.isHidden(x0 + placeX, y0 + placeY, x1 + placeX, y1 + placeY)) {
       sink.addHidden(x0 + x, y0 + y);
       return;
     }

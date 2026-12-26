@@ -11,7 +11,7 @@ import { BoxMap } from "./box-map";
 import { CellNets, touches } from "./cell-nets";
 import { readDesign } from "./design";
 import { turnBox, type Box } from "./drawings";
-import { findLargeNets, splitRuns, type LargeNets } from "./large-nets";
+import { findLargeNets, RAIL_SHIFT, splitRuns, type LargeNets } from "./large-nets";
 import { PlacedShapes, type Owner } from "./placed-shapes";
 import { NameFinder } from "./shape-names";
 import { copyCell, storeForTest } from "./store-for-test";
@@ -235,36 +235,42 @@ test("follows rails through rows of cells", () => {
   // The output isn't power.
   expect(numbersAt(M1, 540, 700)).toEqual([0]);
 
-  // The shader finds the cells of each rail in lists behind those of the rows.
-  const railAt = (net: number | number[], edge: number) => {
-    const { rows } = nets.marksOf([net].flat());
+  // The shader finds the numbers of all rails in lists behind those of the rows.
+  const marks = [vss, vdd].map((net) => nets.marksOf([net]));
+  expect(marks.map((own) => own.nets)).toEqual([[vss], [vdd]]);
+  const [{ rows }] = marks;
+  expect(marks[1].rows).toBe(rows);
+  expect([...rows.subarray(0, ROWS + 1)]).toEqual([...stored.rows]);
+  const [low, high] = marks.map(({ masks }) => Math.log2(masks[0]));
+  const railsAt = (edge: number) => {
     const first = stored.rows.length + edge;
-    return [...rows.subarray(rows[first], rows[first + 1])];
+    const list = [...rows.subarray(rows[first], rows[first + 1])];
+    return Array.from({ length: list.length / 2 }, (_, i) => {
+      const end = list[i * 2 + 1];
+      return [list[i * 2], end % 2 ** RAIL_SHIFT, Math.floor(end / 2 ** RAIL_SHIFT)];
+    });
   };
-  for (const net of [vss, vdd]) {
-    expect(nets.marksOf([net]).nets).toEqual([net]);
-    expect([...nets.marksOf([net]).rows.subarray(0, ROWS + 1)]).toEqual([...stored.rows]);
-  }
-  // Both edges of rows 0 and 1, and the gap in the middle of a row.
-  expect([0, 1, 2, 3].map((edge) => railAt(vss, edge))).toEqual([[0, 100], [], [], [100, 200]]);
-  expect([0, 1, 2, 3].map((edge) => railAt(vdd, edge))).toEqual([[], [0, 50], [100, 150], []]);
-  // Both nets together.
-  const both = [0, 1, 2, 3].map((edge) => railAt([vss, vdd], edge));
-  expect(both).toEqual([
-    [0, 100],
-    [0, 50],
-    [100, 150],
-    [100, 200],
+  // Both edges of rows 0 and 1. There is a gap in the middle of a row, and nothing for the second net
+  // behind it.
+  expect([0, 1, 2, 3].map(railsAt)).toEqual([
+    [
+      [0, 50, low],
+      [50, 100, low],
+    ],
+    [[0, 50, high]],
+    [[100, 150, high]],
+    [
+      [100, 150, low],
+      [150, 200, low],
+    ],
   ]);
 
   // One bit tells which shapes in the cell belong to its lower rail, and another for the upper one.
   const marked = inCells.markRails();
   const { rectData } = stored.layout.library;
-  const [low, high] = [0, 1].map(
-    (side) => marked.filter((v, i) => i % 2 === side && v >= 2 ** 31).length,
-  );
-  expect(low).toBeGreaterThan(1);
-  expect(high).toBeGreaterThan(1);
+  for (const side of [0, 1]) {
+    expect(marked.filter((v, i) => i % 2 === side && v >= 2 ** 31).length).toBeGreaterThan(1);
+  }
   expect(marked.map((v) => v % 2 ** 31)).toEqual(rectData);
 });
 

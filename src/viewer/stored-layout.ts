@@ -20,7 +20,10 @@ import { binsPerTile, type SortedBatch, type SortedShapes, type Sorter } from ".
  */
 export interface StoredLayout {
   layout: Layout;
-  /** The first cell of each row, and all cells, as numbers like in `Layout.cells`. */
+  /**
+   * The first cell of each row, and all cells, as numbers like in `Layout.cells`. Those of all groups of rows
+   * follow each other.
+   */
   rows: Uint32Array;
   cells: Uint32Array;
   /** Where the tiles of all layers are. They count row by row. */

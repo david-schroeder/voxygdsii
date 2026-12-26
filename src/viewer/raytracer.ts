@@ -35,6 +35,7 @@ import {
   SQUARE_PIXELS,
   WORKGROUP_SIZE,
 } from "./raytracer.wgsl";
+import { hasGroups, listRows, type RowLists } from "./row-lists";
 import { Sorter } from "./sorter";
 import { DesignSorter, storeCells, visibleMaps, type StoredLayout } from "./stored-layout";
 import { TileCache, type CopyLists } from "./tile-cache";
@@ -58,6 +59,8 @@ const RAIL_VERSIONS = 4;
 const COLUMN_STEP = 64;
 /** Bindings can't be empty, and have to hold at least one of the structs that they are lists of. */
 const SMALLEST_BUFFER = 64;
+/** The size of the WGSL struct `Block`. */
+const BLOCK_NUMBERS = 18;
 /** Rays that hit the ground at a flat angle average up to this many places in a map. */
 const MAP_SAMPLES = 8;
 /** The height of hidden layers, which no ray through a cell can reach. In grid units. */
@@ -91,14 +94,20 @@ const TILES_PER_FRAME = 16e6;
 /** Rays that are up to so many times wider or narrower can use both of two maps, or shapes. */
 const MIX_FACTOR = 2 ** (LEVEL_MIX / 2);
 
-/** A layout in GPU memory. None of this depends on which layers are visible. */
 /** The placed cells of a layout on the GPU. */
 interface PlacedCells {
-  /** The first cell of each row, and the sorted cells. */
-  rows: GPUBuffer;
+  rows: RowsOnGpu;
+  /** The sorted cells. */
   cells: GPUBuffer;
 }
 
+/** The first cell of each row, and what finds the groups of rows. */
+interface RowsOnGpu {
+  buffer: GPUBuffer;
+  lists: Omit<RowLists, "numbers">;
+}
+
+/** A layout in GPU memory. None of this depends on which layers are visible. */
 interface Scene extends PlacedCells {
   stored: StoredLayout;
   center: Vector3;
@@ -110,7 +119,7 @@ interface Scene extends PlacedCells {
 interface ShownNet {
   marks: NetMarks;
   /** What replaces the scene's rows and pipeline. */
-  rows: GPUBuffer;
+  rows: RowsOnGpu;
   tracePipeline: GPUComputePipeline;
   /** What replaces the library's columns. */
   columns: GPUBuffer;
@@ -396,7 +405,7 @@ export class Raytracer {
     // Whoever shows a scene gets the error.
     this.compiled.catch(() => {});
     // Most layouts have no macros.
-    this.tracePipelineFor(false, false).catch(() => {});
+    this.tracePipelineFor({}).catch(() => {});
     this.hitsLayouts = { write: writeHits, read: readHits };
     this.netPass = new NetPass(device, writeHits);
     const usage = GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST;
@@ -429,7 +438,7 @@ export class Raytracer {
       tiles: scene?.tiles.buffer.size ?? 0,
       loadedTiles: scene?.tiles.loadedCount ?? 0,
       maps: visible ? visible.coverageBytes + visible.near.bytes : 0,
-      cells: scene ? scene.rows.size + scene.cells.size + (net?.rows.size ?? 0) : 0,
+      cells: scene ? scene.rows.buffer.size + scene.cells.size + (net?.rows.buffer.size ?? 0) : 0,
       libraries: libraries.reduce((sum, { size }) => sum + size, 0),
     };
   }
@@ -464,7 +473,8 @@ export class Raytracer {
 
   /** Gets ready to sort a design that is still being read. */
   sortDesign(plan: DesignPlan, tech: Tech): DesignSorter {
-    this.tracePipelineFor(plan.macros.length > 0, false).catch(() => {});
+    const { macros, hasGroups } = plan;
+    this.tracePipelineFor({ hasMacros: macros.length > 0, hasGroups }).catch(() => {});
     return new DesignSorter(this.sorter, this.mapper, plan, tech);
   }
 
@@ -489,7 +499,7 @@ export class Raytracer {
         // The rest is still being sorted, and needs memory for that.
         isPreview ? Math.min(PREVIEW_MEMORY, this.tileMemory) : this.tileMemory,
       ),
-      this.tracePipelineFor(stored.macros.length > 0, false),
+      this.tracePipelineFor(needsOf(stored)),
       this.compiled,
     ]);
     if (this.latestShow !== request) return tiles.destroy();
@@ -497,7 +507,7 @@ export class Raytracer {
     const { min, max } = stored.layout;
     this.placed ??= {
       source: stored.cells,
-      rows: this.createBuffer("rows", stored.rows as Uint32Array<ArrayBuffer>),
+      rows: this.uploadRows("rows", listRows(stored.layout, stored.rows)),
       cells: this.createBuffer("placed cells", stored.cells as Uint32Array<ArrayBuffer>),
     };
     const { rows, cells } = this.placed;
@@ -509,8 +519,18 @@ export class Raytracer {
     this.visible = this.prepareVisible(this.scene, hidden);
     this.restart();
   }
-  private tracePipelineFor(hasMacros: boolean, hasNet: boolean): Promise<GPUComputePipeline> {
-    const constants = { HAS_MACROS: hasMacros ? 1 : 0, HAS_NET: hasNet ? 1 : 0 };
+
+  private uploadRows(label: string, { numbers, ...lists }: RowLists): RowsOnGpu {
+    return { buffer: this.createBuffer(label, numbers), lists };
+  }
+
+  /** What isn't needed costs no time. */
+  private tracePipelineFor(needs: TraceNeeds): Promise<GPUComputePipeline> {
+    const constants = {
+      HAS_MACROS: needs.hasMacros ? 1 : 0,
+      HAS_NET: needs.hasNet ? 1 : 0,
+      HAS_GROUPS: needs.hasGroups ? 1 : 0,
+    };
     const key = Object.values(constants).join();
     const pipeline = this.tracePipelines.get(key) ?? this.createTracePipeline(constants);
     this.tracePipelines.set(key, pipeline);
@@ -572,7 +592,7 @@ export class Raytracer {
   }
 
   private freePlaced(): void {
-    this.placed?.rows.destroy();
+    this.placed?.rows.buffer.destroy();
     this.placed?.cells.destroy();
     this.placed = null;
   }
@@ -584,7 +604,7 @@ export class Raytracer {
   }
 
   private freeNet(): void {
-    this.net?.rows.destroy();
+    this.net?.rows.buffer.destroy();
     this.net?.columns.destroy();
     this.net = null;
   }
@@ -597,7 +617,7 @@ export class Raytracer {
     scene.tiles.takeNets();
     this.netMaps.clear();
     // Compiling takes a while, so don't wait until the first of them is highlighted.
-    this.tracePipelineFor(scene.stored.macros.length > 0, true).catch(() => {});
+    this.tracePipelineFor({ ...needsOf(scene.stored), hasNet: true }).catch(() => {});
     this.nearPipelineForNets().catch(() => {});
   }
 
@@ -633,7 +653,7 @@ export class Raytracer {
 
     const isOutdated = () => this.latestNet !== request || this.scene !== scene;
     const [tracePipeline, nearPipeline, drawn] = await Promise.all([
-      this.tracePipelineFor(scene.stored.macros.length > 0, true),
+      this.tracePipelineFor({ ...needsOf(scene.stored), hasNet: true }),
       this.nearPipelineForNets(),
       drawNetMaps(this.device, this.mapper, scene.stored, marks.masks, missing, isOutdated),
     ]);
@@ -652,11 +672,12 @@ export class Raytracer {
       return true;
     }
     this.freeNet();
-    const { columnCount } = scene.stored.layout.library;
+    const { layout } = scene.stored;
+    const { columnCount } = layout.library;
     const versionBytes = Math.ceil(columnCount / COLUMN_STEP) * COLUMN_STEP * COLUMN_BYTES;
     this.net = {
       ...{ marks, maps, tracePipeline, nearPipeline, hidden: null },
-      rows: this.createBuffer("rows with a net", marks.rows),
+      rows: this.uploadRows("rows with a net", listRows(layout, marks.rows, marks.masks)),
       columns: this.device.createBuffer({
         ...{ label: "columns with a net", usage: GPUBufferUsage.STORAGE },
         size: Math.max(RAIL_VERSIONS * versionBytes, SMALLEST_BUFFER),
@@ -996,7 +1017,8 @@ export class Raytracer {
       wanted.length > 0 ? (2 ** squareBits / SQUARE_PIXELS) * MIX_FACTOR : Infinity;
     const { UNIFORM } = GPUBufferUsage;
     const hasCells = !library.used.isSubsetOf(hidden);
-    const block = this.createBuffer("block", blockData(layout, hasCells), UNIFORM);
+    const { lists } = (this.net ?? scene).rows;
+    const block = this.createBuffer("block", blockData(layout, lists, hasCells), UNIFORM);
     const looseLayers = this.createBuffer(
       "loose layers",
       looseLayerData(stored, tiles.copyLists, hidden, this.net?.marks.masks[0] ?? 0),
@@ -1037,7 +1059,7 @@ export class Raytracer {
     const own = this.net ?? { rows, columns: this.upload(stored.layout.library).columns };
     return this.createGroup(
       this.sceneLayout,
-      [block, own.rows, cells, own.columns, looseLayers, tiles.buffer, covered],
+      [block, own.rows.buffer, cells, own.columns, looseLayers, tiles.buffer, covered],
       [
         ...[coverage.createView({ dimension: "2d-array" }), this.sampler],
         ...[{ buffer: near.uniforms }, near.texture.createView({ dimension: "2d-array" })],
@@ -1233,20 +1255,35 @@ function movingOffset(frame: number): [x: number, y: number] {
   return [digitsBehind(2), digitsBehind(3)];
 }
 
+/** What the pipeline for rays has to know about. */
+interface TraceNeeds {
+  hasMacros?: boolean;
+  hasGroups?: boolean;
+  hasNet?: boolean;
+}
+
+function needsOf({ layout, macros }: StoredLayout): TraceNeeds {
+  return { hasMacros: macros.length > 0, hasGroups: hasGroups(layout) };
+}
+
 /** The WGSL struct `Block`. */
 function blockData(
-  { library, cellHeights, sites, rowCount }: Layout,
+  { library, cellHeights, groups }: Layout,
+  { corner, size, bits, starts, listed, places, groups: firstGroup, rails }: RowsOnGpu["lists"],
   hasCells: boolean,
-): Float32Array<ArrayBuffer> {
+): ArrayBuffer {
   const { nmPerUnit, overhang, tech } = library;
-  return new Float32Array([
+  const numbers = new Int32Array(BLOCK_NUMBERS);
+  numbers.set([...corner, ...size, bits, starts, listed, places, firstGroup, rails], 8);
+  new Float32Array(numbers.buffer).set([
     // One unit more, so that rounding can't make a ray miss a cell it only just touches.
     ...[overhang.x + 1, overhang.y + 1],
     ...[tech.site.width / nmPerUnit, tech.site.height / nmPerUnit],
     ...cellHeights.map((nm) => nm / nmPerUnit),
     // Without rows, rays don't look for cells.
-    ...[sites, hasCells ? rowCount : 0],
+    ...[groups[0]?.sites ?? 0, hasCells ? (groups[0]?.rowCount ?? 0) : 0],
   ]);
+  return numbers.buffer;
 }
 
 /** The WGSL struct `Coverage`. */

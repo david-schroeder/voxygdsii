@@ -35,8 +35,10 @@ To launch the app and look at it, use the `run-viewer` skill.
   - `macros.ts` chooses large cells that repeat, like SRAMs, and finds their copies. `copy-list.ts`
     lists the copies in a design or in another macro. `changed-copies.ts` finds copies that look
     different, because something outside cuts them. `box-map.ts` finds boxes by where they are.
-  - `rows.ts` finds the rows that most standard cells are on, and those cells that aren't.
-    `flat-cells.ts` lists those, so that they can still be selected.
+  - `rows.ts` finds the grids that standard cells are on, puts those on the same grid into a group of
+    rows, and tells which cells are on none. `flat-cells.ts` lists those, so that they can still be
+    selected. `row-lists.ts` lists all places of groups for the GPU, and `row-cells.ts` finds the cells
+    of a group on the page.
   - `layout.ts` packs placed cells, in any order. It also makes rows of random cells.
   - `loose-layers.ts` cuts wires and boxes into square tiles, and packs them into batches for the GPU.
   - `cell-cover.ts` finds shapes that cells hide, like the lowest power rails.
@@ -65,7 +67,8 @@ To launch the app and look at it, use the `run-viewer` skill.
   - `pins.ts` finds the labels on the pins of standard cells. `named-layers.ts` tells which layers labels
     belong to.
   - `large-nets.ts` finds nets like those of power once, after a layout is shown, and numbers their
-    shapes. `islands.ts` finds what is connected within the design or a macro, and `cell-nets.ts` within
+    shapes. `islands.ts` finds which shapes are connected within the design or a macro, `block-nets.ts`
+    adds the rails of the cells there, and `cell-nets.ts` finds what is connected within
     a standard cell. `net-maps.ts` draws maps of such a net when it is selected.
   - `highlight.ts` draws the selected shapes over the image, and `outline.ts` finds their edges.
     `highlight.wgsl.ts` has the shaders.
@@ -111,24 +114,30 @@ To launch the app and look at it, use the `run-viewer` skill.
 - **three.js only provides the camera, controls and vector math.** Don't draw with it.
 - **`CellLibrary`, `Layout`, `LooseLayer` and the WGSL structs describe the same bytes.** Change them
   together.
-- **Rays find cells through the rows.** `intersectRows` gets the rows from the ray's path at cell
-  height, `intersectRow` finds the first cell by binary search and walks to its neighbors, and
-  `intersectCell` finds the shape. Shapes reach out of their row, so keep the overhang margins.
+- **Rays find cells through the rows.** `intersectRows` finds the groups of rows that a ray passes at cell
+  height, and `intersectGroup` the rows. `intersectRow` finds the first cell by binary search and walks to
+  its neighbors, and `intersectCell` finds the shape. Shapes reach out of their row, so keep the overhang
+  margins.
+- **Rows are in groups, and every group is stored once.** Rows run along x in the group's own space, starting
+  with a corner of its first site. `Layout.placedGroups` has where the groups are, and in a macro each has a
+  place per copy. For the search, rays are turned and moved like for copies of macros, and `outerSide` has
+  the direction before that, for the light. Layouts with a single group at the corner have pipelines without
+  all this (`HAS_GROUPS`).
 - **Everything outside the cells is "loose".** Each layer has two lists: wires, which fill a track
   from side to side, and boxes for all else. Keep it at two. Every list that a ray has to search
   costs time, even an empty one.
 - **Large cells that repeat are macros, and stored once.** `chooseMacros` picks those that save the
   most shapes, at any level of the file. A macro is like a small design with its own corner, tiles and
-  tracks. Its standard cells are in the rows of the design.
-- **All rows are on one grid,** that of most standard cells. Others can be in line with each other, like in
-  the second half of an SRAM, but not with that grid. `splitRows` takes them out, and they are drawn like
-  everything outside of cells. In a macro, that goes for cells that are off the grid in any of its copies, so
-  that they are still stored only once. To check that, compare a design with one where no cell counts as
-  standard.
+  tracks, and with groups of rows for its standard cells.
+- **Cells are in line if they are on the same grid** of sites and rows. `splitByGrid` makes a group for each
+  grid that has enough cells, like the second half of an SRAM, or a block that is turned. Too many groups
+  would slow down rays, so cells on other grids are drawn like everything outside of cells. To check that,
+  compare a design with one where no cell counts as standard. Groups also end after 2^17 sites, because cells
+  have no more bits for their place.
 - **Cells off the rows are known twice:** as shapes outside of cells, which is what gets drawn, and in lists
-  of places, once per macro. In `PlacedShapes`, they have numbers after those of the cells in rows, and
-  `OFF_ROWS` as their row. Use `kindOf` and `orientationOf` for cells that can be either. `cellAt` is only
-  for those in rows.
+  of places, once per macro. `PlacedShapes` numbers each place of a cell, first those in rows and then these,
+  which have `OFF_ROWS` as their row.
+  `kindOf` and `orientationOf` work for both, and `storedCell` only for those in rows.
 - **Macros can be inside of others, but only while loading.** A macro has the shapes that aren't in
   macros inside of it, and the design lists the copies at any depth. So the GPU knows nothing about
   levels: a ray that hits a block with SRAMs finds the block and the SRAM as two copies in one list.
@@ -301,9 +310,8 @@ To launch the app and look at it, use the `run-viewer` skill.
   OpenROAD.
 - **Macros are only searched once for large nets.** Their shapes have the same number in all copies, but
   it can stand for another net in each. `NetMarks.masks` has a bit per number for each copy, and rays get
-  it with the copy. Rails of cells aren't numbered, because all places share the shapes of a cell. A
-  shape in a cell only tells which rail it is on, and `NetMarks.rows` which cells have that one in the
-  net.
+  it with the copy. All places share the shapes of a cell, so a shape there only tells which rail it is on.
+  `NetMarks.rows` has the numbers of the rails of all rows in the same way, one list for all nets.
 - **Runs can have vias on several nets.** `splitRuns` takes them apart, so tiles can grow a bit.
   `TileCache` has spare room for that, and only copies tiles again if a net needs their numbers.
 - **Large nets come a moment later** (`LARGE_NET_DELAY`), because their maps take up to half a second, and

@@ -3,6 +3,14 @@ import type { Rect } from "@/gds/rects";
 import { rectsOn, type CellInfo, type CellLibrary } from "./cell-library";
 import { SITE_SHIFT, unpackCell } from "./layout";
 
+/** Standard cells in rows on one grid. */
+export interface CoveringRows {
+  /** The corner of the first site, from the design's origin. */
+  origin: { x: number; y: number };
+  /** Two numbers per cell, as in `Layout.cells`. */
+  cells: Int32Array;
+}
+
 /**
  * Finds shapes on one layer that can't be seen because they are inside the cells' own metal. For
  * example, routed designs draw the lowest power rails twice: once as a wire and once in every cell.
@@ -35,17 +43,10 @@ export class CellCover {
   /** By the index of the cell. */
   private readonly widths: Float64Array;
   private readonly lowest: number;
+  private readonly origin: { x: number; y: number };
 
-  /**
-   * Takes two numbers per cell, like those in `Layout.cells`. `origin` is the corner of the first
-   * site, from the design's origin.
-   */
-  constructor(
-    library: CellLibrary,
-    placed: ArrayLike<number>,
-    layer: number,
-    private readonly origin: { x: number; y: number },
-  ) {
+  constructor(library: CellLibrary, { origin, cells: placed }: CoveringRows, layer: number) {
+    this.origin = origin;
     this.infos = [...library.cells.values()];
     this.rects = this.infos.map((info) => rectsOn(library, info, layer));
     this.site = library.tech.site.width / library.nmPerUnit;

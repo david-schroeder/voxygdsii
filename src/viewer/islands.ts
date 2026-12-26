@@ -107,12 +107,13 @@ export class Islands {
    * side: all with the same height are searched at once.
    */
   *touchingAny(boxes: OuterBox[]): Generator<void, [island: number, node: number][]> {
-    const strips = new Map<number, OuterBox[]>();
+    const strips = new Map<number | string, OuterBox[]>();
     for (const own of boxes) {
       if (!this.canTouch(own.layer)) continue;
       const [, y0, , y1] = own.box;
-      // This is unique, because boxes in cells are at most 2 ** 16 units high.
-      const key = (y0 * 2 ** 17 + y1 - y0) * 64 + own.layer;
+      // Numbers are faster, but there are only enough of them for boxes that aren't higher than cells.
+      const isHigh = y1 - y0 >= 2 ** 17;
+      const key = isHigh ? [y0, y1, own.layer].join() : (y0 * 2 ** 17 + y1 - y0) * 64 + own.layer;
       const strip = strips.get(key);
       if (strip) strip.push(own);
       else strips.set(key, [own]);

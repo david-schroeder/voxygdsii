@@ -1,6 +1,7 @@
 import type { GdsFile } from "@/gds/parse";
 
 import type { readDesign } from "./design";
+import type { Layout } from "./layout";
 import {
   bitsOf,
   tilesIn,
@@ -10,6 +11,7 @@ import {
   type TileArea,
 } from "./loose-layers";
 import { boxOfCopy, COPY_NUMBERS } from "./macros";
+import { countRows } from "./rows";
 import type { StoredLayout, StoredTiles } from "./stored-layout";
 
 /** Sorts a design like the GPU does, but slowly and without maps. Tests have no GPU. */
@@ -31,17 +33,8 @@ export function storeForTest({
     ...[Math.min(...side(0)), Math.min(...side(1))],
     ...[Math.max(...side(2)), Math.max(...side(3))],
   ] as [number, number, number, number]);
-  const cells = Array.from({ length: layout.cellCount }, (_, i) => ({
-    bits: layout.cells[i * 2],
-    row: layout.cells[i * 2 + 1],
-  })).sort((a, b) => a.row - b.row || a.bits - b.bits);
-  const rows = Array.from(
-    { length: layout.rowCount + 1 },
-    (_, row) => cells.filter((cell) => cell.row < row).length,
-  );
   return {
-    ...{ layout, tiles, rows: Uint32Array.from(rows), maps: null, sortTime: 0 },
-    cells: Uint32Array.from(cells, ({ bits }) => bits),
+    ...{ layout, tiles, ...sortCells(layout), maps: null, sortTime: 0 },
     loose: layout.loose.map((grid) => ({
       tiles: sortTiles(grid, batches.get(grid.layer) ?? [], tiles),
       map: undefined as never,
@@ -55,6 +48,21 @@ export function storeForTest({
       return { tiles: area, layers: own };
     }),
   };
+}
+
+function sortCells({ cells, groups }: Layout): Pick<StoredLayout, "rows" | "cells"> {
+  let next = 0;
+  const sorted = groups.flatMap(({ firstRow, cellCount }) =>
+    Array.from({ length: cellCount }, () => {
+      const [bits, row] = [cells[next++], cells[next++]];
+      return { bits, row: firstRow + row };
+    }),
+  );
+  sorted.sort((a, b) => a.row - b.row || a.bits - b.bits);
+  const rows = new Uint32Array(countRows(groups) + 1);
+  for (const { row } of sorted) rows[row + 1]++;
+  for (let row = 1; row < rows.length; row++) rows[row] += rows[row - 1];
+  return { rows, cells: Uint32Array.from(sorted, ({ bits }) => bits) };
 }
 
 /** Adds a cell from another file, with the names in it. */

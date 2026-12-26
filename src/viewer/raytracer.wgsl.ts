@@ -2,8 +2,10 @@ import { MISSING_BLOCK, NEAR_MAPS_LOOKUP, NEAR_PIXELS } from "./near-maps.wgsl";
 import { MAX_OFFSETS } from "@/pdk/tech";
 
 import { COLUMN_LEVELS, FINEST_COLUMNS, GROUP_SIZE } from "./cell-library";
+import { RAIL_SHIFT } from "./large-nets";
 import { NET_SHIFT, TILE_BITS, TILE_SIZE, WIRE_END } from "./loose-layers";
 import { COPY_NUMBERS } from "./macros";
+import { GROUP_NUMBERS, PLACE_NUMBERS } from "./row-lists";
 import { BITS_OF, PHASE_OF, TURN_BACK } from "./sorter.wgsl";
 import { EMPTY, MACRO_NUMBERS, NOT_LOADED, TILE_HEADER } from "./tile-cache";
 
@@ -60,6 +62,8 @@ export const RAYTRACER_WGSL = /* wgsl */ `
 override HAS_MACROS = false;
 // Whether a large net is highlighted, like one of power.
 override HAS_NET = false;
+// Whether there are several groups of rows, or one that doesn't start at the corner of the design.
+override HAS_GROUPS = false;
 
 // Lengths are in grid units. x and y start at the corner of a site near the camera, so
 // that 32-bit numbers are precise enough wherever the camera is in a large layout.
@@ -110,16 +114,41 @@ struct OldCamera {
   forward: vec3f,
 }
 
-// The rows as a whole. Shapes reach out of their row or cell by up to the overhang.
+// The rows of all groups. Shapes reach out of their row or cell by up to the overhang.
 struct Block {
   overhang: vec2f,
   siteWidth: f32,
   rowHeight: f32,
   bottom: f32,
   top: f32,
-  // Length of the longest row.
+  // Length of the longest row in the first group, and how many it has. Without any cells, that is 0.
   sites: f32,
   rows: f32,
+  // A grid of squares that finds groups, from the corner of the design. RowLists describes the lists,
+  // which are behind the rows.
+  corner: vec2i,
+  size: vec2i,
+  bits: u32,
+  starts: u32,
+  listed: u32,
+  places: u32,
+  groups: u32,
+  rails: u32,
+}
+
+// The group of rows that a ray searches.
+struct RowFrame {
+  // The site and row where x and y of the ray start, and how far from their corner.
+  site: f32,
+  row: f32,
+  rest: vec2f,
+  firstRow: u32,
+  rows: i32,
+  sites: f32,
+  // As in Frame.
+  nets: u32,
+  // Whether the rows run along y.
+  isTurned: bool,
 }
 
 // What a layer has outside the cells. Wires lie on tracks, which repeat after a period, and
@@ -273,8 +302,9 @@ const TILTS = vec2f(0.7, 0.3);
 @group(2) @binding(0) var<uniform> block: Block;
 // The first cell of each row, and the number of cells. If a large net is highlighted, two numbers per
 // row and one more follow, for the rails at its lower and at its upper edge. They tell where in this
-// list the cells start whose rail there is part of the net: pairs of the first cell and the one after
-// the last, from left to right.
+// list the rails start that are there: pairs of the first cell and the one after the last, from left to
+// right. The highest three bits of the second one have the number of the net. The lists that find groups
+// of rows come last.
 @group(2) @binding(1) var<storage, read> rows: array<u32>;
 @group(2) @binding(2) var<storage, read> placed: array<u32>;
 // If a large net is highlighted, all columns come four times: without a rail that is part of it, with
@@ -342,6 +372,10 @@ var<private> isIncomplete = false;
 
 // What intersectLoose searches.
 var<private> frame: Frame;
+
+// What intersectGroup searches, and the direction of the ray outside of it.
+var<private> rowFrame: RowFrame;
+var<private> outerDirection: vec3f;
 
 fn rayFrom(origin: vec3f, towards: vec3f) -> Ray {
   // Keeps the inverse finite for rays that run along an axis.
@@ -441,14 +475,20 @@ fn intersectRects(ray: Ray, first: u32, count: u32, layer: u32, slab: Span,
 // What a pixel shows: 0 for the background, otherwise the layer + 1 and the side of
 // the box in bits 8 to 10. The sides are +x, -x, +y, -y, +z, -z. IS_NET and the rail are other
 // bits. For columns, it is IS_COLUMN and the color instead. The ray is the one seen from the cell, which may be
-// mirrored, and the direction is the original one.
+// mirrored, and the direction is that in the row.
 fn surfaceOf(ray: Ray, hit: Hit, direction: vec3f) -> u32 {
   let rect = rects[hit.rect];
   let low = vec3f(corner(rect.x), layers[hit.layer].bottom);
   let high = vec3f(corner(rect.y), layers[hit.layer].top);
   let near = min((low - ray.origin) * ray.inverse, (high - ray.origin) * ray.inverse);
   let rails = ((rect.x >> 31) * ON_LOW_RAIL) | ((rect.y >> 31) * ON_HIGH_RAIL);
-  return (hit.layer + 1) | (sideFacing(direction, lastAxis(near)) << 8) | rails;
+  return (hit.layer + 1) | (outerSide(direction, lastAxis(near)) << 8) | rails;
+}
+
+// The side across an axis of the rows that faces a ray, as seen from outside of them.
+fn outerSide(direction: vec3f, axis: u32) -> u32 {
+  if (!HAS_GROUPS) { return sideFacing(direction, axis); }
+  return sideFacing(outerDirection, select(axis, 1 - axis, rowFrame.isTurned && axis < 2));
 }
 
 // The side across an axis that faces a ray.
@@ -466,11 +506,17 @@ fn toCell(ray: Ray, cell: Cell, space: vec2f, flip: vec2<bool>) -> Ray {
 }
 
 fn startOf(index: u32) -> f32 {
-  return (f32(placed[index] >> 14) - camera.site) * block.siteWidth;
+  return startOfSite(f32(placed[index] >> 14));
+}
+
+fn startOfSite(site: f32) -> f32 {
+  if (!HAS_GROUPS) { return (site - camera.site) * block.siteWidth; }
+  return (site - rowFrame.site) * block.siteWidth - rowFrame.rest.x;
 }
 
 fn startOfRow(row: i32) -> f32 {
-  return (f32(row) - camera.row) * block.rowHeight;
+  if (!HAS_GROUPS) { return (f32(row) - camera.row) * block.rowHeight; }
+  return (f32(row) - rowFrame.row) * block.rowHeight - rowFrame.rest.y;
 }
 
 // Finds the last cell from first to end that starts at or before x, or else the first one.
@@ -557,7 +603,7 @@ fn intersectColumns(ray: Ray, cell: Cell, level: u32, index: u32, row: i32, spac
 
 // The average color of what a ray in this direction sees of the shapes in a column. How much
 // of each side it sees depends on the angle. The local direction is the one seen from the
-// cell, which may be mirrored.
+// cell, which may be mirrored, and the other one is that in the row.
 fn surfaceOfColumn(index: u32, local: vec3f, direction: vec3f) -> u32 {
   if (direction.z > 0) {
     return columnColor(unpack4x8unorm(columns[index].below).xyz);
@@ -581,7 +627,7 @@ fn surfaceOfColumn(index: u32, local: vec3f, direction: vec3f) -> u32 {
       side = mix(side, vec4f(unpack4x8unorm(columns[index].above).xyz, side.w), steep);
     }
     let visible = side.w * facing[axis];
-    color += visible * pow(side.xyz * lightOn(sideFacing(direction, axis)), vec3f(2.2));
+    color += visible * pow(side.xyz * lightOn(outerSide(direction, axis)), vec3f(2.2));
     area += visible;
   }
   return columnColor(pow(color / area, vec3f(1 / 2.2)));
@@ -617,13 +663,14 @@ fn intersectPlaced(ray: Ray, level: i32, index: u32, row: i32, noise: f32, span:
 // Which rails of a placed cell are part of the highlighted net: 1 for the lower one, as the cell has it
 // in the library, plus 2 for the upper one.
 fn railsInNet(index: u32, row: i32, isFlipped: bool) -> u32 {
-  let lower = select(0u, 1u, isRailInNet(index, u32(row) * 2));
-  let upper = select(0u, 1u, isRailInNet(index, u32(row) * 2 + 1));
+  let edge = (firstRow() + u32(row)) * 2;
+  let lower = select(0u, 1u, isRailInNet(index, edge));
+  let upper = select(0u, 1u, isRailInNet(index, edge + 1));
   return select(lower + 2 * upper, upper + 2 * lower, isFlipped);
 }
 
 fn isRailInNet(index: u32, edge: u32) -> bool {
-  let list = u32(block.rows) + 1 + edge;
+  let list = block.rails + edge;
   // Find the last pair that starts at or before the cell.
   var found = rows[list];
   var count = (rows[list + 1] - found) / 2;
@@ -634,7 +681,10 @@ fn isRailInNet(index: u32, edge: u32) -> bool {
     found = select(found, found + half * 2, goRight);
     count = select(half, count - half, goRight);
   }
-  return rows[found] <= index && index < rows[found + 1];
+  let end = rows[found + 1];
+  let nets = select(looseLayers.nets, rowFrame.nets, HAS_GROUPS);
+  return rows[found] <= index && index < extractBits(end, 0, ${RAIL_SHIFT})
+    && ((nets >> (end >> ${RAIL_SHIFT})) & 1) != 0;
 }
 
 // How far things reach out of their cell. Columns never do.
@@ -645,8 +695,8 @@ fn overhangAt(level: i32) -> vec2f {
 // Visits the cells of a row that the span passes, closest first.
 fn intersectRow(ray: Ray, level: i32, row: i32, noise: f32, span: Span,
                 nearest: ptr<function, Nearest>) {
-  let first = rows[row];
-  let end = rows[row + 1];
+  let first = rows[firstRow() + u32(row)];
+  let end = rows[firstRow() + u32(row) + 1];
   if (first == end) { return; }
   let toRight = ray.direction.x > 0;
   let overhang = overhangAt(level).x;
@@ -670,11 +720,18 @@ fn intersectRow(ray: Ray, level: i32, row: i32, noise: f32, span: Span,
 }
 
 fn rowCount() -> i32 {
-  return i32(block.rows);
+  return select(i32(block.rows), rowFrame.rows, HAS_GROUPS);
+}
+
+// The number of the group's first row in all groups together.
+fn firstRow() -> u32 {
+  return select(0u, rowFrame.firstRow, HAS_GROUPS);
 }
 
 fn rowAt(y: f32) -> i32 {
-  return clamp(i32(floor(y / block.rowHeight) + camera.row), 0, rowCount() - 1);
+  var row = floor(y / block.rowHeight) + camera.row;
+  if (HAS_GROUPS) { row = floor((y + rowFrame.rest.y) / block.rowHeight) + rowFrame.row; }
+  return clamp(i32(row), 0, rowCount() - 1);
 }
 
 // Which version of the cells to draw at a distance: -1 for the shapes, otherwise the one
@@ -689,16 +746,80 @@ fn levelAt(distance: f32, noise: f32) -> i32 {
 }
 
 // Finds the closest surface in all rows, up to a distance. Cells have a fixed height, so the
-// ray only passes over a short stretch of ground while it is among them. The rows there follow
-// from their fixed distance, and are visited closest first.
+// ray only passes over a short stretch of ground while it is among them.
 fn intersectRows(ray: Ray, noise: f32, end: f32) -> Nearest {
-  if (rowCount() == 0) { return Nearest(0, 0); }
+  if (block.rows == 0) { return Nearest(0, 0); }
   let heights = clipToHeights(ray, block.bottom, block.top, Span(0, end));
-  let low = vec2f(-camera.site * block.siteWidth, startOfRow(0));
-  let high = vec2f((block.sites - camera.site) * block.siteWidth, startOfRow(rowCount()));
-  let span = clipToRect(ray, low - block.overhang, high + block.overhang, heights);
+  var nearest = Nearest(heights.far, 0);
+  outerDirection = ray.direction;
+  var local = ray;
+  // Groups are found by going through the squares that the ray passes, closest first. There are few.
+  let low = vec2f(block.corner - cameraCorner());
+  let size = f32(1u << block.bits);
+  var span = heights;
+  if (HAS_GROUPS) { span = clipToRect(ray, low, low + vec2f(block.size) * size, heights); }
   if (span.near > span.far) { return Nearest(0, 0); }
+  let forward = ray.direction.xy > vec2f(0);
+  let step = select(vec2i(-1), vec2i(1), forward);
+  let ahead = select(vec2f(0), vec2f(1), forward);
+  let origin = ray.origin.xy - low;
+  var square = clamp(vec2i(floor((origin + span.near * ray.direction.xy) / size)), vec2i(0),
+                     max(block.size, vec2i(1)) - 1);
+  var isOver = false;
+  // The part of the ray in the square, and the groups that are left in it.
+  var near = -1.0;
+  var far = -1.0;
+  var next = 0u;
+  var last = 0u;
+  loop {
+    if (HAS_GROUPS) {
+      if (next == last) {
+        if (isOver || (nearest.surface != 0 && nearest.distance <= far)) { break; }
+        let leave = ((vec2f(square) + ahead) * size - origin) * ray.inverse.xy;
+        let first = block.starts + u32(square.y * block.size.x + square.x);
+        next = rows[first];
+        last = rows[first + 1];
+        square += select(vec2i(0, step.y), vec2i(step.x, 0), leave.x < leave.y);
+        isOver = min(leave.x, leave.y) >= span.far || any(square < vec2i(0))
+          || any(square >= block.size);
+        near = far;
+        far = select(max(near, min(leave.x, leave.y)), 1e30, isOver);
+        continue;
+      }
+      let place = block.places + rows[block.listed + next] * ${PLACE_NUMBERS};
+      let group = block.groups + rows[place + 3] * ${GROUP_NUMBERS};
+      next++;
+      // The bits above it are for the net.
+      let orientation = i32(rows[place + 2] & 7);
+      local = turnRay(ray, orientation);
+      let corner = vec2i(i32(rows[place]), i32(rows[place + 1]));
+      let start = turnBack(orientation, cameraCorner() - corner);
+      let unit = vec2i(vec2f(block.siteWidth, block.rowHeight));
+      // Rounds down, also below 0.
+      let first = vec2i(floor(vec2f(start) / vec2f(unit)));
+      rowFrame = RowFrame(f32(first.x), f32(first.y), vec2f(start - first * unit), rows[group],
+                          i32(rows[group + 1]), f32(rows[group + 2]), rows[place + 2] >> 8,
+                          (orientation & 1) != 0);
+    }
+    let sites = select(block.sites, rowFrame.sites, HAS_GROUPS);
+    let lowest = vec2f(startOfSite(0), startOfRow(0)) - block.overhang;
+    let highest = vec2f(startOfSite(sites), startOfRow(rowCount())) + block.overhang;
+    let bounds = clipToRect(local, lowest, highest, Span(span.near, min(span.far, nearest.distance)));
+    // Several squares list the same group. Only search it in the one where the ray enters it.
+    let isHere = !HAS_GROUPS || (bounds.near >= near && bounds.near < far);
+    if (isHere && bounds.near <= bounds.far) {
+      let found = intersectGroup(local, noise, bounds);
+      if (found.surface != 0) { nearest = found; }
+    }
+    if (!HAS_GROUPS) { break; }
+  }
+  if (nearest.surface == 0) { return Nearest(0, 0); }
+  return nearest;
+}
 
+// The same for one group. The rows that the ray passes follow from their fixed distance, and are visited
+// closest first.
+fn intersectGroup(ray: Ray, noise: f32, span: Span) -> Nearest {
   var nearest = Nearest(span.far, 0);
   let level = levelAt(span.near, noise);
   let step = select(-1, 1, ray.direction.y > 0);

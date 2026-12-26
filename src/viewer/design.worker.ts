@@ -8,6 +8,7 @@ import { unionOf, type Extent, type LooseLayer } from "./loose-layers";
 import { boxOfCopy, COPY_NUMBERS, type Macro } from "./macros";
 import { buffersOf, extentOf, type LayerBatch, type PackedLayer } from "./pack-layer";
 import { packLayers } from "./pack-layers";
+import { hasGroups } from "./row-lists";
 import { nameBuffers, type LayoutNames } from "./shape-names";
 
 export type DesignRequest =
@@ -35,6 +36,8 @@ export interface DesignPlan {
   /** Has all shapes outside the cells in it, from the corner of the first site. */
   extent: Extent | null;
   macros: Omit<Macro, "layers">[];
+  /** As `hasGroups` tells for the layout. */
+  hasGroups: boolean;
 }
 
 /**
@@ -73,7 +76,8 @@ self.onmessage = async ({ data }: MessageEvent<DesignRequest>) => {
   const { name, source, techs } = data;
   try {
     const { layout, collectNames } = await read(source, techs);
-    post({ kind: "layout", layout }, [layout.cells.buffer]);
+    // The page already has the cells.
+    post({ kind: "layout", layout: { ...layout, cells: new Uint32Array() } });
     const names = collectNames?.() ?? null;
     post({ kind: "names", names }, names ? nameBuffers(names) : []);
   } catch (error) {
@@ -103,7 +107,7 @@ async function read(source: string | File, techs: Tech[]) {
   const extents = [...jobs.map(extentOf), ...macros.map(extentOfCopies)];
   const binBits = all.map(({ job: { layer, binBits } }) => [layer, binBits] as const);
   const plan: DesignPlan = {
-    ...{ tech: techs.indexOf(tech), nmPerUnit: gds.nmPerUnit },
+    ...{ tech: techs.indexOf(tech), nmPerUnit: gds.nmPerUnit, hasGroups: hasGroups(start) },
     layers: [...new Map(binBits)].map(([layer, binBits]) => ({ layer, binBits })),
     extent: extents.length > 0 ? extents.reduce(unionOf) : null,
     macros: macros.map(({ name, corner, extent, copies, flatCells }) => ({

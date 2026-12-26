@@ -12,7 +12,8 @@ import { unpackCell, type Layout } from "./layout";
 import { unpackWire, type ShapeBatch } from "./loose-layers";
 import { COPY_NUMBERS } from "./macros";
 import type { LayerJob } from "./pack-layer";
-import { copyCell } from "./store-for-test";
+import { PlacedShapes } from "./placed-shapes";
+import { copyCell, storeForTest } from "./store-for-test";
 
 const [{ tech, cells, designs }] = PDKS;
 const load = (url: string) => parseGds(gunzipSync(readFileSync(`public${url}`)));
@@ -41,6 +42,29 @@ function countsOf({ layout: { loose, library }, batches }: Design) {
     }),
   );
 }
+/** The lowest and highest coordinates in the file. */
+function extentIn({ min, max, origin, library: { nmPerUnit } }: Layout) {
+  const inFile = (v: number, axis: number) => v + (origin[axis] ?? 0) * nmPerUnit;
+  return { min: min.map(inFile), max: max.map(inFile) };
+}
+
+/** All cells in rows, by what they are, where they are in the file and how they are turned. */
+function cellsIn(design: Design): string[] {
+  // Sorting everything else takes much longer.
+  const macros = design.layout.macros.map((macro) => ({ ...macro, layers: [] }));
+  const layout = { ...design.layout, loose: [], macros };
+  const shapes = new PlacedShapes(storeForTest({ ...design, layout }));
+  const { origin } = layout;
+  const found: string[] = [];
+  shapes.findCells([-1e9, -1e9, 1e9, 1e9], (index, row) => {
+    const place = shapes.spaceOf(index, row).map((v, i) => v + origin[i % 2]);
+    const { mirrored, quarterTurns } = shapes.orientationOf(index);
+    found.push([shapes.kindOf(index), ...place, mirrored, quarterTurns].join());
+  });
+  expect(found).toHaveLength(design.layout.cellCount);
+  return found.sort();
+}
+
 const skippedIn = ({ skipped, library }: Layout) =>
   Object.fromEntries(
     [...skipped.shapes].map(([layer, count]) => [library.tech.layers[layer].name, count]),
@@ -244,15 +268,11 @@ describe("readDesign", () => {
         (isRepeated) => readDesign(designOf(isRepeated, [], at), tech).layout,
       );
       expect(copies.macros.map(({ copies }) => copies.length / COPY_NUMBERS)).toEqual([8]);
-      const countsOf = ({ cellCount, flatCellCount, skipped }: Layout) => [
-        ...[cellCount, flatCellCount, skipped.cells],
-      ];
-      expect(countsOf(apart)).toEqual([15, 2, 0]);
-      // The macro has one list of shapes for all copies, so its cells are drawn flat in each.
-      expect(countsOf(copies)).toEqual([1, 16, 0]);
-      // Positions count from the first row, which isn't the same one.
-      const sizeOf = ({ min, max }: Layout) => max.map((v, axis) => v - min[axis]);
-      expect(sizeOf(copies)).toEqual(sizeOf(apart));
+      const countsOf = ({ cellCount, flatCellCount }: Layout) => [cellCount, flatCellCount];
+      // Two cells are too few for rows of their own.
+      expect(countsOf(apart)).toEqual([15, 2]);
+      expect(countsOf(copies)).toEqual([17, 0]);
+      expect(extentIn(copies)).toEqual(extentIn(apart));
     });
 
     test("are stored once, and count as often as they are placed", () => {
@@ -270,15 +290,14 @@ describe("readDesign", () => {
       expect(own.map(([layer]) => tech.layers[layer].name)).toEqual(["M5"]);
 
       const summary = ({ layout }: Design) => ({
-        ...{ min: layout.min, max: layout.max, rowCount: layout.rowCount },
-        // They can be in any order.
-        cells: Array.from({ length: layout.cells.length / 2 }, (_, i) =>
-          layout.cells.slice(i * 2, i * 2 + 2).join(),
-        ).sort(),
+        ...extentIn(layout),
         ...{ hidden: layout.hiddenCount, skipped: layout.skipped, count: layout.looseCount },
         layers: layout.loose.map(({ layer }) => layer).sort((a, b) => a - b),
       });
       expect(summary(copies)).toEqual(summary(apart));
+      // Cells of macros are only stored once.
+      expect(cellsIn(copies)).toEqual(cellsIn(apart));
+      expect(copies.layout.cells.length / 2).toBe(3);
       // Each block has a rail that its inverters hide.
       expect(copies.layout.hiddenCount).toBe(8);
     });
@@ -336,7 +355,9 @@ describe("readDesign", () => {
       const cut = (x: number) => rect(10, x, 10, x + 100, 70);
 
       test("are stored once, too", () => {
-        const [apart, copies] = [false, true].map((is) => readDesign(banks(is), tech).layout);
+        const designs = [false, true].map((is) => readDesign(banks(is), tech));
+        const [apart, copies] = designs.map(({ layout }) => layout);
+        expect(cellsIn(designs[1])).toEqual(cellsIn(designs[0]));
         expect(apart.macros).toHaveLength(0);
         const found = copies.macros.map(({ name, copies }) => [name, copies.length / COPY_NUMBERS]);
         expect(found).toEqual([
@@ -346,10 +367,10 @@ describe("readDesign", () => {
         // The bank only has what isn't in the blocks.
         const [bank] = copies.macros;
         expect(bank.layers.map(({ layer }) => tech.layers[layer].name)).toEqual(["V5"]);
-        for (const key of ["min", "max", "looseCount", "hiddenCount", "skipped"] as const) {
+        expect(extentIn(copies)).toEqual(extentIn(apart));
+        for (const key of ["looseCount", "hiddenCount", "skipped"] as const) {
           expect(copies[key], key).toEqual(apart[key]);
         }
-        expect(copies.cellCount).toBe(apart.cellCount);
         expect(copies.hiddenCount).toBe(16);
       });
 
@@ -389,7 +410,7 @@ describe("readDesign", () => {
       design([cell(0, 0), cell(162, 0), cell(900, 0, { angle: 90 }), cell(541, 0)]),
       tech,
     );
-    expect(layout).toMatchObject({ cellCount: 2, flatCellCount: 2, skipped: { cells: 0 } });
+    expect(layout).toMatchObject({ cellCount: 2, flatCellCount: 2 });
     const { boxCount } = layout.library.cells.get(INVERTER)!;
     expect(layout.looseCount).toBeGreaterThan(boxCount);
     // The names in them are those of pins, not of nets.
@@ -403,23 +424,14 @@ describe("readDesign", () => {
       Array.from({ length: count }, (_, i) => cell(x + i * 162, y));
     const countsOf = (...halves: number[][][]) => {
       const { layout } = readDesign(design(halves.flat()), tech);
-      return [layout.cellCount, layout.flatCellCount, layout.skipped.cells];
+      return [layout.cellCount, layout.flatCellCount];
     };
-    expect(countsOf(half(2, 0, 0), half(3, 20, 621))).toEqual([3, 2, 0]);
-    expect(countsOf(half(3, 0, 0), half(2, 20, 621))).toEqual([3, 2, 0]);
+    expect(countsOf(half(2, 0, 0), half(3, 20, 621))).toEqual([3, 2]);
+    expect(countsOf(half(3, 0, 0), half(2, 20, 621))).toEqual([3, 2]);
     // No cell is on the most common sites and the most common rows at once.
     const mixed = [half(2, 0, 0), half(2, 0, 621), half(3, 20, 351)];
-    expect(countsOf(...mixed)).toEqual([3, 4, 0]);
-    expect(countsOf(half(2, 20, 0), half(2, 0, 621))).toEqual([2, 2, 0]);
-  });
-
-  test("says so if rows are too long", () => {
-    // Positions in rows have 18 bits, and sites are 54 nm wide.
-    const [fits, wide] = [262_000, 290_000].map((site) =>
-      design([cell(0, 0), cell(site * 54, 0)], []),
-    );
-    expect(sortDesign(fits, tech).start.cellCount).toBe(2);
-    expect(() => sortDesign(wide, tech)).toThrow("Its rows are 15.7 mm long, and 14.2 mm fit");
+    expect(countsOf(...mixed)).toEqual([3, 4]);
+    expect(countsOf(half(2, 20, 0), half(2, 0, 621))).toEqual([2, 2]);
   });
 
   test("reads files without standard cells, or with nothing else", () => {
@@ -482,7 +494,7 @@ describe.skipIf(!existsSync(`public${designs[0].url}`))("gcd", () => {
 
   test("has all its cells in rows", () => {
     expect(gcd.cellCount).toBe(1432);
-    expect(gcd.skipped).toMatchObject({ cells: 0, other: 0 });
+    expect(gcd.skipped).toMatchObject({ other: 0 });
     expect(gcd.library.cells.size).toBe(44);
     // No two cells may overlap.
     const sites = [...gcd.library.cells.values()].map((cell) => cell.sites);
@@ -496,7 +508,7 @@ describe.skipIf(!existsSync(`public${designs[0].url}`))("gcd", () => {
       }
     }
     // Fillers close every gap.
-    expect(taken.size).toBe(gcd.rowCount * gcd.sites);
+    expect(taken.size).toBe(gcd.rowCount * gcd.groups[0].sites);
   });
 
   test("shows all of its shapes, except for those that cells hide", () => {
