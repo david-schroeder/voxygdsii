@@ -424,9 +424,43 @@ class LayerSource {
       return;
     }
     const isHorizontal = tracks?.direction === "horizontal";
-    if (edge === null) sink.addBox(x0 + x, y0 + y, x1 + x, y1 + y, isFill);
+    if (edge === null) this.addWithoutHidden(sink, box, isFill, placeX, placeY);
     else if (isHorizontal) sink.addWire(edge + y, x0 + x, x1 + x, isFill);
     else sink.addWire(edge + x, y0 + y, y1 + y, isFill);
+  }
+
+  /** Adds a box, without what cells hide of it. Long rails are often only visible in gaps between cells. */
+  private addWithoutHidden(
+    sink: ShapeSink,
+    [x0, y0, x1, y1]: Box,
+    isFill: boolean,
+    placeX: number,
+    placeY: number,
+  ): void {
+    const x = placeX - this.job.origin.x;
+    const y = placeY - this.job.origin.y;
+    const least = 2 ** this.grid.binBits;
+    // Shorter ones don't get any smaller by that.
+    if (this.covers.length === 0 || x1 - x0 <= least) {
+      sink.addBox(x0 + x, y0 + y, x1 + x, y1 + y, isFill);
+      return;
+    }
+    let visible: [start: number, end: number][] = [[x0 + placeX, x1 + placeX]];
+    for (const cover of this.covers) {
+      visible = visible.flatMap(([start, end]) =>
+        cover.visibleIn([start, y0 + placeY, end, y1 + placeY], least),
+      );
+    }
+    if (visible.length === 0) {
+      sink.addHidden(x0 + x, y0 + y);
+      return;
+    }
+    const { origin } = this.job;
+    const parts = visible.map(([start, end]): [number, number] => [
+      start - origin.x,
+      end - origin.x,
+    ]);
+    sink.addVisible([x0 + x, y0 + y, x1 + x, y1 + y], parts, isFill);
   }
 }
 

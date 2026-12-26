@@ -200,7 +200,10 @@ To launch the app and look at it, use the `run-viewer` skill.
   place a few cells millions of times, so work and memory per place are what loading time is made
   of. Don't create objects or look things up by name for each.
 - **Shapes that cells hide are dropped**, and counted in `Layout.hiddenCount`. Only what lies fully
-  inside the metal of the cells in one row is hidden.
+  inside the metal of the cells in one row is hidden. Of long boxes, `visibleIn` keeps what is visible,
+  and they still count as one shape. Otherwise, a rail across a chip would be stored as a box per bin in
+  every tile, just because it is visible in one gap. What replaces a rail has to stay connected, or
+  supplies fall apart.
 - **`keepInside` and `cutBy` apply across cells.** Blocks like SRAMs draw fins, gates and gate cuts in
   different cells, so `clipJob` works on the placed shapes of all of them, and of standard cells next
   to them. It doesn't work the other way: standard cells are shared by all their places, so nothing

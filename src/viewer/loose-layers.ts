@@ -283,6 +283,8 @@ export interface ShapeSink {
   /** Adds a number of such shapes that are equal and one step apart. */
   addRun(edge: number, start: number, shapes: number, repeat: Repeat): void;
   addBox(x0: number, y0: number, x1: number, y1: number, isFill: boolean): void;
+  /** Adds what is left of a box if cells hide some of it: where each part starts and ends along x. */
+  addVisible(box: Extent, visible: [start: number, end: number][], isFill: boolean): void;
   /** Counts a box that can't be seen, given its lower left corner. */
   addHidden(x0: number, y0: number): void;
 }
@@ -365,6 +367,10 @@ abstract class TileCutter implements ShapeSink {
 
   addBox(x0: number, y0: number, x1: number, y1: number, isFill: boolean): void {
     this.cutBox(x0, y0, x1, y1, isFill);
+  }
+
+  addVisible([, y0, , y1]: Extent, visible: [start: number, end: number][], isFill: boolean): void {
+    for (const [start, end] of visible) this.cutBox(start, y0, end, y1, isFill);
   }
 
   /** Cuts a box along bins. */
@@ -675,6 +681,17 @@ export class LayerPacker extends TileCutter {
   }
 
   override addBox(x0: number, y0: number, x1: number, y1: number, isFill: boolean): void {
+    this.countBox(x0, y0, x1, y1);
+    super.addBox(x0, y0, x1, y1, isFill);
+  }
+
+  /** The box counts as one, with all of its area. */
+  override addVisible(box: Extent, visible: [start: number, end: number][], isFill: boolean): void {
+    this.countBox(...box);
+    super.addVisible(box, visible, isFill);
+  }
+
+  private countBox(x0: number, y0: number, x1: number, y1: number): void {
     if (this.isWanted[this.tileOfPoint(x0, y0)] === 1) {
       const { boxExtent, sums } = this;
       if (x0 < boxExtent[0]) boxExtent[0] = x0;
@@ -686,7 +703,6 @@ export class LayerPacker extends TileCutter {
       sums[1] += x1 - x0;
       sums[2] += y1 - y0;
     }
-    super.addBox(x0, y0, x1, y1, isFill);
   }
 
   /** Boxes are merged before they are cut. */
