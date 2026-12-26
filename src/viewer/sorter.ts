@@ -82,7 +82,10 @@ export interface SortedBatch extends ShapesOnGpu {
 }
 
 /** How many bins are side by side in a tile, and how many numbers a map of them has. */
-export function binsPerTile({ binBits }: LayerGrid): { bins: number; marks: number } {
+export function binsPerTile({ binBits }: Pick<LayerGrid, "binBits">): {
+  bins: number;
+  marks: number;
+} {
   const bins = 2 ** (TILE_BITS - binBits);
   return { bins, marks: (bins * bins) / 32 };
 }

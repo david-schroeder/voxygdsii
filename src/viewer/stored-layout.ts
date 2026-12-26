@@ -49,6 +49,8 @@ export interface StoredLayout {
 export type StoredTiles = Map<number, StoredTile>;
 
 export interface StoredTile {
+  /** How wide its bins are, as in `LayerGrid`. It can be different in each tile. */
+  binBits: number;
   /** `origin` is where its tracks begin, as in `TileTracks`. It can be another one in each tile. */
   wires: (SortedWires<Uint32Array> & { origin: number }) | null;
   boxes: SortedBoxes<Uint32Array> | null;
@@ -327,6 +329,7 @@ function cutTile(
   const ownWires = wires && cut(wires, wires.wires, grid.tracks!.perTile);
   const ownBoxes = boxes && cut(boxes, boxes.pieces, bins);
   return {
+    binBits: grid.binBits,
     wires: ownWires && {
       ...{ marks: ownWires.marks, starts: ownWires.starts, wires: ownWires.shapes },
       origin: grid.tracks!.origin,

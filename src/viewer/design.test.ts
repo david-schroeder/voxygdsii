@@ -526,25 +526,25 @@ describe.skipIf(!existsSync(`public${designs[0].url}`))("gcd", () => {
           "wires": 4541,
         },
         "M3": {
-          "pieces": 294,
+          "pieces": 222,
           "wires": 2699,
         },
         "M4": {
-          "pieces": 204,
+          "pieces": 174,
           "wires": 341,
         },
         "M5": {
-          "pieces": 222,
+          "pieces": 45,
           "wires": 73,
         },
         "M6": {
-          "pieces": 280,
+          "pieces": 42,
         },
         "V1": {
           "runs": 1590,
         },
         "V2": {
-          "pieces": 597,
+          "pieces": 521,
           "wires": 1585,
         },
         "V3": {
@@ -556,7 +556,7 @@ describe.skipIf(!existsSync(`public${designs[0].url}`))("gcd", () => {
           "runs": 35,
         },
         "V5": {
-          "pieces": 70,
+          "pieces": 36,
         },
       }
     `);

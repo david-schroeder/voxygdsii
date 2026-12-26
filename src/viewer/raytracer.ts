@@ -1358,7 +1358,7 @@ function looseLayerData(
 /** Writes the WGSL struct `LooseLayer`. */
 function writeLooseLayer(
   data: DataView,
-  { layer, binBits, tracks: inTiles }: LooseLayer,
+  { layer, tracks: inTiles }: LooseLayer,
   { tech, nmPerUnit }: CellLibrary,
   place: number,
 ): void {
@@ -1366,8 +1366,7 @@ function writeLooseLayer(
   data.setFloat32(0, bottom / nmPerUnit, true);
   data.setFloat32(4, (bottom + thickness) / nmPerUnit, true);
   data.setUint32(8, layer, true);
-  data.setUint32(32, binBits, true);
-  data.setUint32(36, place, true);
+  data.setUint32(32, place, true);
   if (!inTiles) return;
   const { tracks, perTile } = inTiles;
   const { direction, width, period, offsets } = tracks;

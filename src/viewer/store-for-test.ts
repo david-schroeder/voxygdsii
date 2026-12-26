@@ -83,6 +83,7 @@ function sortTiles(batches: PackedBatch[], area: TileArea): StoredTiles {
     for (let tile = 0; tile < tiles.length / 2; tile++) {
       const at = (tiles[tile * 2 + 1] - area.y) * area.columns + tiles[tile * 2] - area.x;
       stored.set(at, {
+        binBits: grid.binBits,
         wires: wires && sortWires(grid, wires, tile),
         boxes: boxes && sortBoxes(grid, boxes, tile),
       });

@@ -4,7 +4,7 @@ import { BITS_OF, PHASE_OF, TURN_BACK } from "./sorter.wgsl";
 /**
  * Measures how much of 4 x 4 squares the shapes of a layer cover that are in one tile. Positions count
  * from the corner of the tile. `layer` is a struct with what `Sizes` in the shader for maps has about
- * bins and tracks.
+ * tracks.
  *
  * The shader has to set `shapes`, and needs these functions for the lists of the tile:
  * `startOfTrack` and `startOfRow` return the first wire of a track and the first piece in a row of bins,
@@ -16,6 +16,8 @@ export const measureAreas = (layer: string) => /* wgsl */ `
 struct Shapes {
   hasWires: bool,
   hasBoxes: bool,
+  // Bins are 2 ** binBits units wide.
+  binBits: u32,
   // Where the first period of tracks begins.
   phase: i32,
   // Runs are rows of equal shapes that are this long and one step apart.
@@ -130,7 +132,7 @@ fn addWires(low: vec2i, high: vec2i, sign: f32) {
 // Adds what boxes cover of an area, without what wires cover, too. Boxes don't overlap each other.
 fn addBoxes(low: vec2i, high: vec2i) {
   let hasBoth = any(covered[0] + covered[1] + covered[2] + covered[3] > vec4f(0));
-  let bits = ${layer}.binBits;
+  let bits = shapes.binBits;
   let firstColumnBit = 4 * bits + 1;
   let firstBin = vec2u(low) >> vec2u(bits);
   let lastBin = vec2u(high - 1) >> vec2u(bits);

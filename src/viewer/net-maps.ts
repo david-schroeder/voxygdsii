@@ -95,7 +95,7 @@ function variantsOf(macros: Macro[], masks: Uint8Array): Variant[] {
 
 /**
  * Picks the shapes of a net. `mask` has a bit for each number that stands for it. Tiles where tracks begin at
- * different places are apart from each other.
+ * different places, or where bins aren't equally wide, are apart from each other.
  */
 export function pickNet(
   grid: LayerGrid,
@@ -111,14 +111,20 @@ export function pickNet(
     return count;
   };
   const found = [...tiles]
-    .map(([tile, { wires, boxes }]) => ({
-      ...{ tile, wires, boxes },
+    .map(([tile, { binBits, wires, boxes }]) => ({
+      ...{ tile, binBits, wires, boxes },
+      origin: wires?.origin ?? grid.tracks?.origin ?? 0,
       wireCount: countIn(wires?.wires),
       pieceCount: countIn(boxes?.pieces),
     }))
     .filter(({ wireCount, pieceCount }) => wireCount + pieceCount > 0);
   const { tracks } = grid;
-  const byOrigin = Map.groupBy(found, ({ wires }) => wires?.origin ?? tracks?.origin ?? 0);
+  const alike = Map.groupBy(found, ({ origin, binBits }) => `${origin},${binBits}`);
+
+  const gridOf = ({ origin, binBits }: (typeof found)[0]): LayerGrid => ({
+    ...{ ...grid, binBits },
+    tracks: tracks && { ...tracks, origin },
+  });
 
   type Lists = { starts: Uint32Array; shapes: Uint32Array } | null;
   const pick = (lists: Lists[], count: number, perTile: number): PickedList | null => {
@@ -144,8 +150,8 @@ export function pickNet(
     return { starts, shapes };
   };
   const sum = (counts: number[]) => counts.reduce((sum, count) => sum + count, 0);
-  return [...byOrigin].map(([origin, own]) => ({
-    grid: { ...grid, tracks: tracks && { ...tracks, origin } },
+  return [...alike.values()].map((own) => ({
+    grid: gridOf(own[0]),
     tiles: Int32Array.from(
       own.flatMap(({ tile }) => [x + (tile % columns), y + Math.floor(tile / columns)]),
     ),
@@ -157,7 +163,7 @@ export function pickNet(
     boxes: pick(
       own.map(({ boxes }) => boxes && { starts: boxes.starts, shapes: boxes.pieces }),
       sum(own.map(({ pieceCount }) => pieceCount)),
-      binsPerTile(grid).bins,
+      binsPerTile(own[0]).bins,
     ),
   }));
 }

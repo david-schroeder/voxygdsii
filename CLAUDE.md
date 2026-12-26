@@ -182,6 +182,10 @@ To launch the app and look at it, use the `run-viewer` skill.
   overlaps anything else, `splitRuns` takes the runs on that track apart.
 - **Boxes are cut along a grid of bins** and sorted by row and column. `intersectPieces` finds those in
   a bin.
+- **Each tile has bins of its own width,** and says so in its header. `chooseBins` takes the widest ones with
+  at most about one shape each. Rays get slower with more than that, and with narrower ones, long straps are
+  cut into several times as many pieces. `LooseLayer.binBits` is only the least width on a layer. A batch only has tiles
+  whose bins are alike.
 - **Boxes of a layer never overlap each other.** `LayerPacker` merges them, because cells next to each
   other often draw the same ones. So areas can be added up, and rays have less to search. Only fill
   stays apart. Boxes can still overlap wires.

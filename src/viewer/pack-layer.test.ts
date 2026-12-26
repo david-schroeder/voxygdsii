@@ -7,16 +7,17 @@ import { gdsFile, rect, reference } from "@/gds/test-file";
 import { PDKS } from "@/pdk";
 
 import { sortDesign } from "./design";
-import { bitsOf, TILE_BITS, TILE_SIZE, unpackWire, type ShapeBatch } from "./loose-layers";
+import { bitsOf, TILE_BITS, TILE_SIZE, unpackWire, type PackedBatch } from "./loose-layers";
 import { cutJob, joinParts, packLayer, splitLayer, type LayerJob } from "./pack-layer";
 
 const [{ tech, designs }] = PDKS;
 
 /** All that is in the tiles, in an order that doesn't depend on the batches. */
-function contentsOf(batches: ShapeBatch[], perTile: number, binBits: number): string[] {
-  const columnBits = TILE_BITS - binBits;
+function contentsOf(batches: PackedBatch[]): string[] {
   return batches
-    .flatMap(({ tiles, wires, boxes }) => {
+    .flatMap(({ grid: { binBits, tracks }, batch: { tiles, wires, boxes } }) => {
+      const perTile = tracks?.perTile ?? 1;
+      const columnBits = TILE_BITS - binBits;
       const nameOf = (place: number) => `${tiles[place * 2]}/${tiles[place * 2 + 1]}`;
       const all: string[] = [];
       for (let i = 0; i < (wires?.length ?? 0); i += 2) {
@@ -28,7 +29,8 @@ function contentsOf(batches: ShapeBatch[], perTile: number, binBits: number): st
         const { pieces, keys, indexBits } = boxes!;
         const row = bitsOf(keys[i], keys[i + 1], indexBits + columnBits, 32);
         const place = row >> columnBits;
-        all.push([nameOf(place), row % 2 ** columnBits, pieces[i], pieces[i + 1]].join());
+        const bin = [binBits, row % 2 ** columnBits];
+        all.push([nameOf(place), ...bin, pieces[i], pieces[i + 1]].join());
       }
       return all;
     })
@@ -38,23 +40,22 @@ function contentsOf(batches: ShapeBatch[], perTile: number, binBits: number): st
 /** Packs a layer at once, or in parts. */
 function pack(job: LayerJob, mostHeld?: number) {
   const split = mostHeld ? splitLayer(job, mostHeld) : null;
-  const batches: ShapeBatch[] = [];
+  const batches: PackedBatch[] = [];
   const packed = (split?.parts ?? [undefined]).map((part) => {
     const shares = [0];
     const own = split && part ? cutJob(split, part) : job;
     const packer = packLayer(own, part, (share) => shares.push(share));
     let next = packer.next();
-    for (; !next.done; next = packer.next()) batches.push(next.value.batch);
+    for (; !next.done; next = packer.next()) batches.push(next.value);
     // Whoever waits for it sees that it goes on, and never back.
     expect(shares.length).toBeGreaterThan(1);
     expect(shares).toEqual(shares.toSorted((a, b) => a - b));
     expect(shares.at(-1)).toBeLessThanOrEqual(1);
     return next.value;
   });
-  const { tracks, binBits } = packed[0].grid;
   return {
     ...{ count: packed.length, packed: joinParts(packed, split?.slantedCount) },
-    contents: contentsOf(batches, tracks?.perTile ?? 1, binBits),
+    contents: contentsOf(batches),
   };
 }
 
@@ -137,21 +138,21 @@ describe("packLayer", () => {
     const areaIn = (contents: string[]) => {
       const byBin = new Map<string, number>();
       for (const piece of contents) {
-        const [tile, row, low, high] = piece.split(",");
-        const { binBits } = job;
+        const [tile, bits, row, low, high] = piece.split(",");
+        const binBits = Number(bits);
         // Its corners, and the column of the bin after a bit for fill.
         const [x0, y0, x1, y1] = [0, 1, 2, 3].map((i) =>
           bitsOf(Number(low), Number(high), i * binBits, binBits),
         );
         const column = bitsOf(Number(low), Number(high), 4 * binBits + 1, TILE_BITS - binBits);
-        const bin = [tile, row, column].join();
+        const bin = [tile, bits, row, column].join();
         byBin.set(bin, (byBin.get(bin) ?? 0) + (x1 + 1 - x0) * (y1 + 1 - y0));
       }
       return byBin;
     };
     const [whole, cut] = [pack(job), pack(job, 700)];
     expect(cut.count).toBeGreaterThan(3);
-    expect(areaIn(whole.contents).size).toBeGreaterThan(1000);
+    expect(areaIn(whole.contents).size).toBeGreaterThan(400);
     expect(areaIn(cut.contents)).toEqual(areaIn(whole.contents));
   });
 

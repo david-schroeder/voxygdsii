@@ -49,7 +49,7 @@ const SQUARES_PER_BIN = 5;
 
 // Sizes of the WGSL structs, in numbers.
 const LAYERS_HEADER = 4;
-const LAYER_NUMBERS = 28;
+const LAYER_NUMBERS = 24;
 const BLOCK_NUMBERS = 6;
 const PART_NUMBERS = 12;
 const NEAR_HEADER = 4;
@@ -580,11 +580,10 @@ export class NearMaps {
     for (const [i, index] of layers.entries()) {
       const { place, layer, isNet } = this.maps[index]!;
       const at = LAYERS_HEADER + i * LAYER_NUMBERS;
-      numbers.set([place, layer.binBits], at);
-      numbers[at + 8] = isNet ? 1 : 0;
+      numbers.set([place, isNet ? 1 : 0], at);
       if (!layer.tracks) continue;
       numbers.set(trackNumbers(layer.tracks), at + 2);
-      numbers.set(edgesOf(layer.tracks.tracks), at + 12);
+      numbers.set(edgesOf(layer.tracks.tracks), at + 8);
     }
     return numbers;
   }

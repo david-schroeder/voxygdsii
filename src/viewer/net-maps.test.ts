@@ -12,6 +12,7 @@ const tiles: StoredTiles = new Map([
   [
     1,
     {
+      binBits: grid.binBits,
       // The lists of a tile can start anywhere in those that were sorted with it.
       wires: {
         marks,
@@ -29,6 +30,7 @@ const tiles: StoredTiles = new Map([
   [
     2,
     {
+      binBits: grid.binBits,
       wires: { marks, starts: Uint32Array.of(0, 1, 1), wires: Uint32Array.of(1, 2), origin: 0 },
       boxes: null,
     },
@@ -36,6 +38,7 @@ const tiles: StoredTiles = new Map([
   [
     5,
     {
+      binBits: grid.binBits,
       wires: {
         marks,
         starts: Uint32Array.of(0, 0, 1),

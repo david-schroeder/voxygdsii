@@ -165,8 +165,6 @@ struct LooseLayer {
   // Number of tracks per period, and per tile.
   offsetCount: i32,
   trackCount: i32,
-  // Bins are 2 ** binBits units wide.
-  binBits: u32,
   // The number of the layer in every tile.
   place: u32,
   // Where the center lines of the tracks are in a period.
@@ -217,6 +215,8 @@ struct Lists {
   // Runs are rows of equal shapes that are this long and one step apart.
   repeatLength: i32,
   repeatStep: i32,
+  // Bins are 2 ** binBits units wide.
+  binBits: u32,
 }
 
 // The tiles that a ray searches: those of the design or of a macro.
@@ -964,9 +964,6 @@ fn intersectLooseLayer(ray: Ray, index: u32, slab: Span) -> Nearest {
                         slab);
   if (span.near > span.far) { return Nearest(0, 0); }
 
-  let bits = looseLayers.list[index].binBits;
-  let lastBin = (1i << (${TILE_BITS} - bits)) - 1;
-  let size = f32(1u << bits);
   let forward = ray.direction.xy > vec2f(0);
   let step = select(vec2i(-1), vec2i(1), forward);
   let ahead = select(vec2f(0), vec2f(1), forward);
@@ -979,6 +976,9 @@ fn intersectLooseLayer(ray: Ray, index: u32, slab: Span) -> Nearest {
   var isEntering = true;
   var lists: Lists;
   var has: vec2<bool>;
+  var lastBin: i32;
+  // Width of a bin.
+  var size: f32;
   var corner: vec2i;
   var origin: vec2f;
   var bin: vec2i;
@@ -986,6 +986,8 @@ fn intersectLooseLayer(ray: Ray, index: u32, slab: Span) -> Nearest {
     if (isEntering) {
       lists = listsOf(index, tile + cameraTile);
       has = vec2(lists.firstTrack != 0, lists.firstRow != 0);
+      lastBin = (1i << (${TILE_BITS} - lists.binBits)) - 1;
+      size = f32(1u << lists.binBits);
       // From the start of the camera's coordinates to the corner of the tile.
       corner = ((tile + cameraTile) << vec2u(${TILE_BITS})) - frame.start;
       origin = ray.origin.xy - vec2f(corner);
@@ -1006,14 +1008,15 @@ fn intersectLooseLayer(ray: Ray, index: u32, slab: Span) -> Nearest {
       // Where the ray leaves the bin, across x and across y.
       let leave = ((vec2f(bin) + ahead) * size - origin) * ray.inverse.xy;
       let far = min(span.far, max(near, min(leave.x, leave.y)));
-      let marked = has & marksOf(lists.marks, all(has), bits, bin);
+      let marked = has & marksOf(lists.marks, all(has), lists.binBits, bin);
       if (marked.x) {
         part = Span(min(part.near, near), far * SEAL);
       } else if (part.far >= 0) {
         break;
       }
       if (marked.y) {
-        box = intersectPieces(ray, index, lists, bin, vec2f(corner + (bin << vec2u(bits))), inside);
+        box = intersectPieces(ray, index, lists, bin,
+                              vec2f(corner + (bin << vec2u(lists.binBits))), inside);
         if (box.surface != 0) { break; }
         inside = max(inside, box.distance);
       }
@@ -1046,7 +1049,7 @@ fn listsOf(index: u32, tile: vec2i) -> Lists {
   let header = start + looseLayers.list[index].place * ${TILE_HEADER};
   return Lists(loose[header], loose[header + 1], loose[header + 2], loose[header + 3],
                loose[header + 4], i32(loose[header + 5]), i32(loose[header + 6]),
-               i32(loose[header + 7]));
+               i32(loose[header + 7]), loose[header + 8]);
 }
 
 // Whether there are wires in a bin, and whether there are boxes. If the layer only has one of
@@ -1066,7 +1069,7 @@ fn intersectPieces(ray: Ray, index: u32, lists: Lists, bin: vec2i, corner: vec2f
   let row = lists.firstRow + u32(bin.y);
   let end = loose[row + 1];
   let firstPiece = lists.firstPiece;
-  let bits = looseLayers.list[index].binBits;
+  let bits = lists.binBits;
   let firstColumnBit = 4 * bits + 1;
 
   // Find the first piece in this column or a later one.

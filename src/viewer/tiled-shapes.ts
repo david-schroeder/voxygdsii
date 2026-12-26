@@ -89,8 +89,8 @@ export class TiledShapes {
       if (!lists) continue;
       const column = this.area.x + (tile % this.area.columns);
       const row = this.area.y + Math.floor(tile / this.area.columns);
-      if (lists.wires) findWires(grid, lists.wires, [column, row], box, visit);
-      if (lists.boxes) findPieces(grid.binBits, lists.boxes, [column, row], box, visit);
+      if (lists.wires) findWires(grid, lists, [column, row], box, visit);
+      if (lists.boxes) findPieces(lists, [column, row], box, visit);
     }
   }
 
@@ -149,6 +149,7 @@ export class TiledShapes {
   /** Makes a box from `find` as large as it was before it was cut along bins and tiles. */
   join(layer: number, part: Box): Box {
     const box: Box = [...part];
+    // Wider bins of other tiles have their edges at multiples of this, too.
     const { binBits } = this.layers.get(layer)!.grid;
     for (const side of [0, 2, 1, 3]) {
       while (box[side] % 2 ** binBits === 0) {
@@ -225,13 +226,15 @@ export function contains(outer: Box, inner: Box): boolean {
 
 /** Visits the wires in a tile that overlap a box. */
 export function findWires(
-  { tracks: inTiles, binBits }: LayerGrid,
-  { marks, starts, wires, origin }: NonNullable<StoredTile["wires"]>,
+  { tracks: inTiles }: LayerGrid,
+  lists: StoredTile,
   tile: TilePlace,
   box: Box,
   visit: VisitStored,
 ): void {
   // The search for nets calls this for each of many millions of shapes, so it makes no lists or functions.
+  const { binBits } = lists;
+  const { marks, starts, wires, origin } = lists.wires!;
   const { tracks, perTile } = inTiles!;
   const { width, period, offsets } = tracks;
   const isUpright = tracks.direction === "vertical";
@@ -304,12 +307,12 @@ function clampBin(bin: number, count: number): number {
 
 /** Visits the pieces of boxes in a tile that overlap a box. */
 export function findPieces(
-  binBits: number,
-  { starts, pieces }: NonNullable<StoredTile["boxes"]>,
+  { binBits, boxes }: StoredTile,
   [tileX, tileY]: TilePlace,
   box: Box,
   visit: VisitStored,
 ): void {
+  const { starts, pieces } = boxes!;
   const [left, bottom] = [tileX * TILE_SIZE, tileY * TILE_SIZE];
   const last = 2 ** (TILE_BITS - binBits) - 1;
   const firstColumn = clampBin((box[0] - left) >> binBits, last + 1);
@@ -317,7 +320,7 @@ export function findPieces(
   const firstRow = clampBin((box[1] - bottom) >> binBits, last + 1);
   const lastRow = clampBin((box[3] - bottom) >> binBits, last + 1);
   // This is where the search spends most of its time, so it takes the numbers apart itself. Bins have
-  // 9 to 12 bits, so each number is where these shifts expect it.
+  // 9 to 13 bits, so each number is where these shifts expect it.
   const columnShift = 4 * binBits + 1 - 32;
   const mask = 2 ** binBits - 1;
   for (let row = firstRow; row <= lastRow; row++) {

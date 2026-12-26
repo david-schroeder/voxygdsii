@@ -18,7 +18,8 @@ export interface LayerGrid {
   layer: number;
   /**
    * Tiles have a grid of square bins that are 2 ** binBits units wide. Boxes are cut along it,
-   * and maps with one bit per bin tell rays where there is nothing at all.
+   * and maps with one bit per bin tell rays where there is nothing at all. Of a layer, this is the least.
+   * Tiles with little in them have wider ones, see `chooseBins`. Those of a batch are all alike.
    */
   binBits: number;
   /** Null if the layer has no tracks. */
@@ -131,6 +132,13 @@ const WIRES_PER_BIN = 16;
 // The upper limit leaves enough of the 64 bits per piece for the column.
 const MIN_BIN_BITS = 9;
 const MAX_BIN_BITS = 12;
+/** Tiles with little in them can have bins that are this wide. A row of a map still fills a number. */
+const WIDEST_BIN_BITS = 13;
+/** Tiles have the widest bins that have at most about this many shapes each. */
+const SHAPES_PER_BIN = 1;
+/** To find out where a tile is most crowded, boxes are counted in squares of this width, as a power of two. */
+const CROWD_BITS = 14;
+const CROWD_SIDE = 2 ** (TILE_BITS - CROWD_BITS);
 /**
  * The most shapes in a batch, unless a single tile has more. Sorting takes some 40 bytes of GPU
  * memory for each.
@@ -328,13 +336,13 @@ abstract class TileCutter implements ShapeSink {
     flags: number,
   ): void;
 
-  /** `corner` has x0 and y0, and `end` has x1 - 1 and y1 - 1, both as x + y * width of a bin. */
-  protected abstract putPiece(
+  /** Takes what a box has in a tile, counted from there. */
+  protected abstract putBox(
     tile: number,
-    column: number,
-    row: number,
-    corner: number,
-    end: number,
+    x0: number,
+    y0: number,
+    x1: number,
+    y1: number,
     fill: number,
   ): void;
 
@@ -373,23 +381,19 @@ abstract class TileCutter implements ShapeSink {
     for (const [start, end] of visible) this.cutBox(start, y0, end, y1, isFill);
   }
 
-  /** Cuts a box along bins. */
+  /** Cuts a box along tiles. */
   protected cutBox(x0: number, y0: number, x1: number, y1: number, isFill: boolean): void {
     const { area } = this;
-    const { binBits } = this.grid;
-    const size = 2 ** binBits;
-    const shift = TILE_BITS - binBits;
-    const mask = 2 ** shift - 1;
     const fill = isFill ? 1 : 0;
-    for (let row = y0 >> binBits; row * size < y1; row++) {
-      const low = row * size;
-      const [bottom, top] = [Math.max(y0 - low, 0), Math.min(y1 - low, size) - 1];
-      const firstTile = ((row >> shift) - area.y) * area.columns - area.x;
-      for (let column = x0 >> binBits; column * size < x1; column++) {
-        const left = column * size;
-        const corner = Math.max(x0 - left, 0) + bottom * size;
-        const end = Math.min(x1 - left, size) - 1 + top * size;
-        this.putPiece(firstTile + (column >> shift), column & mask, row & mask, corner, end, fill);
+    for (let row = y0 >> TILE_BITS; row * TILE_SIZE < y1; row++) {
+      const low = row * TILE_SIZE;
+      const [bottom, top] = [Math.max(y0 - low, 0), Math.min(y1 - low, TILE_SIZE)];
+      const firstTile = (row - area.y) * area.columns - area.x;
+      for (let column = x0 >> TILE_BITS; column * TILE_SIZE < x1; column++) {
+        if (!this.isNeeded(firstTile + column)) continue;
+        const left = column * TILE_SIZE;
+        const [start, end] = [Math.max(x0 - left, 0), Math.min(x1 - left, TILE_SIZE)];
+        this.putBox(firstTile + column, start, bottom, end, top, fill);
       }
     }
   }
@@ -512,10 +516,7 @@ class TileBuckets {
   /** The column and row of each piece. */
   private bins: (Bucket | undefined)[] = [];
 
-  constructor(
-    private readonly grid: LayerGrid,
-    private readonly area: TileArea,
-  ) {}
+  constructor(private readonly area: TileArea) {}
 
   putWire(tile: number, track: number, start: number, length: number, flags: number): void {
     const low = flags | (length << 2) | (start << FIRST_START_BIT);
@@ -523,15 +524,20 @@ class TileBuckets {
     (this.wires[tile] ??= new Bucket()).push(low, high);
   }
 
+  /**
+   * Bins are 2 ** binBits wide. `corner` has x0 and y0, and `end` has x1 - 1 and y1 - 1, both as
+   * x + y * width of a bin.
+   */
   putPiece(
     tile: number,
+    binBits: number,
     column: number,
     row: number,
     corner: number,
     end: number,
     fill: number,
   ): void {
-    const square = 4 ** this.grid.binBits;
+    const square = 4 ** binBits;
     // Floating point numbers hold these exactly, and unlike integers can shift them past 32 bits.
     const shifted = (end + (fill + column * 2) * square) * square;
     const high = Math.floor(shifted / 2 ** 32);
@@ -540,8 +546,8 @@ class TileBuckets {
   }
 
   /** Puts what is in some tiles together, and forgets it. */
-  take(tiles: number[], wireCount: number, pieceCount: number): ShapeBatch {
-    const { grid, area } = this;
+  take(grid: LayerGrid, tiles: number[], wireCount: number, pieceCount: number): ShapeBatch {
+    const { area } = this;
     const corners = new Int32Array(tiles.length * 2);
     const wires = new Uint32Array(wireCount * 2);
     const pieces = new Uint32Array(pieceCount * 2);
@@ -608,8 +614,10 @@ export class TileEstimate extends TileCutter {
     this.counts[tile]++;
   }
 
-  protected override putPiece(tile: number): void {
-    this.counts[tile]++;
+  protected override putBox(tile: number, x0: number, y0: number, x1: number, y1: number): void {
+    // Long boxes are mostly in tiles with wide bins.
+    const [columns, rows] = [x1 - x0, y1 - y0].map((v) => (v >> WIDEST_BIN_BITS) + 1);
+    this.counts[tile] += columns * rows;
   }
 
   /** Splits all tiles into parts with up to about as many of these shapes as given. */
@@ -631,6 +639,10 @@ export class LayerPacker extends TileCutter {
   private boxes = [new RecordList(), new RecordList()];
   private readonly wireCounts: Uint32Array;
   private readonly pieceCounts: Uint32Array;
+  /** How long all wires in a tile are, compared to its width. */
+  private readonly wireLengths: Float32Array;
+  /** How wide the bins of each tile are. */
+  private readonly binBits: Uint8Array;
   private count = 0;
   private hiddenCount = 0;
   // The extent of the boxes, and that of the wires along and across their tracks.
@@ -645,9 +657,11 @@ export class LayerPacker extends TileCutter {
     const count = area.columns * area.rows;
     this.isWanted = new Uint8Array(count).fill(tiles ? 0 : 1);
     for (const tile of tiles ?? []) this.isWanted[tile] = 1;
-    this.held = new TileBuckets(grid, area);
+    this.held = new TileBuckets(area);
     this.wireCounts = new Uint32Array(count);
     this.pieceCounts = new Uint32Array(count);
+    this.wireLengths = new Float32Array(count);
+    this.binBits = new Uint8Array(count).fill(grid.binBits);
   }
 
   // Shapes can reach into several parts, but only one of them has the tile where they start. The
@@ -723,20 +737,32 @@ export class LayerPacker extends TileCutter {
   ): void {
     if (this.isWanted[tile] === 0) return;
     this.wireCounts[tile]++;
+    this.wireLengths[tile] += length / TILE_SIZE;
     this.held.putWire(tile, track, start, length, flags);
   }
 
-  protected override putPiece(
+  /** Cuts a box along the bins of its tile. */
+  protected override putBox(
     tile: number,
-    column: number,
-    row: number,
-    corner: number,
-    end: number,
+    x0: number,
+    y0: number,
+    x1: number,
+    y1: number,
     fill: number,
   ): void {
-    if (this.isWanted[tile] === 0) return;
-    this.pieceCounts[tile]++;
-    this.held.putPiece(tile, column, row, corner, end, fill);
+    const bits = this.binBits[tile];
+    const size = 2 ** bits;
+    for (let row = y0 >> bits; row * size < y1; row++) {
+      const low = row * size;
+      const [bottom, top] = [Math.max(y0 - low, 0), Math.min(y1 - low, size) - 1];
+      for (let column = x0 >> bits; column * size < x1; column++) {
+        const left = column * size;
+        const corner = Math.max(x0 - left, 0) + bottom * size;
+        const end = Math.min(x1 - left, size) - 1 + top * size;
+        this.pieceCounts[tile]++;
+        this.held.putPiece(tile, bits, column, row, corner, end, fill);
+      }
+    }
   }
 
   /** Counts equal wires that lie between two places. */
@@ -762,7 +788,7 @@ export class LayerPacker extends TileCutter {
 
   /**
    * Hands out the shapes, in batches for the GPU. Boxes that overlap are merged. In all tiles of a batch,
-   * tracks begin at the same place.
+   * tracks begin at the same place, and bins are equally wide.
    */
   *batches(mostShapes: number = BATCH_SHAPES, onBoxes: OnShare = () => {}): Generator<PackedBatch> {
     this.placeBoxes(onBoxes);
@@ -770,11 +796,16 @@ export class LayerPacker extends TileCutter {
     const sizeOf = (tile: number) => wireCounts[tile] + pieceCounts[tile];
     const used = nearbyTiles(area).filter((tile) => isWanted[tile] === 1 && sizeOf(tile) > 0);
     const mostTiles = Math.floor(2 ** TRACK_BITS / (grid.tracks?.perTile ?? 1));
-    for (const [origin, own] of Map.groupBy(used, (tile) => this.originOf(tile))) {
-      const inBatch = { ...grid, tracks: grid.tracks && { ...grid.tracks, origin } };
+    const kindOf = (tile: number) => this.originOf(tile) * 2 ** 5 + this.binBits[tile];
+    for (const own of Map.groupBy(used, kindOf).values()) {
+      const [origin, binBits] = [this.originOf(own[0]), this.binBits[own[0]]];
+      const inBatch = { ...grid, binBits, tracks: grid.tracks && { ...grid.tracks, origin } };
       for (const tiles of groupTiles(own, sizeOf, mostShapes, mostTiles)) {
         const sum = (counts: Uint32Array) => tiles.reduce((sum, tile) => sum + counts[tile], 0);
-        yield { grid: inBatch, batch: this.held.take(tiles, sum(wireCounts), sum(pieceCounts)) };
+        yield {
+          grid: inBatch,
+          batch: this.held.take(inBatch, tiles, sum(wireCounts), sum(pieceCounts)),
+        };
       }
     }
   }
@@ -786,7 +817,7 @@ export class LayerPacker extends TileCutter {
   private placeBoxes(onShare: OnShare): void {
     const total = this.boxes.reduce((sum, { length }) => sum + length, 0);
     let done = 0;
-    for (const [fill, boxes] of this.boxes.entries()) {
+    const merged = this.boxes.map((boxes, fill) => {
       const all = new Int32Array(boxes.length);
       let next = 0;
       for (const chunk of boxes.chunks()) {
@@ -795,13 +826,53 @@ export class LayerPacker extends TileCutter {
       }
       this.boxes[fill] = new RecordList();
       const report = (share: number) => onShare((done + all.length * share) / total);
-      const merged = clipRects(all, null, null, report);
+      const own = clipRects(all, null, null, report);
       done += all.length;
-      for (const chunk of merged.chunks()) {
+      return own;
+    });
+    this.chooseBins(merged);
+    for (const [fill, boxes] of merged.entries()) {
+      for (const chunk of boxes.chunks()) {
         for (let i = 0; i < chunk.length; i += 4) {
           super.cutBox(chunk[i], chunk[i + 1], chunk[i + 2], chunk[i + 3], fill === 1);
         }
       }
+    }
+  }
+
+  /**
+   * Chooses how wide the bins of each tile are. With wide ones, long boxes are cut into fewer pieces, and maps
+   * are smaller. That is good wherever rays don't have to look at many shapes per bin.
+   */
+  private chooseBins(boxes: RecordList[]): void {
+    const { grid, area, binBits, isWanted, wireLengths } = this;
+    /** For tiles with boxes, how many there are in each square. */
+    const crowds: (Uint16Array | undefined)[] = [];
+    for (const chunk of boxes.flatMap((list) => [...list.chunks()])) {
+      for (let i = 0; i < chunk.length; i += 4) {
+        const [left, right] = [chunk[i] >> CROWD_BITS, (chunk[i + 2] - 1) >> CROWD_BITS];
+        const top = (chunk[i + 3] - 1) >> CROWD_BITS;
+        for (let y = chunk[i + 1] >> CROWD_BITS; y <= top; y++) {
+          const row = (Math.floor(y / CROWD_SIDE) - area.y) * area.columns - area.x;
+          for (let x = left; x <= right; x++) {
+            const tile = row + Math.floor(x / CROWD_SIDE);
+            if (isWanted[tile] === 0) continue;
+            const crowd = (crowds[tile] ??= new Uint16Array(CROWD_SIDE ** 2));
+            const at = (y & (CROWD_SIDE - 1)) * CROWD_SIDE + (x & (CROWD_SIDE - 1));
+            if (crowd[at] < 2 ** 16 - 1) crowd[at]++;
+          }
+        }
+      }
+    }
+    for (let tile = 0; tile < binBits.length; tile++) {
+      if (isWanted[tile] === 0) continue;
+      const most = crowds[tile]?.reduce((a, b) => Math.max(a, b), 0) ?? 0;
+      let bits = WIDEST_BIN_BITS;
+      for (; bits > grid.binBits; bits--) {
+        const inBin = most * 4 ** (bits - CROWD_BITS) + wireLengths[tile] * 2 ** (bits - TILE_BITS);
+        if (inBin <= SHAPES_PER_BIN) break;
+      }
+      binBits[tile] = bits;
     }
   }
 

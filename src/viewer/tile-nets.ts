@@ -82,9 +82,10 @@ export interface LayerLabels {
 interface OpenList {
   layer: number;
   grid: LayerGrid;
-  /** Null if these are pieces. */
-  wires: StoredTile["wires"];
-  boxes: StoredTile["boxes"];
+  /** All that the layer has in the tile. */
+  lists: StoredTile;
+  /** Which of its lists this is about. */
+  isWires: boolean;
   pattern: Pattern | null;
   /** The number of the first one. */
   first: number;
@@ -143,29 +144,26 @@ class TileSearch {
     this.all = [x - TILE_SIZE, y - TILE_SIZE, x + 2 * TILE_SIZE, y + 2 * TILE_SIZE];
     let count = 0;
     for (const { grid, lists } of job.layers) {
-      const { wires, boxes } = lists;
+      const { wires, boxes, binBits } = lists;
       const { layer } = grid;
-      for (const own of [wires, boxes]) {
-        if (!own) continue;
-        const list: OpenList = {
-          ...{ layer, grid, wires: null, boxes: null, pattern: null, first: count },
-          ...{ count: 0, size: [1, 1] },
-        };
-        if ("wires" in own) {
-          const { tracks } = grid.tracks!;
-          list.wires = own;
-          list.pattern = runsIn(grid);
-          list.count = own.wires.length / 2;
-          const along = tracks.direction === "horizontal" ? 0 : 1;
-          list.size[along] = lengthOf(own.wires);
-          list.size[1 - along] = tracks.width;
-        } else {
-          list.boxes = own;
-          list.count = own.pieces.length / 2;
-          list.size.fill(2 ** (grid.binBits - 1));
-        }
-        this.lists.push(list);
-        count += list.count;
+      if (wires) {
+        const { tracks } = grid.tracks!;
+        const lengths = lengthOf(wires.wires);
+        this.lists.push({
+          ...{ layer, grid, lists, isWires: true, pattern: runsIn(grid) },
+          ...{ first: count, count: wires.wires.length / 2 },
+          size:
+            tracks.direction === "horizontal" ? [lengths, tracks.width] : [tracks.width, lengths],
+        });
+        count += wires.wires.length / 2;
+      }
+      if (boxes) {
+        const size = 2 ** (binBits - 1);
+        this.lists.push({
+          ...{ layer, grid, lists, isWires: false, pattern: null },
+          ...{ first: count, count: boxes.pieces.length / 2, size: [size, size] },
+        });
+        count += boxes.pieces.length / 2;
       }
     }
     for (let i = 0; i < count; i++) this.parents.push(i);
@@ -179,7 +177,7 @@ class TileSearch {
       for (const [k, other] of this.lists.entries()) {
         const near = k <= i && this.neighborOf(list.layer, other.layer);
         if (!near) continue;
-        if (list === other && list.wires) this.joinAlongTracks(list);
+        if (list === other && list.isWires) this.joinAlongTracks(list);
         else if (stepsFor(list, other) <= stepsFor(other, list)) {
           this.joinLists(list, other, near.isBeside);
         } else this.joinLists(other, list, near.isBeside);
@@ -224,12 +222,12 @@ class TileSearch {
 
   /** Visits the shapes of a list that overlap a box. Of runs, that can also be just a gap. */
   private find(list: OpenList, box: Box, visit: (shape: Shape) => void): void {
-    const { grid, wires, boxes, pattern, first } = list;
+    const { grid, lists, isWires, pattern, first } = list;
     const { tile } = this.job;
     const visitStored: VisitStored = (x0, y0, x1, y1, _, at, isRun) =>
       visit({ number: first + (at >> 1), box: [x0, y0, x1, y1], pattern: isRun ? pattern : null });
-    if (wires) findWires(grid, wires, tile, box, visitStored);
-    if (boxes) findPieces(grid.binBits, boxes, tile, box, visitStored);
+    if (isWires) findWires(grid, lists, tile, box, visitStored);
+    else findPieces(lists, tile, box, visitStored);
   }
 
   /**
@@ -478,10 +476,10 @@ class TileSearch {
     });
     const places = new Map(this.job.layers.map(({ grid }, i) => [grid.layer, i]));
     for (const own of this.lists) {
-      const { layer, wires, first, count } = own;
+      const { layer, isWires, first, count } = own;
       const labels = new Uint32Array(count);
       const { apart } = layers[places.get(layer)!];
-      layers[places.get(layer)!][wires ? "wires" : "pieces"] = labels;
+      layers[places.get(layer)!][isWires ? "wires" : "pieces"] = labels;
       this.find(own, this.all, ({ number, box, pattern }) => {
         const single = pattern ? countOf(box, pattern) : 1;
         const isReached = this.isAtSide(box);
@@ -552,13 +550,13 @@ function joinSides(stretches: number[][]): Int32Array {
 }
 
 /** About how many tracks or rows to look at when searching the neighbors in a list for all of another one. */
-function stepsFor(list: OpenList, { grid, wires }: OpenList): number {
+function stepsFor(list: OpenList, { grid, lists, isWires }: OpenList): number {
   const { tracks } = grid.tracks ?? {};
   const isUpright = tracks?.direction === "vertical";
   const [size, pitch] =
-    wires && tracks
+    isWires && tracks
       ? [list.size[isUpright ? 0 : 1], tracks.period / tracks.offsets.length]
-      : [list.size[1], 2 ** grid.binBits];
+      : [list.size[1], 2 ** lists.binBits];
   return list.count * (2 + size / pitch);
 }
 

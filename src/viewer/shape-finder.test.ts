@@ -13,6 +13,7 @@ import { readDesign } from "./design";
 import { turnBox, type Box } from "./drawings";
 import { groupOf, isSameGroup, ShapeFinder, type SightLine } from "./shape-finder";
 import { copyCell, storeForTest } from "./store-for-test";
+import type { StoredLayout } from "./stored-layout";
 import type { Tool } from "./tools";
 
 const [{ tech, cells }] = PDKS;
@@ -58,6 +59,9 @@ describe("in a design with repeated blocks", () => {
   let byLayer: Map<number, { drawn: Drawn[]; boxes: Float64Array }>;
   let finder: ShapeFinder;
   let corner: [number, number];
+  let stored: StoredLayout;
+  /** Many small shapes of M6 are here, so that bins are narrower than in the tiles next to it. */
+  const CROWD: Box = [500_000, 500_000, 530_000, 524_000];
   /** Blocks are up to 157,000 units wide and high, on any side of their origin. */
   const SPACING = 320_000;
 
@@ -86,6 +90,10 @@ describe("in a design with repeated blocks", () => {
       const size = isLong ? 300_000 : 5_000;
       return rect(60 + 10 * random(2), x, y, x + 300 + random(size), y + 256 + random(4000));
     });
+    const crowd = Array.from({ length: 2000 }, (_, i) => {
+      const [x, y] = [CROWD[0] + (i % 50) * 600, CROWD[1] + Math.floor(i / 50) * 600];
+      return rect(60, x, y, x + 400, y + 200 + (i % 7) * 50);
+    });
     const rows = Array.from({ length: 200 }, (_, i) => {
       const [column, row] = [(i % 20) * 3 + 3, Math.floor(i / 20)];
       const [x, y] = [-320_000 + column * 216, row * 1080];
@@ -98,11 +106,12 @@ describe("in a design with repeated blocks", () => {
       return named(`_${i}_`, flips[random(4)]);
     });
     const via = [rect(45, 0, 48, 96, 144)];
-    const gds = load({ via, block: part, top: [...blocks, ...over, ...rows] });
+    const gds = load({ via, block: part, top: [...blocks, ...over, ...crowd, ...rows] });
     const read = readDesign(gds, tech);
     expect(read.layout.macros).toHaveLength(1);
     corner = read.layout.origin;
-    finder = new ShapeFinder(storeForTest(read));
+    stored = storeForTest(read);
+    finder = new ShapeFinder(stored);
 
     all = [];
     let count = 0;
@@ -251,6 +260,15 @@ describe("in a design with repeated blocks", () => {
   test("finds the same shapes as looking at each of them", () => {
     const kinds = compare(400, [-160_000, -160_000, 1_120_000, 1_120_000], 3);
     expect(kinds).toEqual(["block M3", "block M4", "block M5", "top M6", "top M7"]);
+  });
+
+  test("finds them in tiles with bins of any width", () => {
+    const place = stored.layout.loose.findIndex(({ layer }) => layer === layerOf("M6"));
+    const widths = [...stored.loose[place].tiles.values()].map(({ binBits }) => binBits);
+    expect(new Set(widths).size).toBeGreaterThan(1);
+    expect(compare(100, CROWD, 0.5)).toContain("top M6");
+    // Long shapes that go from there to other tiles.
+    compare(400, [300_000, 300_000, 760_000, 760_000], 1);
   });
 
   test("finds single vias of those that repeat", () => {

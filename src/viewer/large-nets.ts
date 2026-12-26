@@ -450,12 +450,13 @@ export class NetSearch {
     samples: Samples[],
   ): Generator<void> {
     if (!this.cells.neighbors.has(layer)) return;
-    for (const [tile, { wires, boxes }] of tiles) {
+    for (const [tile, own] of tiles) {
+      const { wires, boxes } = own;
       if (boxes) islands.mark(boxes.pieces, numbers);
       const mixed = wires ? islands.mark(wires.wires, numbers) : [];
       if (mixed.length > 0) {
         const split = splitRuns(wires!, mixed, islands.patternOf(layer)!);
-        tiles.set(tile, { wires: { ...split, origin: wires!.origin }, boxes });
+        tiles.set(tile, { ...own, wires: { ...split, origin: wires!.origin } });
       }
       const window = sampledWindow(islands.shapes, tile, tiles.size);
       takeSamples(islands.shapes, layer, window, samples);

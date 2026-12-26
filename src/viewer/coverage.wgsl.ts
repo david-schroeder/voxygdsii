@@ -92,7 +92,7 @@ fn measure(@builtin(global_invocation_id) id: vec3u) {
 fn startTile(number: u32) {
   firstTrack = number * sizes.tracksPerTile;
   firstRow = number << (${TILE_BITS} - sizes.binBits);
-  shapes = Shapes(sizes.hasWires != 0, sizes.hasBoxes != 0, 0, sizes.repeatLength,
+  shapes = Shapes(sizes.hasWires != 0, sizes.hasBoxes != 0, sizes.binBits, 0, sizes.repeatLength,
                   sizes.repeatStep);
   if (shapes.hasWires) {
     shapes.phase = phaseOf(tiles[number][1 - sizes.along], sizes.origin, sizes.period);

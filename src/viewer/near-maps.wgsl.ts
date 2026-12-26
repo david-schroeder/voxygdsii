@@ -34,8 +34,8 @@ override HAS_NET = false;
 struct MappedLayer {
   // The number of the layer in every tile.
   place: u32,
-  // Bins are 2 ** binBits units wide.
-  binBits: u32,
+  // Whether this map only has the highlighted net.
+  isNet: u32,
   // The axis that the wires run along, and where their tracks are. The tile has its own origin.
   along: u32,
   origin: i32,
@@ -43,8 +43,6 @@ struct MappedLayer {
   width: i32,
   offsetCount: u32,
   tracksPerTile: u32,
-  // Whether this map only has the highlighted net.
-  isNet: u32,
   // The lower edges of the tracks in a period.
   @align(16) edges: array<vec4i, 4>,
 }
@@ -121,7 +119,7 @@ fn draw(@builtin(global_invocation_id) id: vec3u) {
     firstPiece = loose[header + 4];
     counted = select(0xffu, part.nets, layers.list[own].isNet != 0);
     if ((firstTrack == 0 && firstRow == 0) || counted == 0) { continue; }
-    shapes = Shapes(firstTrack != 0, firstRow != 0, 0, i32(loose[header + 6]),
+    shapes = Shapes(firstTrack != 0, firstRow != 0, loose[header + 8], 0, i32(loose[header + 6]),
                     max(i32(loose[header + 7]), 1));
     if (shapes.hasWires) {
       shapes.phase = phaseOf(part.tile[1 - layers.list[own].along], i32(loose[header + 5]),

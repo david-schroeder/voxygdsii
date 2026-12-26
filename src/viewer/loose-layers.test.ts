@@ -351,8 +351,20 @@ test("boxes are cut along the bins", () => {
   expect(packed.layer).toMatchObject({ count: 3, extent: [-690, -920, 2510, 1044] });
   const pieces = shapesOf(packed);
   expectToFill(pieces, boxes);
-  // The long ones cross 7 and 2 bins, and the square 3 x 3.
-  expect(pieces).toHaveLength(7 + 2 + 9);
+  // There is so little in the tiles that they have the widest bins. Two boxes are in several tiles.
+  expect(packed.batches.map(({ grid }) => grid.binBits)).toEqual([13]);
+  expect(pieces).toHaveLength(2 + 1 + 1);
+
+  // Many small boxes in the first tile, so that its bins are narrower. The long one is cut there, too.
+  const crowd = Array.from({ length: 5000 }, (_, i) => [(i % 100) * 40, Math.floor(i / 100) * 40]);
+  const crowded = pack(null, (sink) => {
+    for (const [x, y] of crowd) sink.addBox(x, y, x + 10, y + 10, false);
+    for (const y of [0, TILE_SIZE]) sink.addBox(9000, y + 10_000, 9000 + 5000, y + 10_010, false);
+  });
+  expect(crowded.batches.map(({ grid }) => grid.binBits).sort()).toEqual([13, 9]);
+  const others = shapesOf(crowded).filter(([, y0]) => y0 >= 10_000);
+  expect(others.filter(([, y0]) => y0 < TILE_SIZE)).toHaveLength(11);
+  expect(others.filter(([, y0]) => y0 > TILE_SIZE)).toHaveLength(1);
 });
 
 test("boxes that overlap are merged, except for metal fill with others", () => {
