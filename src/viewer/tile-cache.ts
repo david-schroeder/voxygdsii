@@ -12,7 +12,7 @@ import {
 import type { StoredLayout, StoredTiles } from "./stored-layout";
 
 /** Numbers per layer at the start of a tile. The shader's struct `Lists` has them. */
-export const TILE_HEADER = 9;
+export const TILE_HEADER = 10;
 /** Numbers per macro. The shader's struct `Macro` has them. */
 export const MACRO_NUMBERS = 10;
 /**
@@ -402,9 +402,9 @@ class TileSource {
       return at + next - list.length;
     };
     for (const [index, { tiles, tracks }] of layers.entries()) {
-      const { binBits = 0, wires, boxes } = tiles.get(tile - first) ?? {};
+      const { bins = [0, 0], wires, boxes } = tiles.get(tile - first) ?? {};
       const header = index * TILE_HEADER;
-      numbers[header + 8] = binBits;
+      numbers.set(bins, header + 8);
       const marks = [wires, boxes].flatMap((lists) => (lists ? [lists.marks] : []));
       if (marks.length > 0) numbers[header] = add(interleave(marks));
       // The tracks and rows count from the start of a batch, and this makes up for it.

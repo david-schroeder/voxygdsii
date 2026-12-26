@@ -21,11 +21,12 @@ struct Sizes {
   blocks: vec2u,
   // Numbers per row of the texture's data.
   stride: u32,
-  // Squares are 2 ** squareBits units wide, and bins 2 ** binBits.
+  // Squares are 2 ** squareBits units wide.
   squareBits: u32,
   // Where the map starts, in blocks from the corner of the first site.
   corner: vec2i,
-  binBits: u32,
+  // Bins are 2 ** x units wide and 2 ** y high.
+  bins: vec2u,
   hasWires: u32,
   hasBoxes: u32,
   // The axis that the wires run along, and where their tracks are.
@@ -91,8 +92,8 @@ fn measure(@builtin(global_invocation_id) id: vec3u) {
 
 fn startTile(number: u32) {
   firstTrack = number * sizes.tracksPerTile;
-  firstRow = number << (${TILE_BITS} - sizes.binBits);
-  shapes = Shapes(sizes.hasWires != 0, sizes.hasBoxes != 0, sizes.binBits, 0, sizes.repeatLength,
+  firstRow = number << (${TILE_BITS} - sizes.bins.y);
+  shapes = Shapes(sizes.hasWires != 0, sizes.hasBoxes != 0, sizes.bins, 0, sizes.repeatLength,
                   sizes.repeatStep);
   if (shapes.hasWires) {
     shapes.phase = phaseOf(tiles[number][1 - sizes.along], sizes.origin, sizes.period);

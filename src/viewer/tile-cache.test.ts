@@ -65,19 +65,19 @@ describe("TileCache", () => {
     loose: [
       {
         tiles: new Map(
-          [0, 2].map((tile) => [tile, { binBits: 9, wires: wiresOf(tile), boxes: null }]),
+          [0, 2].map((tile) => [tile, { bins: [9, 11], wires: wiresOf(tile), boxes: null }]),
         ),
       },
       {
         tiles: new Map([
-          [0, { binBits: 10, wires: wiresOf(0), boxes }],
-          [1, { binBits: 11, wires: null, boxes }],
+          [0, { bins: [10, 10], wires: wiresOf(0), boxes }],
+          [1, { bins: [11, 9], wires: null, boxes }],
         ]),
       },
     ],
   } as unknown as StoredLayout;
   // The numbers of tiles are 2 headers, and then 4, or 1 + 2 + 2 for wires and boxes each.
-  const SIZES = [18 + 5 + 10, 18 + 5, 18 + 7];
+  const SIZES = [20 + 5 + 10, 20 + 5, 20 + 7];
   const TABLE = 1 + 4;
 
   /** The cache may take so many numbers, and the GPU has so many. */
@@ -139,8 +139,8 @@ describe("TileCache", () => {
     const copies = Int32Array.of(2 * TILE_SIZE - 50, 500, 0, 40, 900, 1);
     const [first] = stored.layout.loose;
     const own = [
-      { binBits: 9, wires: wiresOf(0), boxes: null },
-      { binBits: 9, wires: null, boxes },
+      { bins: [9, 11], wires: wiresOf(0), boxes: null },
+      { bins: [9, 11], wires: null, boxes },
     ];
     const withMacro = {
       ...{ ...stored, layout: { ...stored.layout, macros: [{ extent, copies, layers: [first] }] } },
@@ -191,7 +191,7 @@ describe("TileCache", () => {
 
     // Where its tracks are, and how long its runs are.
     const start = memory()[1 + 4];
-    expect([...numbers().subarray(start + 5, start + 9)]).toEqual([-7, 2, 5, 9]);
+    expect([...numbers().subarray(start + 5, start + 10)]).toEqual([-7, 2, 5, 9, 11]);
 
     // Which numbers stand for the highlighted net in each copy.
     const orientations = () => [list + 2, list + 6].map((at) => memory()[at]);
@@ -204,7 +204,7 @@ describe("TileCache", () => {
   test("loads tiles again when their shapes have got the numbers of nets", async () => {
     const own = { ...wiresOf(2), wires: Uint32Array.of(21, 22, 23, 24) };
     const [first, second] = stored.loose;
-    const tiles = new Map([...first.tiles, [2, { binBits: 9, wires: own, boxes: null }]]);
+    const tiles = new Map([...first.tiles, [2, { bins: [9, 11], wires: own, boxes: null }]]);
     const changing = { ...stored, loose: [{ ...first, tiles }, second] };
     const { cache, read } = await create(1000, Infinity, changing);
     const inTile = () => (read(2, 0) as { wires: number[] }).wires;
@@ -224,7 +224,7 @@ describe("TileCache", () => {
 
     // A run that was split takes more room.
     const split = { ...own, starts: Uint32Array.of(1, 4), wires: Uint32Array.of(1, 2, 3, 4, 5, 6) };
-    tiles.set(2, { binBits: 9, wires: split, boxes: null });
+    tiles.set(2, { bins: [9, 11], wires: split, boxes: null });
     cache.takeNets();
     expect(cache.load([2], 1e6)).toBe(false);
     expect(cache.startOf(2)).toBeUndefined();

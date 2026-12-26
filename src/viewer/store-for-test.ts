@@ -4,9 +4,10 @@ import type { readDesign } from "./design";
 import type { Layout } from "./layout";
 import {
   bitsOf,
+  TILE_BITS,
   tilesIn,
   unpackWire,
-  type LayerGrid,
+  type BatchGrid,
   type PackedBatch,
   type ShapeBatch,
   type TileArea,
@@ -83,7 +84,7 @@ function sortTiles(batches: PackedBatch[], area: TileArea): StoredTiles {
     for (let tile = 0; tile < tiles.length / 2; tile++) {
       const at = (tiles[tile * 2 + 1] - area.y) * area.columns + tiles[tile * 2] - area.x;
       stored.set(at, {
-        binBits: grid.binBits,
+        bins: grid.bins,
         wires: wires && sortWires(grid, wires, tile),
         boxes: boxes && sortBoxes(grid, boxes, tile),
       });
@@ -92,7 +93,7 @@ function sortTiles(batches: PackedBatch[], area: TileArea): StoredTiles {
   return stored;
 }
 
-function sortWires({ tracks }: LayerGrid, packed: Uint32Array, tile: number) {
+function sortWires({ tracks }: BatchGrid, packed: Uint32Array, tile: number) {
   const { perTile } = tracks!;
   const wires = Array.from({ length: packed.length / 2 }, (_, i) =>
     unpackWire(packed[i * 2], packed[i * 2 + 1]),
@@ -120,23 +121,52 @@ function sortWires({ tracks }: LayerGrid, packed: Uint32Array, tile: number) {
   return { ...lists, wires: Uint32Array.from(numbers), origin: tracks!.origin };
 }
 
-function sortBoxes(
-  { binBits }: LayerGrid,
+/** A piece of a box, from the corner of its tile. */
+interface Piece {
+  /** The place of the tile in the batch. */
+  place: number;
+  column: number;
+  row: number;
+  isFill: boolean;
+  box: [x0: number, y0: number, x1: number, y1: number];
+}
+
+/** Takes a packed piece and its key apart. `at` is its number in the batch. */
+export function unpackPiece(
+  { bins: [x, y] }: BatchGrid,
   { pieces, keys, indexBits }: NonNullable<ShapeBatch["boxes"]>,
-  tile: number,
-) {
-  const shift = 18 - binBits;
-  const sorted = Array.from({ length: keys.length / 2 }, (_, i) => {
-    const [low, high] = [keys[i * 2], keys[i * 2 + 1]];
-    const row = bitsOf(low, high, indexBits + shift, 64 - indexBits - shift);
-    const column = bitsOf(low, high, indexBits, shift);
-    return { index: bitsOf(low, high, 0, indexBits), column, row: row - tile * 2 ** shift };
-  })
-    .filter(({ row }) => row >= 0 && row < 2 ** shift)
+  at: number,
+): Piece {
+  const [low, high] = [keys[at * 2], keys[at * 2 + 1]];
+  const column = bitsOf(low, high, indexBits, TILE_BITS - x);
+  const firstBit = indexBits + TILE_BITS - x;
+  const row = bitsOf(low, high, firstBit, Math.min(64 - firstBit, 32));
+  const index = bitsOf(low, high, 0, indexBits) * 2;
+  const bits = (first: number, count: number) =>
+    bitsOf(pieces[index], pieces[index + 1], first, count);
+  if (bits(2 * (x + y) + 1, TILE_BITS - x) !== column) throw new Error("The column is wrong");
+  const rows = 2 ** (TILE_BITS - y);
+  const [left, bottom] = [column * 2 ** x, (row % rows) * 2 ** y];
+  return {
+    ...{ place: Math.floor(row / rows), column, row: row % rows },
+    isFill: bits(2 * (x + y), 1) === 1,
+    box: [
+      ...[left + bits(0, x), bottom + bits(x, y)],
+      ...[left + bits(x + y, x) + 1, bottom + bits(2 * x + y, y) + 1],
+    ] as Piece["box"],
+  };
+}
+
+function sortBoxes(grid: BatchGrid, boxes: NonNullable<ShapeBatch["boxes"]>, tile: number) {
+  const { pieces, keys } = boxes;
+  const sorted = Array.from({ length: keys.length / 2 }, (_, index) => ({
+    ...{ index, ...unpackPiece(grid, boxes, index) },
+  }))
+    .filter(({ place }) => place === tile)
     .sort((a, b) => a.row - b.row || a.column - b.column);
   if (sorted.length === 0) return null;
   const starts = Array.from(
-    { length: 2 ** shift + 1 },
+    { length: 2 ** (TILE_BITS - grid.bins[1]) + 1 },
     (_, end) => sorted.filter(({ row }) => row < end).length,
   );
   return {

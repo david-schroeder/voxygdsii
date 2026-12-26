@@ -11,7 +11,13 @@ import {
   type MapBlocks,
 } from "./map-blocks";
 import { BLOCK_SIDE } from "./near-maps.wgsl";
-import { TILE_BITS, type Extent, type LayerGrid, type TileArea } from "./loose-layers";
+import {
+  TILE_BITS,
+  type BatchGrid,
+  type Extent,
+  type LayerGrid,
+  type TileArea,
+} from "./loose-layers";
 import { MacroStamps } from "./macro-stamps";
 import type { Macro } from "./macros";
 import { compileShaders } from "./shaders";
@@ -26,7 +32,7 @@ const SIZE_STEP = BLOCK * 2 ** (LEVELS - 1);
 /** Size of the shader's struct `Sizes`. */
 const SIZES_BYTES = 160;
 /** Where `Sizes.first` is, counted in numbers. */
-const FIRST_NUMBER = 17;
+const FIRST_NUMBER = 18;
 
 // Ends of a via that metal covers.
 const COVERED_TOP = 1;
@@ -156,7 +162,7 @@ type Step = (typeof STEPS)[number];
 interface StepOptions {
   plan: CoveragePlan;
   /** The shapes that it needs, if any, and how their tiles are arranged. */
-  grid?: LayerGrid;
+  grid?: BatchGrid;
   shapes?: ShapesOnGpu;
   /** The first square, and the number of squares side by side and on top of each other. */
   region?: [x: number, y: number, width: number, height: number];
@@ -213,7 +219,7 @@ export class CoverageMapper {
   }
 
   /** Draws some tiles on the finest version of a map. */
-  draw({ coarser, data }: Drawing, plan: CoveragePlan, grid: LayerGrid, shapes: ShapesOnGpu): void {
+  draw({ coarser, data }: Drawing, plan: CoveragePlan, grid: BatchGrid, shapes: ShapesOnGpu): void {
     const encoder = this.device.createCommandEncoder();
     const blocks = 2 ** (TILE_BITS - plan.squareBits) / BLOCK;
     const groups = Math.ceil(blocks / WORKGROUP_BLOCKS);
@@ -239,7 +245,7 @@ export class CoverageMapper {
     const tracks = grid ? shapeNumbers(grid) : [];
     const numbers = [
       ...plan.corner.map((v) => v / (BLOCK * 2 ** plan.squareBits)),
-      ...[grid?.binBits ?? 0, wires ? 1 : 0, boxes ? 1 : 0],
+      ...[...(grid?.bins ?? [0, 0]), wires ? 1 : 0, boxes ? 1 : 0],
       ...tracks,
     ];
     // Stands in for the lists that the tiles don't have.
@@ -429,7 +435,7 @@ function shapeNumbers({ tracks }: LayerGrid): number[] {
   const { repeat } = tracks;
   return [
     ...trackNumbers(tracks),
-    ...[repeat?.length ?? 0, repeat?.step ?? 1, 0, 0, 0],
+    ...[repeat?.length ?? 0, repeat?.step ?? 1, 0, 0],
     ...edgesOf(tracks.tracks),
   ];
 }

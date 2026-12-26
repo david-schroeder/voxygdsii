@@ -1069,6 +1069,8 @@ test("highlights a whole supply, which is too large to follow, near and far", as
     await expect(fact(page, "Net", selected)).toHaveText("VDD");
     await expect(selected.getByRole("paragraph")).toHaveCount(0);
     await expect.poll(async () => (await compare()).darker).toBeGreaterThan(area);
+    // At first, it is only the shape that was clicked.
+    await expect.poll(async () => (await compare()).same).toBeGreaterThan(area);
     await settle(page);
     const { same, darker } = await compare();
     expect(same).toBeGreaterThan(area);

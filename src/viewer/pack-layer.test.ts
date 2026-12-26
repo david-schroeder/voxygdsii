@@ -2,22 +2,26 @@ import { existsSync, readFileSync } from "node:fs";
 import { gunzipSync } from "node:zlib";
 import { describe, expect, test } from "vitest";
 
+import { clipRects } from "@/gds/clip";
 import { parseGds } from "@/gds/parse";
 import { gdsFile, rect, reference } from "@/gds/test-file";
 import { PDKS } from "@/pdk";
 
 import { sortDesign } from "./design";
-import { bitsOf, TILE_BITS, TILE_SIZE, unpackWire, type PackedBatch } from "./loose-layers";
+import { TILE_SIZE, unpackWire, type PackedBatch } from "./loose-layers";
 import { cutJob, joinParts, packLayer, splitLayer, type LayerJob } from "./pack-layer";
+import { unpackPiece } from "./store-for-test";
 
 const [{ tech, designs }] = PDKS;
 
-/** All that is in the tiles, in an order that doesn't depend on the batches. */
+/**
+ * All that is in the tiles, in an order that doesn't depend on the batches. Bins can depend on them, so
+ * pieces are put together again.
+ */
 function contentsOf(batches: PackedBatch[]): string[] {
   return batches
-    .flatMap(({ grid: { binBits, tracks }, batch: { tiles, wires, boxes } }) => {
-      const perTile = tracks?.perTile ?? 1;
-      const columnBits = TILE_BITS - binBits;
+    .flatMap(({ grid, batch: { tiles, wires, boxes } }) => {
+      const perTile = grid.tracks?.perTile ?? 1;
       const nameOf = (place: number) => `${tiles[place * 2]}/${tiles[place * 2 + 1]}`;
       const all: string[] = [];
       for (let i = 0; i < (wires?.length ?? 0); i += 2) {
@@ -25,12 +29,17 @@ function contentsOf(batches: PackedBatch[]): string[] {
         const place = Math.floor(track / perTile);
         all.push([nameOf(place), track % perTile, ...Object.values(wire)].join());
       }
-      for (let i = 0; i < (boxes?.pieces.length ?? 0); i += 2) {
-        const { pieces, keys, indexBits } = boxes!;
-        const row = bitsOf(keys[i], keys[i + 1], indexBits + columnBits, 32);
-        const place = row >> columnBits;
-        const bin = [binBits, row % 2 ** columnBits];
-        all.push([nameOf(place), ...bin, pieces[i], pieces[i + 1]].join());
+      const unpacked = Array.from({ length: (boxes?.pieces.length ?? 0) / 2 }, (_, i) =>
+        unpackPiece(grid, boxes!, i),
+      );
+      const inTile = Map.groupBy(unpacked, ({ place, isFill }) => `${nameOf(place)},${isFill}`);
+      for (const [name, pieces] of inTile) {
+        const whole = clipRects(Int32Array.from(pieces.flatMap(({ box }) => box)), null, null);
+        for (const chunk of whole.chunks()) {
+          for (let i = 0; i < chunk.length; i += 4) {
+            all.push([name, ...chunk.subarray(i, i + 4)].join());
+          }
+        }
       }
       return all;
     })
@@ -135,25 +144,20 @@ describe("packLayer", () => {
     );
     const { jobs } = sortDesign(parseGds(gdsFile({ top: [...fins, ...areas] }, 0.25)), tech);
     const job = jobs.find(({ layer }) => tech.layers[layer].name === "Fin")!;
-    const areaIn = (contents: string[]) => {
-      const byBin = new Map<string, number>();
+    const areaByRow = (contents: string[]) => {
+      const byRow = new Map<string, number>();
       for (const piece of contents) {
-        const [tile, bits, row, low, high] = piece.split(",");
-        const binBits = Number(bits);
-        // Its corners, and the column of the bin after a bit for fill.
-        const [x0, y0, x1, y1] = [0, 1, 2, 3].map((i) =>
-          bitsOf(Number(low), Number(high), i * binBits, binBits),
-        );
-        const column = bitsOf(Number(low), Number(high), 4 * binBits + 1, TILE_BITS - binBits);
-        const bin = [tile, bits, row, column].join();
-        byBin.set(bin, (byBin.get(bin) ?? 0) + (x1 + 1 - x0) * (y1 + 1 - y0));
+        const [tile, , ...box] = piece.split(",");
+        const [x0, y0, x1, y1] = box.map(Number);
+        const row = [tile, y0].join();
+        byRow.set(row, (byRow.get(row) ?? 0) + (x1 - x0) * (y1 - y0));
       }
-      return byBin;
+      return byRow;
     };
     const [whole, cut] = [pack(job), pack(job, 700)];
     expect(cut.count).toBeGreaterThan(3);
-    expect(areaIn(whole.contents).size).toBeGreaterThan(400);
-    expect(areaIn(cut.contents)).toEqual(areaIn(whole.contents));
+    expect(areaByRow(whole.contents).size).toBeGreaterThan(400);
+    expect(areaByRow(cut.contents)).toEqual(areaByRow(whole.contents));
   });
 
   // Has cells that hide some shapes.

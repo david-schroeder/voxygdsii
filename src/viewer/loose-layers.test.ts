@@ -4,7 +4,6 @@ import type { Tracks } from "@/pdk/tech";
 
 import {
   binBitsFor,
-  bitsOf,
   centerOf,
   describeLayer,
   joinStats,
@@ -13,7 +12,6 @@ import {
   LayerPacker,
   RepeatFinder,
   splitRuns,
-  TILE_BITS,
   TileEstimate,
   TILE_SIZE,
   tilesIn,
@@ -27,6 +25,7 @@ import {
   type ShapeSink,
   type TrackOrigins,
 } from "./loose-layers";
+import { unpackPiece } from "./store-for-test";
 
 const vertical: Tracks = { direction: "vertical", width: 4, period: 20, offsets: [2, 13] };
 const horizontal: Tracks = { ...vertical, direction: "horizontal" };
@@ -123,20 +122,10 @@ function shapesOf({ batches }: { batches: PackedBatch[] }): number[][] {
       }
     }
     if (!batch.boxes) continue;
-    const { pieces, keys, indexBits } = batch.boxes;
-    const { binBits } = grid;
-    const columnBits = TILE_BITS - binBits;
-    for (let i = 0; i < pieces.length; i += 2) {
-      const bits = (first: number, count: number) => bitsOf(pieces[i], pieces[i + 1], first, count);
-      const keyBits = (first: number, count: number) => bitsOf(keys[i], keys[i + 1], first, count);
-      const column = bits(binBits * 4 + 1, columnBits);
-      expect([keyBits(0, indexBits), keyBits(indexBits, columnBits)]).toEqual([i / 2, column]);
-      const row = keyBits(indexBits + columnBits, 32);
-      const place = Math.floor(row / 2 ** columnBits) * 2;
-      const x = batch.tiles[place] * TILE_SIZE + column * 2 ** binBits;
-      const y = batch.tiles[place + 1] * TILE_SIZE + (row % 2 ** columnBits) * 2 ** binBits;
-      const [x0, y0, x1, y1] = [0, 1, 2, 3].map((k) => bits(k * binBits, binBits));
-      all.push([x + x0, y + y0, x + x1 + 1, y + y1 + 1, bits(binBits * 4, 1)]);
+    for (let i = 0; i < batch.boxes.pieces.length / 2; i++) {
+      const { place, isFill, box } = unpackPiece(grid, batch.boxes, i);
+      const corner = [batch.tiles[place * 2] * TILE_SIZE, batch.tiles[place * 2 + 1] * TILE_SIZE];
+      all.push([...box.map((v, k) => v + corner[k % 2]), isFill ? 1 : 0]);
     }
   }
   return all;
@@ -351,20 +340,26 @@ test("boxes are cut along the bins", () => {
   expect(packed.layer).toMatchObject({ count: 3, extent: [-690, -920, 2510, 1044] });
   const pieces = shapesOf(packed);
   expectToFill(pieces, boxes);
-  // There is so little in the tiles that they have the widest bins. Two boxes are in several tiles.
-  expect(packed.batches.map(({ grid }) => grid.binBits)).toEqual([13]);
+  // There is so little in the tiles that they have large bins. Two boxes are in several tiles.
   expect(pieces).toHaveLength(2 + 1 + 1);
 
-  // Many small boxes in the first tile, so that its bins are narrower. The long one is cut there, too.
+  // Many small boxes in the first tile, so that its bins are smaller than those of the others. A long box
+  // is cut into many pieces there, and only into a few in the other tiles.
   const crowd = Array.from({ length: 5000 }, (_, i) => [(i % 100) * 40, Math.floor(i / 100) * 40]);
-  const crowded = pack(null, (sink) => {
-    for (const [x, y] of crowd) sink.addBox(x, y, x + 10, y + 10, false);
-    for (const y of [0, TILE_SIZE]) sink.addBox(9000, y + 10_000, 9000 + 5000, y + 10_010, false);
-  });
-  expect(crowded.batches.map(({ grid }) => grid.binBits).sort()).toEqual([13, 9]);
-  const others = shapesOf(crowded).filter(([, y0]) => y0 >= 10_000);
-  expect(others.filter(([, y0]) => y0 < TILE_SIZE)).toHaveLength(11);
-  expect(others.filter(([, y0]) => y0 > TILE_SIZE)).toHaveLength(1);
+  const end = 300 * TILE_SIZE;
+  const crowded = pack(
+    null,
+    (sink) => {
+      for (const [x, y] of crowd) sink.addBox(x, y, x + 10, y + 10, false);
+      sink.addBox(9000, 10_000, end, 10_010, false);
+    },
+    { extent: [0, 0, end, TILE_SIZE] },
+  );
+  expect(crowded.batches.map(({ grid }) => grid.bins[0] + grid.bins[1])).toEqual([18, 28]);
+  const long = shapesOf(crowded).filter(([, y0]) => y0 === 10_000);
+  expectToFill(long, [[9000, 10_000, end, 10_010, 0]]);
+  expect(long.filter(([x0]) => x0 < TILE_SIZE)).toHaveLength(512 - 17);
+  expect(long.filter(([x0]) => x0 >= TILE_SIZE).length).toBeLessThan(299 * 10);
 });
 
 test("boxes that overlap are merged, except for metal fill with others", () => {
@@ -439,12 +434,15 @@ describe("batches", () => {
     ] as const) {
       const options = { origin, repeat, extent: AROUND.map((v) => v * 4) as Extent };
       const whole = pack(tracks, add, options);
-      expect(whole.batches).toHaveLength(1);
+      // Only tiles with different bins are apart.
+      const kinds = whole.batches.map(({ grid: { bins } }) => bins.join());
+      expect(new Set(kinds).size).toBe(whole.batches.length);
       expectToFill(shapesOf(whole), all);
-      const cut = pack(tracks, add, { ...options, mostShapes: 200, mostHeld: 300 });
+      const cut = pack(tracks, add, { ...options, mostShapes: 60, mostHeld: 60 });
       expect(cut.parts.length).toBeGreaterThan(1);
       expect(cut.batches.length).toBeGreaterThan(1);
-      expect(sorted(shapesOf(cut))).toEqual(sorted(shapesOf(whole)));
+      expectToFill(shapesOf(cut), all);
+      if (add === addWires) expect(sorted(shapesOf(cut))).toEqual(sorted(shapesOf(whole)));
       // Those that reach into several parts only count once.
       expect(cut.layer).toEqual(whole.layer);
       expect(cut.hiddenCount).toBe(add === addWires ? 1 : 0);

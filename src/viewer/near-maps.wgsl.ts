@@ -119,7 +119,8 @@ fn draw(@builtin(global_invocation_id) id: vec3u) {
     firstPiece = loose[header + 4];
     counted = select(0xffu, part.nets, layers.list[own].isNet != 0);
     if ((firstTrack == 0 && firstRow == 0) || counted == 0) { continue; }
-    shapes = Shapes(firstTrack != 0, firstRow != 0, loose[header + 8], 0, i32(loose[header + 6]),
+    shapes = Shapes(firstTrack != 0, firstRow != 0, vec2u(loose[header + 8], loose[header + 9]), 0,
+                    i32(loose[header + 6]),
                     max(i32(loose[header + 7]), 1));
     if (shapes.hasWires) {
       shapes.phase = phaseOf(part.tile[1 - layers.list[own].along], i32(loose[header + 5]),

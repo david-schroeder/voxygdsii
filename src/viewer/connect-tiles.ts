@@ -74,9 +74,9 @@ function copyJob({ layers, ...job }: TileJob): TileJob {
     ) as T;
   return {
     ...job,
-    layers: layers.map(({ grid, lists: { binBits, wires, boxes } }) => ({
+    layers: layers.map(({ grid, lists: { bins, wires, boxes } }) => ({
       grid,
-      lists: { binBits, wires: wires && copy(wires), boxes: boxes && copy(boxes) },
+      lists: { bins, wires: wires && copy(wires), boxes: boxes && copy(boxes) },
     })),
   };
 }

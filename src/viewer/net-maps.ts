@@ -1,12 +1,18 @@
 import type { CoverageMapper, StoredMap } from "./coverage";
-import { MOST_NETS, NET_SHIFT, type LayerGrid, type TileArea } from "./loose-layers";
+import {
+  MOST_NETS,
+  NET_SHIFT,
+  type BatchGrid,
+  type LayerGrid,
+  type TileArea,
+} from "./loose-layers";
 import { COPY_NUMBERS, type Macro } from "./macros";
 import { binsPerTile, checkSize, type ShapesOnGpu } from "./sorter";
 import type { StoredLayout, StoredTiles } from "./stored-layout";
 
 /** What a net has on a layer in some tiles, sorted like the shapes of the layer. */
 interface PickedShapes {
-  grid: LayerGrid;
+  grid: BatchGrid;
   /** The place of each tile. */
   tiles: Int32Array<ArrayBuffer>;
   wires: PickedList | null;
@@ -111,18 +117,18 @@ export function pickNet(
     return count;
   };
   const found = [...tiles]
-    .map(([tile, { binBits, wires, boxes }]) => ({
-      ...{ tile, binBits, wires, boxes },
+    .map(([tile, { bins, wires, boxes }]) => ({
+      ...{ tile, bins, wires, boxes },
       origin: wires?.origin ?? grid.tracks?.origin ?? 0,
       wireCount: countIn(wires?.wires),
       pieceCount: countIn(boxes?.pieces),
     }))
     .filter(({ wireCount, pieceCount }) => wireCount + pieceCount > 0);
   const { tracks } = grid;
-  const alike = Map.groupBy(found, ({ origin, binBits }) => `${origin},${binBits}`);
+  const alike = Map.groupBy(found, ({ origin, bins }) => `${origin},${bins}`);
 
-  const gridOf = ({ origin, binBits }: (typeof found)[0]): LayerGrid => ({
-    ...{ ...grid, binBits },
+  const gridOf = ({ origin, bins }: (typeof found)[0]): BatchGrid => ({
+    ...{ ...grid, bins },
     tracks: tracks && { ...tracks, origin },
   });
 
@@ -163,7 +169,7 @@ export function pickNet(
     boxes: pick(
       own.map(({ boxes }) => boxes && { starts: boxes.starts, shapes: boxes.pieces }),
       sum(own.map(({ pieceCount }) => pieceCount)),
-      binsPerTile(own[0]).bins,
+      binsPerTile(own[0]).rows,
     ),
   }));
 }

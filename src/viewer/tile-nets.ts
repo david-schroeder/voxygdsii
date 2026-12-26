@@ -144,7 +144,7 @@ class TileSearch {
     this.all = [x - TILE_SIZE, y - TILE_SIZE, x + 2 * TILE_SIZE, y + 2 * TILE_SIZE];
     let count = 0;
     for (const { grid, lists } of job.layers) {
-      const { wires, boxes, binBits } = lists;
+      const { wires, boxes, bins } = lists;
       const { layer } = grid;
       if (wires) {
         const { tracks } = grid.tracks!;
@@ -158,10 +158,10 @@ class TileSearch {
         count += wires.wires.length / 2;
       }
       if (boxes) {
-        const size = 2 ** (binBits - 1);
+        const size: [number, number] = [2 ** (bins[0] - 1), 2 ** (bins[1] - 1)];
         this.lists.push({
           ...{ layer, grid, lists, isWires: false, pattern: null },
-          ...{ first: count, count: boxes.pieces.length / 2, size: [size, size] },
+          ...{ first: count, count: boxes.pieces.length / 2, size },
         });
         count += boxes.pieces.length / 2;
       }
@@ -556,7 +556,7 @@ function stepsFor(list: OpenList, { grid, lists, isWires }: OpenList): number {
   const [size, pitch] =
     isWires && tracks
       ? [list.size[isUpright ? 0 : 1], tracks.period / tracks.offsets.length]
-      : [list.size[1], 2 ** lists.binBits];
+      : [list.size[1], 2 ** lists.bins[1]];
   return list.count * (2 + size / pitch);
 }
 

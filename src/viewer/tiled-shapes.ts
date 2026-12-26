@@ -149,7 +149,7 @@ export class TiledShapes {
   /** Makes a box from `find` as large as it was before it was cut along bins and tiles. */
   join(layer: number, part: Box): Box {
     const box: Box = [...part];
-    // Wider bins of other tiles have their edges at multiples of this, too.
+    // The edges of all bins are at multiples of this.
     const { binBits } = this.layers.get(layer)!.grid;
     for (const side of [0, 2, 1, 3]) {
       while (box[side] % 2 ** binBits === 0) {
@@ -233,7 +233,7 @@ export function findWires(
   visit: VisitStored,
 ): void {
   // The search for nets calls this for each of many millions of shapes, so it makes no lists or functions.
-  const { binBits } = lists;
+  const { bins } = lists;
   const { marks, starts, wires, origin } = lists.wires!;
   const { tracks, perTile } = inTiles!;
   const { width, period, offsets } = tracks;
@@ -251,9 +251,11 @@ export function findWires(
   const lowest = Math.floor((low - width / 2 - origin) / period) - firstPeriod;
   const highest = Math.floor((high + width / 2 - origin) / period) + 1 - firstPeriod;
   // The maps tell where there is nothing on many tracks at once.
-  const binCount = 2 ** (TILE_BITS - binBits);
-  const firstBin = clampBin((from - corner) >> binBits, binCount);
-  const endBin = clampBin((to - 1 - corner) >> binBits, binCount);
+  const [alongBits, acrossBits] = [bins[along], bins[across]];
+  const columnBits = TILE_BITS - bins[0];
+  const binCount = 2 ** (TILE_BITS - alongBits);
+  const firstBin = clampBin((from - corner) >> alongBits, binCount);
+  const endBin = clampBin((to - 1 - corner) >> alongBits, binCount);
   const isShort = marks.length > 0 && endBin - firstBin < MOST_BINS;
   let knownBin = -1;
   let isKnown = true;
@@ -268,13 +270,13 @@ export function findWires(
     if (bottom >= high || bottom + width <= low) continue;
     if (isShort) {
       // Tracks can reach into two bins, but both are marked then.
-      const bin = clampBin((bottom - edge) >> binBits, binCount);
+      const bin = clampBin((bottom - edge) >> acrossBits, 2 ** (TILE_BITS - acrossBits));
       if (bin !== knownBin) {
         knownBin = bin;
         isKnown = false;
         for (let other = firstBin; other <= endBin && !isKnown; other++) {
-          const [column, row] = isUpright ? [bin, other] : [other, bin];
-          isKnown = ((marks[(row * binCount + column) >> 5] >>> (column & 31)) & 1) === 1;
+          const place = isUpright ? (other << columnBits) + bin : (bin << columnBits) + other;
+          isKnown = ((marks[place >> 5] >>> (place & 31)) & 1) === 1;
         }
       }
       if (!isKnown) continue;
@@ -307,22 +309,25 @@ function clampBin(bin: number, count: number): number {
 
 /** Visits the pieces of boxes in a tile that overlap a box. */
 export function findPieces(
-  { binBits, boxes }: StoredTile,
+  { bins: [widthBits, heightBits], boxes }: StoredTile,
   [tileX, tileY]: TilePlace,
   box: Box,
   visit: VisitStored,
 ): void {
   const { starts, pieces } = boxes!;
   const [left, bottom] = [tileX * TILE_SIZE, tileY * TILE_SIZE];
-  const last = 2 ** (TILE_BITS - binBits) - 1;
-  const firstColumn = clampBin((box[0] - left) >> binBits, last + 1);
-  const lastColumn = clampBin((box[2] - left) >> binBits, last + 1);
-  const firstRow = clampBin((box[1] - bottom) >> binBits, last + 1);
-  const lastRow = clampBin((box[3] - bottom) >> binBits, last + 1);
-  // This is where the search spends most of its time, so it takes the numbers apart itself. Bins have
-  // 9 to 13 bits, so each number is where these shifts expect it.
-  const columnShift = 4 * binBits + 1 - 32;
-  const mask = 2 ** binBits - 1;
+  const last = 2 ** (TILE_BITS - widthBits) - 1;
+  const rows = 2 ** (TILE_BITS - heightBits);
+  const firstColumn = clampBin((box[0] - left) >> widthBits, last + 1);
+  const lastColumn = clampBin((box[2] - left) >> widthBits, last + 1);
+  const firstRow = clampBin((box[1] - bottom) >> heightBits, rows);
+  const lastRow = clampBin((box[3] - bottom) >> heightBits, rows);
+  // This is where the search spends most of its time, so it takes the numbers apart itself. A corner has
+  // at most 29 bits, so the first one is all in the lower number, and the column in the higher one.
+  const cornerBits = widthBits + heightBits;
+  const columnShift = 2 * cornerBits + 1 - 32;
+  const mask = 2 ** widthBits - 1;
+  const upMask = 2 ** heightBits - 1;
   for (let row = firstRow; row <= lastRow; row++) {
     const end = starts[row + 1] - starts[0];
     let i = starts[row] - starts[0];
@@ -338,17 +343,14 @@ export function findPieces(
       const [low, high] = [pieces[i * 2], pieces[i * 2 + 1]];
       const column = (high >>> columnShift) & last;
       if (column > lastColumn) break;
-      const x = left + (column << binBits);
+      const x = left + (column << widthBits);
+      const second = (low >>> cornerBits) | (high << (32 - cornerBits));
       const x0 = x + (low & mask);
-      const x1 = x + (((low >>> (2 * binBits)) | (high << (32 - 2 * binBits))) & mask) + 1;
+      const x1 = x + (second & mask) + 1;
       if (x0 >= box[2] || x1 <= box[0]) continue;
-      const y = bottom + (row << binBits);
-      const y0 = y + ((low >>> binBits) & mask);
-      const upper =
-        3 * binBits < 32
-          ? (low >>> (3 * binBits)) | (high << (32 - 3 * binBits))
-          : high >>> (3 * binBits - 32);
-      const y1 = y + (upper & mask) + 1;
+      const y = bottom + (row << heightBits);
+      const y0 = y + ((low >>> widthBits) & upMask);
+      const y1 = y + ((second >>> widthBits) & upMask) + 1;
       if (y0 < box[3] && y1 > box[1]) visit(x0, y0, x1, y1, pieces, i * 2 + 1, false);
     }
   }

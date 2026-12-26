@@ -1,5 +1,5 @@
 import { TILE_BITS, WIRE_END } from "./loose-layers";
-import { BITS_OF, PHASE_OF, TURN_BACK } from "./sorter.wgsl";
+import { PHASE_OF, TURN_BACK } from "./sorter.wgsl";
 
 /**
  * Measures how much of 4 x 4 squares the shapes of a layer cover that are in one tile. Positions count
@@ -16,8 +16,8 @@ export const measureAreas = (layer: string) => /* wgsl */ `
 struct Shapes {
   hasWires: bool,
   hasBoxes: bool,
-  // Bins are 2 ** binBits units wide.
-  binBits: u32,
+  // Bins are 2 ** x units wide and 2 ** y high.
+  bins: vec2u,
   // Where the first period of tracks begins.
   phase: i32,
   // Runs are rows of equal shapes that are this long and one step apart.
@@ -30,7 +30,6 @@ var<private> shapes: Shapes;
 var<private> corner: vec2i;
 var<private> size: i32;
 var<private> covered: mat4x4f;
-${BITS_OF}
 ${PHASE_OF}
 ${TURN_BACK}
 // Measures the squares from this corner on, but only what is between two others.
@@ -132,10 +131,15 @@ fn addWires(low: vec2i, high: vec2i, sign: f32) {
 // Adds what boxes cover of an area, without what wires cover, too. Boxes don't overlap each other.
 fn addBoxes(low: vec2i, high: vec2i) {
   let hasBoth = any(covered[0] + covered[1] + covered[2] + covered[3] > vec4f(0));
-  let bits = shapes.binBits;
-  let firstColumnBit = 4 * bits + 1;
-  let firstBin = vec2u(low) >> vec2u(bits);
-  let lastBin = vec2u(high - 1) >> vec2u(bits);
+  // A corner has at most 29 bits, so the first one is all in the lower number of a piece, and the
+  // column in the higher one.
+  let bits = shapes.bins;
+  let cornerBits = bits.x + bits.y;
+  let masks = (vec2u(1) << bits) - 1;
+  let columnShift = 2 * cornerBits + 1 - 32;
+  let columnMask = (1u << (${TILE_BITS} - bits.x)) - 1;
+  let firstBin = vec2u(low) >> bits;
+  let lastBin = vec2u(high - 1) >> bits;
   for (var row = firstBin.y; row <= lastBin.y; row++) {
     let end = startOfRow(row + 1);
     // Find the first piece in this column or a later one.
@@ -143,7 +147,7 @@ fn addBoxes(low: vec2i, high: vec2i) {
     var count = end - next;
     while (count > 0) {
       let half = count / 2;
-      if (bitsOf(pieceAt(next + half), firstColumnBit, ${TILE_BITS} - bits) < firstBin.x) {
+      if (((pieceAt(next + half).y >> columnShift) & columnMask) < firstBin.x) {
         next += half + 1;
         count -= half + 1;
       } else {
@@ -152,12 +156,13 @@ fn addBoxes(low: vec2i, high: vec2i) {
     }
     for (; next < end; next++) {
       let piece = pieceAt(next);
-      let column = bitsOf(piece, firstColumnBit, ${TILE_BITS} - bits);
+      let column = (piece.y >> columnShift) & columnMask;
       if (column > lastBin.x) { break; }
       if (!isCounted(piece.y)) { continue; }
-      let bin = vec2i(vec2u(column, row) << vec2u(bits));
-      let first = vec2u(bitsOf(piece, 0, bits), bitsOf(piece, bits, bits));
-      let last = vec2u(bitsOf(piece, 2 * bits, bits), bitsOf(piece, 3 * bits, bits));
+      let bin = vec2i(vec2u(column, row) << bits);
+      let second = (piece.x >> cornerBits) | (piece.y << (32 - cornerBits));
+      let first = vec2u(piece.x, piece.x >> bits.x) & masks;
+      let last = vec2u(second, second >> bits.x) & masks;
       let lowest = max(bin + vec2i(first), low);
       let highest = min(bin + vec2i(last) + 1, high);
       if (any(lowest >= highest)) { continue; }

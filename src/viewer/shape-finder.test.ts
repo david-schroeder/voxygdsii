@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import { gunzipSync } from "node:zlib";
-import { beforeAll, describe, expect, test } from "vitest";
+import { beforeAll, describe, expect, test, vi } from "vitest";
 
 import { layerKey, parseGds, type GdsFile } from "@/gds/parse";
 import { toRects } from "@/gds/rects";
@@ -15,6 +15,17 @@ import { groupOf, isSameGroup, ShapeFinder, type SightLine } from "./shape-finde
 import { copyCell, storeForTest } from "./store-for-test";
 import type { StoredLayout } from "./stored-layout";
 import type { Tool } from "./tools";
+
+// In small layouts, all tiles of a layer have the same bins. Here, each can have those that suit it.
+vi.mock("./bins", async (load) => {
+  const { BinChooser } = await load<typeof import("./bins")>();
+  class FreeChooser extends BinChooser {
+    constructor(least: number, tileBits: number) {
+      super(least, tileBits, Infinity);
+    }
+  }
+  return { BinChooser: FreeChooser };
+});
 
 const [{ tech, cells }] = PDKS;
 const INVERTER = "INVx1_ASAP7_75t_R";
@@ -264,8 +275,8 @@ describe("in a design with repeated blocks", () => {
 
   test("finds them in tiles with bins of any width", () => {
     const place = stored.layout.loose.findIndex(({ layer }) => layer === layerOf("M6"));
-    const widths = [...stored.loose[place].tiles.values()].map(({ binBits }) => binBits);
-    expect(new Set(widths).size).toBeGreaterThan(1);
+    const kinds = [...stored.loose[place].tiles.values()].map(({ bins }) => bins.join());
+    expect(new Set(kinds).size).toBeGreaterThan(1);
     expect(compare(100, CROWD, 0.5)).toContain("top M6");
     // Long shapes that go from there to other tiles.
     compare(400, [300_000, 300_000, 760_000, 760_000], 1);

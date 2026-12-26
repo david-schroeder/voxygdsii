@@ -519,36 +519,36 @@ describe.skipIf(!existsSync(`public${designs[0].url}`))("gcd", () => {
     expect(countsOf(read)).toMatchInlineSnapshot(`
       {
         "M1": {
-          "pieces": 9,
+          "pieces": 8,
           "wires": 480,
         },
         "M2": {
           "wires": 4541,
         },
         "M3": {
-          "pieces": 222,
+          "pieces": 219,
           "wires": 2699,
         },
         "M4": {
-          "pieces": 174,
+          "pieces": 201,
           "wires": 341,
         },
         "M5": {
-          "pieces": 45,
+          "pieces": 19,
           "wires": 73,
         },
         "M6": {
-          "pieces": 42,
+          "pieces": 8,
         },
         "V1": {
           "runs": 1590,
         },
         "V2": {
-          "pieces": 521,
+          "pieces": 566,
           "wires": 1585,
         },
         "V3": {
-          "pieces": 354,
+          "pieces": 348,
           "runs": 155,
         },
         "V4": {
@@ -556,7 +556,7 @@ describe.skipIf(!existsSync(`public${designs[0].url}`))("gcd", () => {
           "runs": 35,
         },
         "V5": {
-          "pieces": 36,
+          "pieces": 42,
         },
       }
     `);

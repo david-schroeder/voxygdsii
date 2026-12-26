@@ -42,6 +42,7 @@ To launch the app and look at it, use the `run-viewer` skill.
     of a group on the page.
   - `layout.ts` packs placed cells, in any order. It also makes rows of random cells.
   - `loose-layers.ts` cuts wires and boxes into square tiles, and packs them into batches for the GPU.
+    `bins.ts` chooses the grid that the boxes of each tile are cut along.
   - `cell-cover.ts` finds shapes that cells hide, like the lowest power rails.
   - `sorter.ts` sorts cells and batches on the GPU, merges wires and marks where there is anything.
     `sorter.wgsl.ts` has the shaders.
@@ -182,10 +183,14 @@ To launch the app and look at it, use the `run-viewer` skill.
   overlaps anything else, `splitRuns` takes the runs on that track apart.
 - **Boxes are cut along a grid of bins** and sorted by row and column. `intersectPieces` finds those in
   a bin.
-- **Each tile has bins of its own width,** and says so in its header. `chooseBins` takes the widest ones with
-  at most about one shape each. Rays get slower with more than that, and with narrower ones, long straps are
-  cut into several times as many pieces. `LooseLayer.binBits` is only the least width on a layer. A batch only has tiles
-  whose bins are alike.
+- **Each tile has bins of its own size,** and says so in its header. `BinChooser` in `bins.ts` takes the ones
+  that need the least memory and have at most about one shape each. They can be up to 32 times as long as they are
+  wide, because straps of a power grid would be cut into very many pieces otherwise. `LooseLayer.binBits` is
+  only the least size on a layer. All tiles of a batch have the same bins, and small batches cost time, so layers
+  with few tiles have few kinds.
+- **Measure frames at a constant clock.** At 60 fps, the GPU is half idle and runs at any speed from a third of its
+  clock on, so times differ by more than a factor of two. Let the next frame start as soon as the one before is
+  finished, and compare versions in turns.
 - **Boxes of a layer never overlap each other.** `LayerPacker` merges them, because cells next to each
   other often draw the same ones. So areas can be added up, and rays have less to search. Only fill
   stays apart. Boxes can still overlap wires.

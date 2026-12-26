@@ -5,7 +5,7 @@ import {
   splitRuns,
   START_BITS,
   TILE_BITS,
-  type LayerGrid,
+  type BatchGrid,
   type PackedBoxes,
   type ShapeBatch,
   type TileTracks,
@@ -81,13 +81,12 @@ export interface SortedBatch extends ShapesOnGpu {
   inPage: SortedShapes<Uint32Array>;
 }
 
-/** How many bins are side by side in a tile, and how many numbers a map of them has. */
-export function binsPerTile({ binBits }: Pick<LayerGrid, "binBits">): {
-  bins: number;
+/** How many rows of bins a tile has, and how many numbers a map of them. */
+export function binsPerTile({ bins: [x, y] }: Pick<BatchGrid, "bins">): {
+  rows: number;
   marks: number;
 } {
-  const bins = 2 ** (TILE_BITS - binBits);
-  return { bins, marks: (bins * bins) / 32 };
+  return { rows: 2 ** (TILE_BITS - y), marks: 2 ** (2 * TILE_BITS - x - y) / 32 };
 }
 
 /** A running total or maximum over a list. */
@@ -149,13 +148,13 @@ export class Sorter {
   }
 
   /** Sorts what a layer has in some tiles. Call `free` on the result. */
-  async sortBatch(grid: LayerGrid, { tiles, wires, boxes }: ShapeBatch): Promise<SortedBatch> {
+  async sortBatch(grid: BatchGrid, { tiles, wires, boxes }: ShapeBatch): Promise<SortedBatch> {
     const tileCount = tiles.length / 2;
     const job = new Job(this.device);
     const forTiles = job.createResult(tiles.length);
     this.device.queue.writeBuffer(forTiles, 0, tiles);
-    const { bins, marks } = binsPerTile(grid);
-    const [trackCount, rowCount] = [tileCount * (grid.tracks?.perTile ?? 0), tileCount * bins];
+    const { rows, marks } = binsPerTile(grid);
+    const [trackCount, rowCount] = [tileCount * (grid.tracks?.perTile ?? 0), tileCount * rows];
     const sortedWires = wires && this.sortWires(job, wires, grid, forTiles, tileCount);
     const sortedBoxes = boxes && this.sortBoxes(job, boxes, grid, tileCount);
     const onGpu = {
@@ -201,7 +200,7 @@ export class Sorter {
   private sortWires(
     job: Job,
     shapes: Uint32Array<ArrayBuffer>,
-    grid: LayerGrid,
+    grid: BatchGrid,
     tiles: GPUBuffer,
     tileCount: number,
   ): { lists: SortedWires<GPUBuffer>; begun: GPUBuffer; conflicts: GPUBuffer } {
@@ -235,9 +234,9 @@ export class Sorter {
     job.runGroup(writeWires, createGroup(writeWires, [0, 1, 2, 3, 4, 5]), blocks);
     const marks = job.createResult(tileCount * binsPerTile(grid).marks);
     const forMarks = job.createNumbers(
-      ...[count, blocks, grid.binBits, firstBit, START_BITS],
+      ...[count, blocks, ...grid.bins, firstBit, START_BITS],
       ...trackNumbers({ tracks, origin, perTile, repeat }),
-      ...[0, ...edgesOf(tracks)],
+      ...edgesOf(tracks),
     );
     job.run(markWires, [forMarks, sorted, marks, tiles], blocks);
     return { lists: { marks, starts, wires }, begun, conflicts };
@@ -247,12 +246,12 @@ export class Sorter {
   private sortBoxes(
     job: Job,
     { pieces, keys, indexBits }: PackedBoxes,
-    grid: LayerGrid,
+    grid: BatchGrid,
     tileCount: number,
   ): SortedBoxes<GPUBuffer> {
-    const { bins, marks: marksPerTile } = binsPerTile(grid);
-    const rowCount = tileCount * bins;
-    const columnBits = TILE_BITS - grid.binBits;
+    const { rows, marks: marksPerTile } = binsPerTile(grid);
+    const rowCount = tileCount * rows;
+    const columnBits = TILE_BITS - grid.bins[0];
     const count = pieces.length / 2;
     const blocks = Math.ceil(count / BLOCK_SIZE);
     const sorted = this.sort(job, keys, indexBits, indexBits + columnBits + bitsFor(rowCount - 1));
@@ -263,7 +262,7 @@ export class Sorter {
     const sizes = job.createNumbers(count, blocks, rowCount, indexBits, columnBits);
     job.run(this.shaders.gather, [sizes, sorted, unsorted, gathered, starts], blocks);
     const marks = job.createResult(tileCount * marksPerTile);
-    const forMarks = job.createNumbers(count, blocks, grid.binBits, indexBits, columnBits);
+    const forMarks = job.createNumbers(count, blocks, ...grid.bins, indexBits, columnBits);
     job.run(this.shaders.markBoxes, [forMarks, sorted, marks], blocks);
     return { marks, starts, pieces: gathered };
   }

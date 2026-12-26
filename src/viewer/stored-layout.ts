@@ -1,11 +1,12 @@
 import type { Tech } from "@/pdk/tech";
 
+import type { BinBits } from "./bins";
 import { mappedLayers, type CoverageMapper, type CoveragePlan, type StoredMap } from "./coverage";
 import type { DesignPlan } from "./design.worker";
 import type { Layout } from "./layout";
 import {
   tilesIn,
-  type LayerGrid,
+  type BatchGrid,
   type LooseLayer,
   type ShapeBatch,
   type TileArea,
@@ -49,8 +50,7 @@ export interface StoredLayout {
 export type StoredTiles = Map<number, StoredTile>;
 
 export interface StoredTile {
-  /** How wide its bins are, as in `LayerGrid`. It can be different in each tile. */
-  binBits: number;
+  bins: BinBits;
   /** `origin` is where its tracks begin, as in `TileTracks`. It can be another one in each tile. */
   wires: (SortedWires<Uint32Array> & { origin: number }) | null;
   boxes: SortedBoxes<Uint32Array> | null;
@@ -106,7 +106,7 @@ export class DesignSorter {
   private readonly macros: {
     tiles: TileArea;
     layers: Map<number, StoredTiles>;
-    grids: Map<number, LayerGrid>;
+    grids: Map<number, BatchGrid>;
   }[];
   /** Draws macros on the maps of the design. */
   private readonly stamps: MacroStamps | null;
@@ -295,7 +295,7 @@ export class DesignSorter {
 function keepTiles(
   kept: StoredTiles,
   area: TileArea,
-  grid: LayerGrid,
+  grid: BatchGrid,
   { tiles }: ShapeBatch,
   { inPage }: SortedBatch,
 ): void {
@@ -307,11 +307,11 @@ function keepTiles(
 
 /** The lists of one tile of a batch. They aren't copied. */
 function cutTile(
-  grid: LayerGrid,
+  grid: BatchGrid,
   { wires, boxes }: SortedShapes<Uint32Array>,
   tile: number,
 ): StoredTile {
-  const { bins, marks } = binsPerTile(grid);
+  const { rows, marks } = binsPerTile(grid);
   const cut = (
     lists: { marks: Uint32Array; starts: Uint32Array },
     shapes: Uint32Array,
@@ -327,9 +327,9 @@ function cutTile(
     };
   };
   const ownWires = wires && cut(wires, wires.wires, grid.tracks!.perTile);
-  const ownBoxes = boxes && cut(boxes, boxes.pieces, bins);
+  const ownBoxes = boxes && cut(boxes, boxes.pieces, rows);
   return {
-    binBits: grid.binBits,
+    bins: grid.bins,
     wires: ownWires && {
       ...{ marks: ownWires.marks, starts: ownWires.starts, wires: ownWires.shapes },
       origin: grid.tracks!.origin,

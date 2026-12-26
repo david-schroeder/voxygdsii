@@ -426,8 +426,8 @@ export const MAP_SHADER = /* wgsl */ `
 struct Grid {
   count: u32,
   blocks: u32,
-  // Bins are 2 ** binBits units wide.
-  binBits: u32,
+  // Bins are 2 ** x units wide and 2 ** y high.
+  bins: vec2u,
   // How the shapes are packed: the bits before the start or column, and its own number of bits.
   firstBit: u32,
   bitCount: u32,
@@ -470,21 +470,22 @@ fn markWires(@builtin(local_invocation_index) i: u32, @builtin(workgroup_id) wor
     low = low.yx;
     high = high.yx;
   }
-  let words = wordsPerRow();
-  let first = vec2u(low) >> vec2u(grid.binBits);
-  let last = vec2u(high) >> vec2u(grid.binBits);
-  for (var row = first.y; row <= last.y; row++) {
-    for (var word = first.x / 32; word <= last.x / 32; word++) {
+  let map0 = tile << (${2 * TILE_BITS - 5} - grid.bins.x - grid.bins.y);
+  let firstBin = vec2u(low) >> grid.bins;
+  let lastBin = vec2u(high) >> grid.bins;
+  for (var row = firstBin.y; row <= lastBin.y; row++) {
+    let first = (row << columnBits()) + firstBin.x;
+    let last = (row << columnBits()) + lastBin.x;
+    for (var word = first / 32; word <= last / 32; word++) {
       var marks = 0xffffffffu;
-      if (word == first.x / 32) { marks &= 0xffffffffu << (first.x % 32); }
-      if (word == last.x / 32) { marks &= 0xffffffffu >> (31 - last.x % 32); }
-      atomicOr(&map[(tile * binsPerTile() + row) * words + word], marks);
+      if (word == first / 32) { marks &= 0xffffffffu << (first % 32); }
+      if (word == last / 32) { marks &= 0xffffffffu >> (31 - last % 32); }
+      atomicOr(&map[map0 + word], marks);
     }
   }
 }
 
-fn binsPerTile() -> u32 { return 1u << (${TILE_BITS} - grid.binBits); }
-fn wordsPerRow() -> u32 { return binsPerTile() / 32; }
+fn columnBits() -> u32 { return ${TILE_BITS} - grid.bins.x; }
 
 @compute @workgroup_size(${BLOCK_SIZE})
 fn markBoxes(@builtin(local_invocation_index) i: u32, @builtin(workgroup_id) workgroup: vec3u) {
@@ -492,7 +493,11 @@ fn markBoxes(@builtin(local_invocation_index) i: u32, @builtin(workgroup_id) wor
   if (at >= grid.count) { return; }
   let column = bitsOf(shapes[at], grid.firstBit, grid.bitCount);
   let firstRow = grid.firstBit + grid.bitCount;
+  // Rows count on from tile to tile, so all bins together can be too many for 32 bits.
   let row = bitsOf(shapes[at], firstRow, 64 - firstRow);
-  atomicOr(&map[row * wordsPerRow() + column / 32], 1u << (column % 32));
+  let rowBits = ${TILE_BITS} - grid.bins.y;
+  let bin = ((row & ((1u << rowBits) - 1)) << columnBits()) + column;
+  let map0 = (row >> rowBits) << (rowBits + columnBits() - 5);
+  atomicOr(&map[map0 + bin / 32], 1u << (bin % 32));
 }
 `;

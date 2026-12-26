@@ -5,14 +5,15 @@ import { pickNet } from "./net-maps";
 import type { StoredTiles } from "./stored-layout";
 
 // Tiles with two tracks and two rows of bins.
-const grid = { layer: 0, binBits: TILE_BITS - 1, tracks: { perTile: 2 } } as LayerGrid;
+const bins = [TILE_BITS - 2, TILE_BITS - 1] as const;
+const grid = { layer: 0, binBits: TILE_BITS - 2, tracks: { perTile: 2 } } as LayerGrid;
 const marks = new Uint32Array();
 const net = (number: number, end: number) => number * 2 ** NET_SHIFT + end;
 const tiles: StoredTiles = new Map([
   [
     1,
     {
-      binBits: grid.binBits,
+      bins,
       // The lists of a tile can start anywhere in those that were sorted with it.
       wires: {
         marks,
@@ -30,7 +31,7 @@ const tiles: StoredTiles = new Map([
   [
     2,
     {
-      binBits: grid.binBits,
+      bins,
       wires: { marks, starts: Uint32Array.of(0, 1, 1), wires: Uint32Array.of(1, 2), origin: 0 },
       boxes: null,
     },
@@ -38,7 +39,7 @@ const tiles: StoredTiles = new Map([
   [
     5,
     {
-      binBits: grid.binBits,
+      bins,
       wires: {
         marks,
         starts: Uint32Array.of(0, 0, 1),

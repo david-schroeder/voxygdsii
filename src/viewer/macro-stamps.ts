@@ -1,6 +1,6 @@
 import type { CoverageMapper, CoveragePlan, Drawing } from "./coverage";
 import { BLOCK, WORKGROUP_BLOCKS } from "./coverage.wgsl";
-import { TILE_BITS, TILE_SIZE, type LayerGrid, type TileArea } from "./loose-layers";
+import { TILE_BITS, TILE_SIZE, type BatchGrid, type TileArea } from "./loose-layers";
 import { boxInTile, boxOfCopy, COPY_NUMBERS, tilesAt, type Macro } from "./macros";
 import type { ShapesOnGpu } from "./sorter";
 
@@ -12,7 +12,7 @@ const MOST_GROUPS = 65535;
 /** What a macro has on a layer in some of its tiles. */
 interface Stamp {
   macro: Pick<Macro, "extent" | "copies">;
-  grid: LayerGrid;
+  grid: BatchGrid;
   shapes: ShapesOnGpu;
   /** The macro's box in each of these tiles. */
   boxes: ReturnType<typeof boxInTile>[];
@@ -48,7 +48,7 @@ export class MacroStamps {
   }
 
   /** Adds some tiles of a macro. This has to come before drawing its layer. Keeps the shapes. */
-  add(index: number, grid: LayerGrid, tiles: Int32Array, shapes: ShapesOnGpu): void {
+  add(index: number, grid: BatchGrid, tiles: Int32Array, shapes: ShapesOnGpu): void {
     const { layer } = grid;
     const macro = this.macros[index];
     const boxes = Array.from({ length: tiles.length / 2 }, (_, i) =>
@@ -66,7 +66,7 @@ export class MacroStamps {
   }
 
   /** Draws those tiles of a batch again that have copies in them. */
-  drawOver(map: Drawing, grid: LayerGrid, tiles: Int32Array, shapes: ShapesOnGpu): void {
+  drawOver(map: Drawing, grid: BatchGrid, tiles: Int32Array, shapes: ShapesOnGpu): void {
     const { x, y, columns } = this.area;
     const missing = this.missing.get(grid.layer);
     if (!missing) return;
@@ -121,7 +121,7 @@ export class MacroStamps {
     layer: number,
     region: number,
     tiles: Int32Array<ArrayBuffer>,
-    source: { grid: LayerGrid; shapes: ShapesOnGpu } | null,
+    source: { grid: BatchGrid; shapes: ShapesOnGpu } | null,
   ): void {
     const { device, mapper, plan, area, regionTiles, squaresPerTile, sums } = this;
     const firstX = area.x + (region % area.columns) * regionTiles;
