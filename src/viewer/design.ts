@@ -7,6 +7,7 @@ import { isStandardCell, packCells, type CellInfo, type CellLibrary } from "./ce
 import { ChangeFinder, type Block, type CheckedMacro } from "./changed-copies";
 import { CopyList } from "./copy-list";
 import { extentOfAll, turnBox, type Drawing } from "./drawings";
+import { chooseRows, shiftsOf, splitRows } from "./rows";
 import { LayoutBuilder, type Layout } from "./layout";
 import {
   describeLayer,
@@ -17,14 +18,7 @@ import {
   type ShapeStats,
   type LooseLayer,
 } from "./loose-layers";
-import {
-  boxOfCopy,
-  chooseMacros,
-  COPY_NUMBERS,
-  packOrientation,
-  unpackOrientation,
-  type Macro,
-} from "./macros";
+import { boxOfCopy, chooseMacros, COPY_NUMBERS, packOrientation, type Macro } from "./macros";
 import { MaskFinder, ShapeMap } from "./masks";
 import { collectNames, type LayoutNames } from "./shape-names";
 import {
@@ -85,6 +79,8 @@ interface OpenBlock extends Block {
   skipped: number;
 }
 
+/** The same before anything is known about the macros in it. */
+type NewBlock = Omit<OpenBlock, "copies"> & { name: string; macros: PlacedCell[] };
 type OpenMacro = OpenBlock & CheckedMacro;
 
 interface Point {
@@ -144,9 +140,28 @@ export function sortDesign(gds: GdsFile, tech: Tech): SortedDesign {
   const drawnAs = layersByKey(tech);
   const finder = new ChangeFinder(gds);
   // Those inside of others come first, so everything in a block is known when it is its turn.
+  const chosen = chooseMacros(gds, top, isClosed, new Set(drawnAs.keys()));
+  const blocks = [...chosen, top].map((name) => openBlock(gds, name, isClosed, new Set(chosen)));
+  // Standard cells are in the rows of the design, wherever they are. Those that don't fit there are
+  // drawn like everything else.
+  const shifts = shiftsOf(blocks, library);
+  const rows = chooseRows(blocks, shifts, library);
+  for (const block of blocks) {
+    const { inRows, others } = splitRows(
+      block.standardCells,
+      shifts.get(block.name)!,
+      rows,
+      library,
+    );
+    block.standardCells = inRows;
+    block.loose = block.loose.concat(
+      others.flatMap((cell) => placeInside(placeCells(gds, cell.name).placed, [cell])),
+    );
+  }
+
   const macros: OpenMacro[] = [];
-  for (const name of chooseMacros(gds, top, isClosed, new Set(drawnAs.keys()))) {
-    const block = openBlock(gds, name, isClosed, macros);
+  for (const { name, ...opened } of blocks.slice(0, -1)) {
+    const block = { ...opened, copies: listCopies(opened.macros, macros) };
     takeChanged(block, macros, finder);
     const cell = gds.cells.get(name)!;
     const macro = { ...block, name, cell, ...sortMacro(gds, library, drawnAs, block, macros) };
@@ -154,9 +169,9 @@ export function sortDesign(gds: GdsFile, tech: Tech): SortedDesign {
     finder.add(macro);
   }
 
-  const design = openBlock(gds, top, isClosed, macros);
+  const last = blocks.at(-1)!;
+  const design: OpenBlock = { ...last, copies: listCopies(last.macros, macros) };
   const builder = new LayoutBuilder(library);
-  // Standard cells are in the rows of the design, wherever they are.
   const standardCells = standardCellsIn(design, macros);
   const origin = addStandardCells(builder, library, standardCells);
   takeChanged(design, macros, finder);
@@ -170,10 +185,6 @@ export function sortDesign(gds: GdsFile, tech: Tech): SortedDesign {
     .filter(({ copies }) => copies.length > 0)
     // Outer macros often hide those inside of them, so rays should search them first.
     .reverse();
-  for (const { jobs, copies } of used) {
-    // Cells that aren't in line with the rows are missing, so they don't hide anything.
-    if (!areInLine(library, copies)) for (const job of jobs) job.cells = null;
-  }
 
   const jobs = layerJobs(gds, library, {
     ...{ origin, cells: builder.placedCells, standardCells, macros: used },
@@ -186,7 +197,8 @@ export function sortDesign(gds: GdsFile, tech: Tech): SortedDesign {
   const collected = collectNames(
     gds,
     [design, ...used].flatMap((block) => {
-      const named = block.loose.filter(({ cell }) => cell?.names.length);
+      // Those in standard cells are names of pins.
+      const named = block.loose.filter(({ name, cell }) => cell?.names.length && !isClosed(name));
       return "placed" in block ? placeInside(named, block.placed) : named;
     }),
     origin,
@@ -202,8 +214,15 @@ export function sortDesign(gds: GdsFile, tech: Tech): SortedDesign {
       if (!cell) skipped.missing.set(name, (skipped.missing.get(name) ?? 0) + count * copies);
     }
   };
+  const countFlat = ({ loose }: Pick<Block, "loose">) =>
+    countPlaces(loose.filter(({ name }) => isClosed(name)));
   countSkipped(design, 1);
-  for (const macro of used) countSkipped(macro, countPlaces(macro.placed));
+  builder.flatCellCount = countFlat(design);
+  for (const macro of used) {
+    const copies = countPlaces(macro.placed);
+    countSkipped(macro, copies);
+    builder.flatCellCount += countFlat(macro) * copies;
+  }
 
   /** Puts together what the design and the copies of all macros have on a layer. */
   const joinLayer = (layer: number, own: PackedLayer | undefined, inMacros: PackedLayer[][]) => {
@@ -249,26 +268,36 @@ export function sortDesign(gds: GdsFile, tech: Tech): SortedDesign {
   };
 }
 
-/** Finds what is in the design or in a macro. `macros` has all macros that can be inside of it. */
+/** Finds what is in the design or in a macro. */
 function openBlock(
   gds: GdsFile,
   name: string,
   isStandardCell: (name: string) => boolean,
-  macros: OpenMacro[],
-): OpenBlock {
+  macros: ReadonlySet<string>,
+): NewBlock {
+  const isMacro = (inner: string) => inner !== name && macros.has(inner);
+  const { placed, skipped } = placeCells(
+    gds,
+    name,
+    (inner) => isStandardCell(inner) || isMacro(inner),
+  );
+  return {
+    ...{ name, skipped },
+    loose: placed.filter(({ name }) => !isStandardCell(name) && !isMacro(name)),
+    standardCells: placed.filter(({ name }) => isStandardCell(name)),
+    macros: placed.filter(({ name }) => isMacro(name)),
+  };
+}
+
+/** Lists the copies in a block at any depth. `macros` has at least those that are in it. */
+function listCopies(placed: PlacedCell[], macros: OpenMacro[]): CopyList {
   const indices = new Map(macros.map(({ name }, i) => [name, i]));
-  const isClosed = (inner: string) => isStandardCell(inner) || indices.has(inner);
-  const { placed, skipped } = placeCells(gds, name, isClosed);
   const copies = new CopyList();
   for (const cell of placed) {
-    const macro = indices.get(cell.name);
-    if (macro !== undefined) copies.add(macro, cell, macros[macro].copies);
+    const macro = indices.get(cell.name)!;
+    copies.add(macro, cell, macros[macro].copies);
   }
-  return {
-    loose: placed.filter(({ name }) => !isStandardCell(name) && !indices.has(name)),
-    standardCells: placed.filter(({ name }) => isStandardCell(name)),
-    ...{ copies, skipped },
-  };
+  return copies;
 }
 
 /** All standard cells in a block, with those in its macros. */
@@ -338,16 +367,6 @@ function takeChanged(block: OpenBlock, macros: OpenMacro[], finder: ChangeFinder
     block.skipped += skipped * countPlaces(placed);
   }
   block.copies = others;
-}
-
-/** Whether the rows of all copies of a macro are in line with those of the design. */
-function areInLine({ tech, nmPerUnit }: CellLibrary, copies: Int32Array): boolean {
-  const [site, row] = [tech.site.width / nmPerUnit, tech.site.height / nmPerUnit];
-  for (let at = 0; at < copies.length; at += COPY_NUMBERS) {
-    if (copies[at] % site !== 0 || copies[at + 1] % row !== 0) return false;
-    if (unpackOrientation(copies[at + 2]).quarterTurns % 2 === 1) return false;
-  }
-  return true;
 }
 
 /** What is known about the shapes of a macro, for all of its copies together. */

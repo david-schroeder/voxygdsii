@@ -3,8 +3,8 @@
 A web-based 3D GDSII renderer for very large designs.
 
 It raytraces placed and routed designs and single blocks made with ASAP7 or IHP SG13G2. Everything
-is drawn, including off-track shapes and metal fill, except for shapes with slanted edges and cells
-that are turned by 90° or off the rows. The panel on the right counts what is missing.
+is drawn, including off-track shapes and metal fill, except for shapes with slanted edges. The panel on
+the right counts what is missing.
 
 ## Opening the viewer
 

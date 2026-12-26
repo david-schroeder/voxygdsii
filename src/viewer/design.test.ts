@@ -237,6 +237,23 @@ describe("readDesign", () => {
     const areasOf = (isRepeated: boolean, ...others: [number[][]?, typeof places?]) =>
       areasIn(designOf(isRepeated, ...others));
 
+    test("are stored once even if some copies are off the rows", () => {
+      const at = places.map(([x, y, options], i) => [x, y + (i === 5 ? 81 : 0), options] as const);
+      const [apart, copies] = [false, true].map(
+        (isRepeated) => readDesign(designOf(isRepeated, [], at), tech).layout,
+      );
+      expect(copies.macros.map(({ copies }) => copies.length / COPY_NUMBERS)).toEqual([8]);
+      const countsOf = ({ cellCount, flatCellCount, skipped }: Layout) => [
+        ...[cellCount, flatCellCount, skipped.cells],
+      ];
+      expect(countsOf(apart)).toEqual([15, 2, 0]);
+      // The macro has one list of shapes for all copies, so its cells are drawn flat in each.
+      expect(countsOf(copies)).toEqual([1, 16, 0]);
+      // Positions count from the first row, which isn't the same one.
+      const sizeOf = ({ min, max }: Layout) => max.map((v, axis) => v - min[axis]);
+      expect(sizeOf(copies)).toEqual(sizeOf(apart));
+    });
+
     test("are stored once, and count as often as they are placed", () => {
       const strap = [rect(50, 0, 0, 24, 9000)];
       const [apart, copies] = [false, true].map((isRepeated) =>
@@ -366,13 +383,33 @@ describe("readDesign", () => {
     expect([gap.hiddenCount, gap.looseCount]).toEqual([1, 5]);
   });
 
-  test("skips cells that are turned or off the rows", () => {
-    const { cellCount, skipped } = readDesign(
+  test("draws cells that are turned or off the rows like other shapes", () => {
+    const { layout } = readDesign(
       design([cell(0, 0), cell(162, 0), cell(900, 0, { angle: 90 }), cell(541, 0)]),
       tech,
-    ).layout;
-    expect({ cellCount, cells: skipped.cells }).toEqual({ cellCount: 2, cells: 2 });
+    );
+    expect(layout).toMatchObject({ cellCount: 2, flatCellCount: 2, skipped: { cells: 0 } });
+    const { boxCount } = layout.library.cells.get(INVERTER)!;
+    expect(layout.looseCount).toBeGreaterThan(boxCount);
+    // The names in them are those of pins, not of nets.
+    expect(layout.names?.cells ?? []).toEqual([]);
     expect(() => readDesign(parseGds(gdsFile({})), tech)).toThrow("no cells");
+  });
+
+  test("puts the rows where most cells are in line", () => {
+    // Halves that are off each other's sites and rows, like in SRAMs.
+    const half = (count: number, x: number, y: number) =>
+      Array.from({ length: count }, (_, i) => cell(x + i * 162, y));
+    const countsOf = (...halves: number[][][]) => {
+      const { layout } = readDesign(design(halves.flat()), tech);
+      return [layout.cellCount, layout.flatCellCount, layout.skipped.cells];
+    };
+    expect(countsOf(half(2, 0, 0), half(3, 20, 621))).toEqual([3, 2, 0]);
+    expect(countsOf(half(3, 0, 0), half(2, 20, 621))).toEqual([3, 2, 0]);
+    // No cell is on the most common sites and the most common rows at once.
+    const mixed = [half(2, 0, 0), half(2, 0, 621), half(3, 20, 351)];
+    expect(countsOf(...mixed)).toEqual([3, 4, 0]);
+    expect(countsOf(half(2, 20, 0), half(2, 0, 621))).toEqual([2, 2, 0]);
   });
 
   test("reads files without standard cells, or with nothing else", () => {

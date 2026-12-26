@@ -17,7 +17,10 @@ const MAX_CELL = 2 ** (SITE_SHIFT - CELL_SHIFT) - 1;
  */
 export interface Layout {
   library: CellLibrary;
+  /** The standard cells in rows. */
   cellCount: number;
+  /** How many more there are that don't fit the rows. Their shapes are with those outside of cells. */
+  flatCellCount: number;
   boxCount: number;
   rowCount: number;
   /** Where the corner of the first site is in the file, in grid units. Everything counts from there. */
@@ -89,6 +92,7 @@ export class LayoutBuilder {
     ...{ cells: 0, shapes: new Map(), other: 0, missing: new Map(), tops: 0 },
   };
   hiddenCount = 0;
+  flatCellCount = 0;
   private readonly cells = new NumberList();
   /** The cell types that occur, by their index. */
   private readonly used: CellInfo[] = [];
@@ -220,6 +224,7 @@ export class LayoutBuilder {
     return {
       ...{ library, origin: this.origin, names: null },
       cellCount: this.cells.length / 2,
+      flatCellCount: this.flatCellCount,
       boxCount: this.boxCount,
       rowCount: this.rowCount,
       min: [low.x, low.y, Math.min(bottom, ...above.map((layer) => layer.bottom))],

@@ -284,8 +284,8 @@ function Memory({ title, total, parts, children }: MemoryProps) {
 
 /** What is in the file. */
 function Contents({ view: { layout, content, pdk } }: { view: View }) {
-  const { cellCount, rowCount, boxCount, looseCount, hiddenCount, library, macros, min, max } =
-    layout;
+  const { cellCount, flatCellCount, rowCount, boxCount, looseCount, hiddenCount } = layout;
+  const { library, macros, min, max } = layout;
   const [width, height] = [0, 1].map((axis) => formatLength(max[axis] - min[axis]));
   const missing = missingIn(layout);
   const copyCount = macros.reduce((sum, { copies }) => sum + copies.length / COPY_NUMBERS, 0);
@@ -298,13 +298,21 @@ function Contents({ view: { layout, content, pdk } }: { view: View }) {
         <Fact name="Size">
           {width} × {height}
         </Fact>
-        {cellCount > 0 && (
+        {cellCount + flatCellCount > 0 && (
           <>
-            <Fact name="Standard cells">{formatCount(cellCount)}</Fact>
+            <Fact name="Standard cells">{formatCount(cellCount + flatCellCount)}</Fact>
             <Fact name="Rows">{formatCount(rowCount)}</Fact>
             <Fact name="Cells in the library">{formatCount(library.cells.size)}</Fact>
             <Fact name="Boxes in cells">{formatCount(boxCount)}</Fact>
           </>
+        )}
+        {flatCellCount > 0 && (
+          <Fact
+            name="Cells off the rows"
+            hint="They don’t line up with the others, so their shapes count as outside cells"
+          >
+            {formatCount(flatCellCount)}
+          </Fact>
         )}
         {looseCount > 0 && <Fact name="Shapes outside cells">{formatCount(looseCount)}</Fact>}
         {macros.length > 0 && (
