@@ -14,6 +14,7 @@ import { spaceIn } from "./flat-cells";
 import { findLargeNets, type NetMarks } from "./large-nets";
 import type { Layout } from "./layout";
 import { lazy } from "./lazy";
+import type { OnShare } from "./load-progress";
 import { unpackOrientation } from "./macros";
 import { finish, NetFinder, type FoundNet, type NetEnd } from "./net-finder";
 import { overlaps, PlacedShapes, type Owner, type PlacedCellId } from "./placed-shapes";
@@ -143,8 +144,8 @@ export class ShapeFinder {
    * Finds nets that are too large to be followed on a click, and writes their numbers into the shapes.
    * It can stop after every step, and go on later. Returns `CellLibrary.rectData` with marks on rails.
    */
-  *findLargeNets(): Generator<void, Uint32Array<ArrayBuffer>> {
-    this.nets.large = yield* findLargeNets(this.shapes, this.inCells, this.names);
+  *findLargeNets(onFound?: OnShare): Generator<void, Uint32Array<ArrayBuffer>> {
+    this.nets.large = yield* findLargeNets(this.shapes, this.inCells, this.names, onFound);
     this.forgetNets();
     return this.inCells.markRails();
   }

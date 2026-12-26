@@ -1,6 +1,7 @@
 import { HIGH_RAIL, NO_RAIL, type CellNets } from "./cell-nets";
 import type { Box } from "./drawings";
 import { boxOf, Islands, type Island, type OuterBox, type Pattern } from "./islands";
+import type { OnShare } from "./load-progress";
 import { MOST_NETS, NET_SHIFT } from "./loose-layers";
 import { overlaps, type Owner, type PlacedShapes } from "./placed-shapes";
 import type { NameFinder } from "./shape-names";
@@ -19,7 +20,8 @@ const WINDOW = 2 ** 16;
 const MOST_ISLANDS = 2 ** 26;
 /** How many cells to look at in one step. */
 const CELLS_PER_STEP = 100;
-
+/** About how much of the search is done once the rails are, from 0 to 1. */
+const RAILS_END = 0.95;
 /** Numbers per copy in `meanings`. */
 const PER_COPY = MOST_NETS + 1;
 /** Numbers per rail in a list of rails. */
@@ -188,9 +190,10 @@ export function* findLargeNets(
   shapes: PlacedShapes,
   cells: CellNets,
   names: NameFinder | null,
+  onFound: OnShare = () => {},
 ): Generator<void, LargeNets> {
   const graph = new NetGraph(shapes, cells);
-  yield* graph.addRails();
+  yield* graph.addRails((share) => onFound(share * RAILS_END));
   for (const point of names?.powerPoints() ?? []) {
     if (point) yield* graph.addPoint(point.layer, point.x, point.y);
     else yield;
@@ -230,7 +233,7 @@ class NetGraph {
   }
 
   /** Finds the rails of all rows, and what touches them. */
-  *addRails(): Generator<void> {
+  *addRails(onAdded: OnShare): Generator<void> {
     const { rows } = this.shapes.stored;
     let below: number[] = [];
     for (let row = 0; row + 1 < rows.length; row++) {
@@ -241,6 +244,7 @@ class NetGraph {
       for (let cell = rows[row]; cell < rows[row + 1]; cell += CELLS_PER_STEP) {
         const end = Math.min(cell + CELLS_PER_STEP, rows[row + 1]);
         yield* this.joinTouching(this.boxesOfRails(row, cell, end, sides));
+        onAdded(end / rows[rows.length - 1]);
         yield;
       }
     }

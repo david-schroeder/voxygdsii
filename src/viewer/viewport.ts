@@ -17,7 +17,7 @@ import {
   type PartialDesign,
 } from "./load-design";
 import { loadCellLibrary } from "./load-library";
-import type { LoadProgress } from "./load-progress";
+import { REPORT_PAUSE, type LoadProgress } from "./load-progress";
 import {
   DEFAULT_NET_SETTINGS,
   MOST_ADDED,
@@ -196,6 +196,9 @@ export class Viewport {
   /** The URL or file of the design that is loading, if any. */
   private loadingSource: string | File | null = null;
   private progress: LoadProgress | null = null;
+  /** How much of the search for large nets is done, from 0 to 1. Null if there is none. */
+  private searched: number | null = null;
+  private searchedTime = 0;
   private readonly progressListeners = new Set<() => void>();
   /** The request that is shown. */
   private shownRequest = 0;
@@ -341,7 +344,10 @@ export class Viewport {
   /** How far the design is that is loading, or null if that isn't known. The same object until it changes. */
   readonly getProgress = (): LoadProgress | null => this.progress;
 
-  /** Calls `listener` when that changes. Returns a function that ends this. */
+  /** How much of the search for large nets is done, from 0 to 1. Null while there is none. */
+  readonly getSearched = (): number | null => this.searched;
+
+  /** Calls `listener` when any of that changes. Returns a function that ends this. */
   readonly onProgress = (listener: () => void): (() => void) => {
     this.progressListeners.add(listener);
     return () => this.progressListeners.delete(listener);
@@ -351,6 +357,15 @@ export class Viewport {
     const { loadingSource, progress } = this;
     this.progress = loadingSource === null ? null : this.loader.progressOf(loadingSource);
     if (this.progress !== progress) this.progressListeners.forEach((listener) => listener());
+  }
+
+  private updateSearched(share: number | null): void {
+    const now = performance.now();
+    if (share === this.searched) return;
+    if (share !== null && now - this.searchedTime < REPORT_PAUSE) return;
+    this.searched = share;
+    this.searchedTime = now;
+    this.progressListeners.forEach((listener) => listener());
   }
 
   /** What is selected, with the latest one last. The same list until something else is. */
@@ -605,6 +620,7 @@ export class Viewport {
       this.select([]);
       this.highlight();
       this.finder = null;
+      this.updateSearched(null);
       if (this.handling.barred.length > 0) this.handle({ barred: [] });
     }
     const hiddenBefore = this.hiddenOf(pdk);
@@ -797,6 +813,8 @@ export class Viewport {
   /** Finds out what nets there are and what they are called. `named` ends once all names are there. */
   private async findNets(finder: ShapeFinder, named: Promise<void>): Promise<void> {
     const isOutdated = () => this.stopped || this.finder !== finder;
+    // Waiting for the names is a part of it.
+    this.updateSearched(0);
     try {
       await named;
     } catch (error) {
@@ -818,8 +836,10 @@ export class Viewport {
    * Until it is done, these nets can't be highlighted.
    */
   private async findLargeNets(finder: ShapeFinder): Promise<void> {
-    const found = await this.run(finder.findLargeNets(), () => this.finder !== finder);
+    const search = finder.findLargeNets((share) => this.updateSearched(share));
+    const found = await this.run(search, () => this.finder !== finder);
     if (!found) return;
+    this.updateSearched(null);
     this.raytracer.takeNets(found.value);
     this.updateFound(finder, "nets");
   }

@@ -10,6 +10,7 @@ import { extentOfAll, turnBox, type Drawing } from "./drawings";
 import { FLAT_NUMBERS, listFlatCells } from "./flat-cells";
 import { chooseRows, shiftsOf, splitRows } from "./rows";
 import { LayoutBuilder, type Layout } from "./layout";
+import type { OnShare } from "./load-progress";
 import {
   describeLayer,
   joinStats,
@@ -130,10 +131,14 @@ export function readDesign(
   return { layout, batches, inMacros: inMacros.map(({ batches }) => batches) };
 }
 
+/** About how much of the time has passed after each step of `sortDesign`, from 0 to 1. */
+const SORT_ENDS = { library: 0.15, rows: 0.25, macros: 0.35, cells: 0.95 };
+
 /** The first part of `readDesign`. Packing the layers takes the most time. */
-export function sortDesign(gds: GdsFile, tech: Tech): SortedDesign {
+export function sortDesign(gds: GdsFile, tech: Tech, onSorted: OnShare = () => {}): SortedDesign {
   const names = [...gds.cells.keys()].filter((name) => isStandardCell(gds, tech, name));
   const library = packCells(gds, tech, names);
+  onSorted(SORT_ENDS.library);
   const isClosed = (name: string) => library.cells.has(name);
   const [top, ...otherTops] = topCells(gds);
   if (top === undefined) throw new Error("The file has no cells");
@@ -161,6 +166,8 @@ export function sortDesign(gds: GdsFile, tech: Tech): SortedDesign {
   }
 
   const macros: OpenMacro[] = [];
+  const { rows: before, macros: end } = SORT_ENDS;
+  onSorted(before);
   for (const { name, ...opened } of blocks.slice(0, -1)) {
     const block = { ...opened, copies: listCopies(opened.macros, macros) };
     takeChanged(block, macros, finder);
@@ -168,13 +175,15 @@ export function sortDesign(gds: GdsFile, tech: Tech): SortedDesign {
     const macro = { ...block, name, cell, ...sortMacro(gds, library, drawnAs, block, macros) };
     macros.push(macro);
     finder.add(macro);
+    onSorted(before + ((end - before) * macros.length) / chosen.length);
   }
-
   const last = blocks.at(-1)!;
   const design: OpenBlock = { ...last, copies: listCopies(last.macros, macros) };
   const builder = new LayoutBuilder(library);
   const standardCells = standardCellsIn(design, macros);
-  const origin = addStandardCells(builder, library, standardCells);
+  const origin = addStandardCells(builder, library, standardCells, undefined, (share) =>
+    onSorted(end + (SORT_ENDS.cells - end) * share),
+  );
   takeChanged(design, macros, finder);
   const placed = design.copies.placesOf(macros);
   const used = macros
@@ -405,6 +414,7 @@ function addStandardCells(
   { tech, nmPerUnit, cells }: CellLibrary,
   placed: PlacedCell[],
   low?: Point,
+  onAdded: OnShare = () => {},
 ): Point {
   const { skipped } = builder;
   const inLine: PlacedStandardCell[] = [];
@@ -430,9 +440,13 @@ function addStandardCells(
     return inLine.length > 0 ? Math.min(first, before) : before;
   };
   const origin = { x: start("x"), y: start("y") };
-  builder.reserve(placed.reduce((sum, { count }) => sum + count, 0));
-  for (const { info, flipX, flipY, corner, places } of inLine) {
+  const total = placed.reduce((sum, { count }) => sum + count, 0);
+  builder.reserve(total);
+  let added = 0;
+  for (const { info, flipX, flipY, corner, count, places } of inLine) {
     builder.addCells(info, places, [corner[0] - origin.x, corner[1] - origin.y], flipX, flipY);
+    added += count;
+    onAdded(added / total);
   }
   return origin;
 }

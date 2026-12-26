@@ -45,7 +45,8 @@ To launch the app and look at it, use the `run-viewer` skill.
   - `stored-layout.ts` keeps what has been sorted in the page's memory. While a design is loading, its
     `snapshot` has the layers that are done.
   - `previews.ts` decides how often to show such a snapshot.
-  - `load-progress.ts` tells how far loading is, for the bar in `load-status.tsx`.
+  - `load-progress.ts` tells how far loading is, for the bar in `load-status.tsx`. That also has one for
+    the search for large nets.
   - `tile-cache.ts` copies tiles to the GPU and drops them again. `tiles-in-view.ts` finds out which
     ones the camera needs.
   - `coverage.ts` draws maps of how much of each layer is covered, for distant views.

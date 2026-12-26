@@ -9,7 +9,7 @@ test("progress goes on from step to step, and never back", () => {
   const reports: LoadProgress[] = [];
   const reporter = new ProgressReporter((progress) => reports.push(progress));
   const update = (...args: Parameters<ProgressReporter["update"]>) => {
-    vi.advanceTimersByTime(200);
+    vi.advanceTimersByTime(300);
     reporter.update(...args);
   };
   update("read", 0);
@@ -20,6 +20,7 @@ test("progress goes on from step to step, and never back", () => {
   update("pack", 0.5);
   update("pack", 0.4);
   update("pack", 1);
+  update("show", 1);
   const shares = reports.map(({ share }) => share);
   expect(shares).toEqual(shares.toSorted((a, b) => a - b));
   expect(shares[0]).toBe(0);
@@ -34,8 +35,8 @@ test("a step isn't reported more often than anybody can see, but the next one is
     reporter.update("read", i / 100);
     vi.advanceTimersByTime(10);
   }
-  expect(reports.length).toBe(10);
+  expect(reports.length).toBe(4);
   reporter.update("sort", 0);
   reporter.update("pack", 0);
-  expect(reports.slice(10).map(({ step }) => step)).toEqual(["sort", "pack"]);
+  expect(reports.slice(4).map(({ step }) => step)).toEqual(["sort", "pack"]);
 });

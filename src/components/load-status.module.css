@@ -39,7 +39,7 @@
 
 .loading progress::-webkit-progress-value {
   background: var(--accent);
-  transition: width 0.2s linear;
+  transition: width 0.25s linear;
 }
 
 .loading progress::-moz-progress-bar {

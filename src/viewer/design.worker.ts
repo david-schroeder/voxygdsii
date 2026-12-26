@@ -92,7 +92,9 @@ async function read(source: string | File, techs: Tech[]) {
     const names = techs.map(({ name }) => name).join(" or ");
     throw new Error(`It has nothing on the layers of ${names}`);
   }
-  const { jobs, macros, start, describe, finish, names } = sortDesign(gds, tech);
+  const { jobs, macros, start, describe, finish, names } = sortDesign(gds, tech, (share) =>
+    reporter.update("sort", share),
+  );
   // The jobs have what is needed from here on.
   gds.cells.clear();
   // Null stands for the design itself.
@@ -135,6 +137,7 @@ async function read(source: string | File, techs: Tech[]) {
     inMacros.length,
     (share) => reporter.update("pack", share),
   );
+  reporter.update("show", 0);
   const layout = finish(packedIn(null), byMacro());
   return { layout, collectNames: names };
 }
