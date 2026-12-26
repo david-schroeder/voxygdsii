@@ -68,9 +68,10 @@ To launch the app and look at it, use the `run-viewer` skill.
   - `pins.ts` finds the labels on the pins of standard cells. `named-layers.ts` tells which layers labels
     belong to.
   - `large-nets.ts` finds nets like those of power once, after a layout is shown, and numbers their
-    shapes. `islands.ts` finds which shapes are connected within the design or a macro, `block-nets.ts`
-    adds the rails of the cells there, and `cell-nets.ts` finds what is connected within
-    a standard cell. `net-maps.ts` draws maps of such a net when it is selected.
+    shapes. `tile-nets.ts` finds what is connected within one tile, in several `tile.worker.ts` that
+    `connect-tiles.ts` starts. `block-nets.ts` joins the tiles of the design or a macro, and `islands.ts`
+    remembers which shapes belong together there. `cell-nets.ts` finds what is connected within a standard
+    cell, and `runs.ts` what touches runs. `net-maps.ts` draws maps of such a net when it is selected.
   - `highlight.ts` draws the selected shapes over the image, and `outline.ts` finds their edges.
     `highlight.wgsl.ts` has the shaders.
   - `net-pass.ts` draws the selected nets and cells into what the rays have hit. `net-pass.wgsl.ts`
@@ -308,11 +309,16 @@ To launch the app and look at it, use the `run-viewer` skill.
 - **Small nets are searched when the mouse gets to them**, and only the latest one is kept. Two layers
   touch if one starts where the other ends in height. The search ends at transistors, because only metal
   and polysilicon conduct. What is connected inside a standard cell is found once per kind of cell.
-- **Power isn't followed like that.** It goes nearly everywhere. `findLargeNets` starts at the rails of
-  standard cells, and at names like VDD. It runs in short steps on the page's thread, because a worker
-  would need a copy of all shapes. Until it is done, a net is power if it gets to a rail, so the lowest
-  layers come first in `NetFinder`. To check either search, compare it with the names in a design from
-  OpenROAD.
+- **Power isn't followed like that.** It goes nearly everywhere. `NetSearch` first finds what is connected
+  within each tile, for all shapes, and then joins the tiles along their edges. After that, it only looks at
+  what is connected to rails of standard cells, or to names like VDD. Until it is done, a net is power if it
+  gets to a rail, so the lowest layers come first in `NetFinder`. To check either search, compare it with the
+  names in a design from OpenROAD.
+- **Workers find what is connected in a tile.** They get a copy of its lists and return a number per shape,
+  what is at the edges, and the rails. Following nets across a whole layout instead took minutes with 600
+  million cells. What belongs to a tile is everything that starts in it, so a cell in one tile can have its
+  upper rail in the next one. After changing this, compare the net of every shape and rail with the version
+  before: unit tests with few tiles missed that.
 - **Macros are only searched once for large nets.** Their shapes have the same number in all copies, but
   it can stand for another net in each. `NetMarks.masks` has a bit per number for each copy, and rays get
   it with the copy. All places share the shapes of a cell, so a shape there only tells which rail it is on.

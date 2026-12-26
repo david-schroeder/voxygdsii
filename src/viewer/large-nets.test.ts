@@ -186,7 +186,8 @@ test("numbers the same nets as comparing all shapes, also in turned blocks and i
 
 test("follows rails through rows of cells", () => {
   const [WIDTH, HEIGHT] = [648, 1080];
-  const [COLUMNS, ROWS] = [100, 60];
+  // They reach into the next row of tiles, which starts in the middle of a row.
+  const [COLUMNS, ROWS] = [100, 260];
   const cells = Array.from({ length: ROWS * COLUMNS }, (_, i) => {
     const [column, row] = [i % COLUMNS, Math.floor(i / COLUMNS)];
     // There is a gap in the middle, but only the lower edge of the first row goes on after it.
@@ -224,7 +225,7 @@ test("follows rails through rows of cells", () => {
   expect(names.toSorted()).toEqual(["VDD", "VSS"]);
   const [vss, vdd] = [names.indexOf("VSS") + 1, names.indexOf("VDD") + 1];
   const M1 = layerOf("M1");
-  for (const row of [0, 1, 7, 58]) {
+  for (const row of [0, 1, 7, 242, 243, 244, 258]) {
     for (const column of [3, 49]) {
       const [x, y] = [column * WIDTH + 200, row * HEIGHT];
       expect(numbersAt(M1, x, y)).toEqual([row % 2 ? vdd : vss]);
@@ -250,19 +251,12 @@ test("follows rails through rows of cells", () => {
       return [list[i * 2], end % 2 ** RAIL_SHIFT, Math.floor(end / 2 ** RAIL_SHIFT)];
     });
   };
-  // Both edges of rows 0 and 1. There is a gap in the middle of a row, and nothing for the second net
-  // behind it.
+  // Both edges of rows 0 and 1. There is nothing for the second net behind the gap in the middle of a row.
   expect([0, 1, 2, 3].map(railsAt)).toEqual([
-    [
-      [0, 50, low],
-      [50, 100, low],
-    ],
+    [[0, 100, low]],
     [[0, 50, high]],
     [[100, 150, high]],
-    [
-      [100, 150, low],
-      [150, 200, low],
-    ],
+    [[100, 200, low]],
   ]);
 
   // One bit tells which shapes in the cell belong to its lower rail, and another for the upper one.

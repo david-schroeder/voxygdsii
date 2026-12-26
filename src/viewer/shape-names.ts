@@ -50,6 +50,7 @@ const MOST_COPIES = 1000;
 const FEW_SHAPES = 5000;
 /** Nets with such names can be power, also without any standard cells. */
 const POWER_NAME = /^(v(dd|ss|cc|ee|pwr|gnd|pb|nb)|gnd|pwr)/i;
+const POWER_LETTERS = Array.from("vVgGpP", (letter) => letter.charCodeAt(0));
 /** How many numbers of names to look at in one step. That takes about 0.5 ms. */
 const NUMBERS_PER_STEP = 3 * 1000;
 /** How many of their places to look at for each name in a cell. */
@@ -226,6 +227,7 @@ export class NameFinder {
       for (let i = 0; i < shapes.length; i += 3) {
         if (i % NUMBERS_PER_STEP === 0) yield null;
         const name = shapes[i + 2];
+        if (!canBePower(texts, name)) continue;
         if (!isPower.has(name)) isPower.set(name, POWER_NAME.test(textAt(texts, name)));
         const count = counts.get(name) ?? 0;
         if (!isPower.get(name) || count === most) continue;
@@ -273,6 +275,11 @@ export class NameFinder {
     const outer = this.pathAt(cell, { ...orientation, x: copies[at], y: copies[at + 1] });
     return [...(outer ?? []), name];
   }
+}
+
+/** Only looks at the first letter of a name, because making a text of each takes a while. */
+function canBePower({ bytes, starts }: Texts, name: number): boolean {
+  return POWER_LETTERS.includes(bytes[starts[name]]);
 }
 
 /** Finds instances by where they are. It takes 8 to 12 bytes for each. */

@@ -5,6 +5,7 @@ import { PDKS, type Design, type Pdk } from "@/pdk";
 
 import type { CellLibrary } from "./cell-library";
 import { Clicks } from "./clicks";
+import { connectTiles } from "./connect-tiles";
 import type { Direction, Step } from "./connections";
 import { FrameHistory, type FrameTime } from "./frame-history";
 import { acquireGpu, type Gpu } from "./gpu";
@@ -17,6 +18,7 @@ import {
   type PartialDesign,
 } from "./load-design";
 import { loadCellLibrary } from "./load-library";
+import type { NetSearch } from "./large-nets";
 import { REPORT_PAUSE, type LoadProgress } from "./load-progress";
 import {
   DEFAULT_NET_SETTINGS,
@@ -53,6 +55,8 @@ const REFINED_SAMPLES = 32;
 const PREVIEW_SAMPLES = 4;
 /** The search for large nets takes so long at once, in ms: while frames are drawn, and between them. */
 const SEARCH_TIME = { drawing: 4, resting: 12 };
+/** With fewer shapes and cells to connect, starting workers takes longer than it saves. */
+const LARGE_SEARCH = 300_000;
 /**
  * How long to wait before highlighting all of a large net, in ms. It keeps the GPU busy for a moment, so
  * the mouse shouldn't just be passing over.
@@ -813,35 +817,51 @@ export class Viewport {
   /** Finds out what nets there are and what they are called. `named` ends once all names are there. */
   private async findNets(finder: ShapeFinder, named: Promise<void>): Promise<void> {
     const isOutdated = () => this.stopped || this.finder !== finder;
-    // Waiting for the names is a part of it.
     this.updateSearched(0);
-    try {
-      await named;
-    } catch (error) {
-      if (!isOutdated()) console.error("The names of nets and instances are missing.", error);
-    }
-    if (isOutdated()) return;
-    const { names } = finder.layout;
-    if (names) {
+    const search = finder.searchNets();
+    const onFound = (share: number) => {
+      if (!isOutdated()) this.updateSearched(share);
+    };
+    // This doesn't need any names.
+    const connected = this.connectNets(search, onFound, isOutdated);
+    const readNames = async () => {
+      try {
+        await named;
+      } catch (error) {
+        if (!isOutdated()) console.error("The names of nets and instances are missing.", error);
+      }
+      if (isOutdated()) return;
+      const { names } = finder.layout;
+      if (!names) return;
       this.nameBytes = nameBuffers(names).reduce((sum, { byteLength }) => sum + byteLength, 0);
       this.updateStats();
       finder.takeNames();
       this.updateFound(finder, "names");
+    };
+    try {
+      await Promise.all([connected, readNames()]);
+    } catch (error) {
+      // Everything else works without them.
+      if (!isOutdated()) this.updateSearched(null);
+      console.error("Large nets like supplies can't be highlighted.", error);
+      return;
     }
-    await this.findLargeNets(finder);
-  }
-
-  /**
-   * Finds large nets step by step, so that the page stays responsive. It starts when there is an image.
-   * Until it is done, these nets can't be highlighted.
-   */
-  private async findLargeNets(finder: ShapeFinder): Promise<void> {
-    const search = finder.findLargeNets((share) => this.updateSearched(share));
-    const found = await this.run(search, () => this.finder !== finder);
+    // Until this is done, large nets can't be highlighted.
+    const found = await this.run(finder.finishNets(search, onFound), isOutdated);
     if (!found) return;
     this.updateSearched(null);
     this.raytracer.takeNets(found.value);
     this.updateFound(finder, "nets");
+  }
+
+  /** Finds what is connected in each tile, in workers if that takes long. */
+  private async connectNets(
+    search: NetSearch,
+    onFound: (share: number) => void,
+    isOutdated: () => boolean,
+  ): Promise<void> {
+    if (search.cost > LARGE_SEARCH) await connectTiles(search, onFound, isOutdated);
+    else await this.run(search.connect(onFound), isOutdated);
   }
 
   /** Does something step by step while there are images. Returns null if nobody needs it anymore. */
@@ -851,10 +871,9 @@ export class Viewport {
   ): Promise<{ value: T } | null> {
     for (;;) {
       const isDrawing = this.frame !== 0;
-      await new Promise((resolve) => {
-        if (isDrawing) requestAnimationFrame(resolve);
-        else setTimeout(resolve);
-      });
+      if (isDrawing) await new Promise((resolve) => requestAnimationFrame(resolve));
+      else if (this.raytracer.hasImage) await nextTask();
+      else await new Promise((resolve) => setTimeout(resolve));
       if (this.stopped || isOutdated()) return null;
       if (!this.raytracer.hasImage) continue;
       const end = performance.now() + (isDrawing ? SEARCH_TIME.drawing : SEARCH_TIME.resting);
@@ -1252,4 +1271,16 @@ function extentOf(shapes: readonly FoundShape[], finder: ShapeFinder): [min: Poi
     }
   }
   return [low, high];
+}
+
+/** Goes on after what the page has to do first, like handling input. Timers would wait for 4 ms more. */
+function nextTask(): Promise<void> {
+  return new Promise((resolve) => {
+    const { port1, port2 } = new MessageChannel();
+    port1.onmessage = () => {
+      port1.close();
+      resolve();
+    };
+    port2.postMessage(null);
+  });
 }

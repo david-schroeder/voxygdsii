@@ -1,21 +1,19 @@
 import type { Box } from "./drawings";
 import {
-  centerOf,
   firstPeriodOf,
   MOST_NETS,
   NET_SHIFT,
   TILE_BITS,
   TILE_SIZE,
   WIRE_END,
+  WIRE_START,
   type LayerGrid,
-  type Repeat,
   type TileArea,
 } from "./loose-layers";
 import { tilesAt } from "./macros";
+import type { Pattern } from "./runs";
 import type { StoredTile, StoredTiles } from "./stored-layout";
 
-/** The highest bit of a wire's start has another meaning. */
-const WIRE_START = 0x7fffffff;
 const RUN = 2 ** 31;
 /** Shapes of more boxes than this aren't put together. */
 const MOST_BOXES = 2000;
@@ -39,13 +37,22 @@ export type VisitStored = (
   isRun: boolean,
 ) => void;
 
+/** The column and row of a tile. Those at the corner of the design or macro are 0. */
+export type TilePlace = [column: number, row: number];
+
+/** What a layer has in one tile. */
+export interface LayerInTile {
+  grid: LayerGrid;
+  lists: StoredTile;
+}
+
 /** Finds the shapes of a design or macro in the page's memory by where they are. */
 export class TiledShapes {
   /** By their index into `Tech.layers`. */
   private readonly layers: Map<number, { grid: LayerGrid; tiles: StoredTiles }>;
 
   constructor(
-    private readonly area: TileArea,
+    readonly area: TileArea,
     layers: { grid: LayerGrid; tiles: StoredTiles }[],
   ) {
     this.layers = new Map(layers.map((own) => [own.grid.layer, own]));
@@ -87,16 +94,46 @@ export class TiledShapes {
     }
   }
 
+  /** What a layer has in the tile in a column and row. Null if there is nothing. */
+  inTile(layer: number, [column, row]: TilePlace): LayerInTile | null {
+    const own = this.layers.get(layer);
+    const { x, y, columns, rows } = this.area;
+    const [left, below] = [column - x, row - y];
+    if (!own || left < 0 || left >= columns || below < 0 || below >= rows) return null;
+    const lists = own.tiles.get(below * columns + left);
+    return lists ? { grid: own.grid, lists } : null;
+  }
+
+  /** The tiles of a layer that a box overlaps, without those that have nothing. */
+  tilesOf(layer: number, box: Box): TilePlace[] {
+    const { x, y, columns } = this.area;
+    const tiles = this.layers.get(layer)?.tiles;
+    if (!tiles) return [];
+    return tilesAt(box, this.area)
+      .filter((tile) => tiles.has(tile))
+      .map((tile) => [x + (tile % columns), y + Math.floor(tile / columns)]);
+  }
+
+  /** How many wires, runs and pieces of boxes some layers have. */
+  countStored(layers: number[]): number {
+    return layers
+      .flatMap((layer) => [...(this.layers.get(layer)?.tiles.values() ?? [])])
+      .reduce(
+        (sum, { wires, boxes }) =>
+          sum + ((wires?.wires.length ?? 0) + (boxes?.pieces.length ?? 0)) / 2,
+        0,
+      );
+  }
+
   /** Whether there are any shapes on a layer. */
   has(layer: number): boolean {
     return (this.layers.get(layer)?.tiles.size ?? 0) > 0;
   }
 
   /** What the runs of a layer repeat, and the axis that they run along. Null if it has none. */
-  runsOn(layer: number): (Repeat & { along: 0 | 1 }) | null {
-    const tracks = this.layers.get(layer)?.grid.tracks;
-    if (!tracks?.repeat) return null;
-    return { ...tracks.repeat, along: tracks.tracks.direction === "horizontal" ? 0 : 1 };
+  runsOn(layer: number): Pattern | null {
+    const own = this.layers.get(layer);
+    return own ? runsIn(own.grid) : null;
   }
 
   /**
@@ -150,6 +187,12 @@ export class TiledShapes {
   }
 }
 
+/** What the runs in a grid repeat, and the axis that they run along. Null if there are none. */
+export function runsIn({ tracks }: LayerGrid): Pattern | null {
+  if (!tracks?.repeat) return null;
+  return { ...tracks.repeat, along: tracks.tracks.direction === "horizontal" ? 0 : 1 };
+}
+
 /**
  * Collects all boxes that are connected to the first one, or only that one if there are too many.
  * `find` visits those that overlap a box.
@@ -180,57 +223,67 @@ export function contains(outer: Box, inner: Box): boolean {
   );
 }
 
-function findWires(
+/** Visits the wires in a tile that overlap a box. */
+export function findWires(
   { tracks: inTiles, binBits }: LayerGrid,
   { marks, starts, wires, origin }: NonNullable<StoredTile["wires"]>,
-  tile: [column: number, row: number],
+  tile: TilePlace,
   box: Box,
   visit: VisitStored,
 ): void {
+  // The search for nets calls this for each of many millions of shapes, so it makes no lists or functions.
   const { tracks, perTile } = inTiles!;
-  const { direction, width, period, offsets } = tracks;
-  const isUpright = direction === "vertical";
-  const [along, across] = isUpright ? [1, 0] : [0, 1];
-  const [from, to] = [box[along], box[along + 2]];
+  const { width, period, offsets } = tracks;
+  const isUpright = tracks.direction === "vertical";
+  const along = isUpright ? 1 : 0;
+  const across = 1 - along;
+  const from = box[along];
+  const to = box[along + 2];
+  const low = box[across];
+  const high = box[across + 2];
   const corner = tile[along] * TILE_SIZE;
   const edge = tile[across] * TILE_SIZE;
-  const first = firstPeriodOf({ tracks, origin }, tile[across]) * offsets.length;
-  const periodAt = (position: number) => Math.floor((position - origin) / period);
-  const lowest = periodAt(box[across] - width / 2) * offsets.length - first;
-  const highest = (periodAt(box[across + 2] + width / 2) + 1) * offsets.length - first;
+  const count = offsets.length;
+  const firstPeriod = firstPeriodOf({ tracks, origin }, tile[across]);
+  const lowest = Math.floor((low - width / 2 - origin) / period) - firstPeriod;
+  const highest = Math.floor((high + width / 2 - origin) / period) + 1 - firstPeriod;
   // The maps tell where there is nothing on many tracks at once.
-  const lastBin = 2 ** (TILE_BITS - binBits) - 1;
-  const binAt = (position: number) => Math.min(Math.max(position, 0) >> binBits, lastBin);
-  const [firstBin, endBin] = [binAt(from - corner), binAt(to - 1 - corner)];
+  const binCount = 2 ** (TILE_BITS - binBits);
+  const firstBin = clampBin((from - corner) >> binBits, binCount);
+  const endBin = clampBin((to - 1 - corner) >> binBits, binCount);
   const isShort = marks.length > 0 && endBin - firstBin < MOST_BINS;
-  const isMarked = (bin: number) => {
-    for (let other = firstBin; other <= endBin; other++) {
-      const [column, row] = isUpright ? [bin, other] : [other, bin];
-      if ((marks[((row * (lastBin + 1)) >> 5) + (column >> 5)] >>> (column & 31)) & 1) return true;
-    }
-    return false;
-  };
-  let [knownBin, isKnown] = [-1, true];
-  const end = Math.min(highest, perTile);
-  for (let track = Math.max(lowest, 0); track < end; track++) {
-    const [next, last] = [starts[track] - starts[0], starts[track + 1] - starts[0]];
-    if (next === last) continue;
-    const low = origin + centerOf(tracks, first + track) - width / 2;
-    if (low >= box[across + 2] || low + width <= box[across]) continue;
+  let knownBin = -1;
+  let isKnown = true;
+  const end = Math.min(highest * count, perTile);
+  for (let track = Math.max(lowest * count, 0); track < end; track++) {
+    const last = starts[track + 1] - starts[0];
+    let i = starts[track] - starts[0];
+    if (i === last) continue;
+    const repeat = Math.floor(track / count);
+    const bottom =
+      origin + (firstPeriod + repeat) * period + offsets[track - repeat * count] - width / 2;
+    if (bottom >= high || bottom + width <= low) continue;
     if (isShort) {
       // Tracks can reach into two bins, but both are marked then.
-      const bin = binAt(low - edge);
-      if (bin !== knownBin) [knownBin, isKnown] = [bin, isMarked(bin)];
+      const bin = clampBin((bottom - edge) >> binBits, binCount);
+      if (bin !== knownBin) {
+        knownBin = bin;
+        isKnown = false;
+        for (let other = firstBin; other <= endBin && !isKnown; other++) {
+          const [column, row] = isUpright ? [bin, other] : [other, bin];
+          isKnown = ((marks[(row * binCount + column) >> 5] >>> (column & 31)) & 1) === 1;
+        }
+      }
       if (!isKnown) continue;
     }
     // Find the first wire that ends behind the start of the box.
-    let [i, count] = [next, last - next];
-    while (count > 0) {
-      const half = count >> 1;
+    let rest = last - i;
+    while (rest > 0) {
+      const half = rest >> 1;
       if (corner + (wires[(i + half) * 2 + 1] & WIRE_END) <= from) {
         i += half + 1;
-        count -= half + 1;
-      } else count = half;
+        rest -= half + 1;
+      } else rest = half;
     }
     for (; i < last; i++) {
       const start = corner + (wires[i * 2] & WIRE_START);
@@ -238,24 +291,31 @@ function findWires(
       const at = i * 2 + 1;
       const stop = corner + (wires[at] & WIRE_END);
       const isRun = wires[at] >= RUN;
-      if (isUpright) visit(low, start, low + width, stop, wires, at, isRun);
-      else visit(start, low, stop, low + width, wires, at, isRun);
+      if (isUpright) visit(bottom, start, bottom + width, stop, wires, at, isRun);
+      else visit(start, bottom, stop, bottom + width, wires, at, isRun);
     }
   }
 }
 
-function findPieces(
+/** The closest bin that is in the tile. */
+function clampBin(bin: number, count: number): number {
+  return bin < 0 ? 0 : bin >= count ? count - 1 : bin;
+}
+
+/** Visits the pieces of boxes in a tile that overlap a box. */
+export function findPieces(
   binBits: number,
   { starts, pieces }: NonNullable<StoredTile["boxes"]>,
-  [tileX, tileY]: [column: number, row: number],
+  [tileX, tileY]: TilePlace,
   box: Box,
   visit: VisitStored,
 ): void {
   const [left, bottom] = [tileX * TILE_SIZE, tileY * TILE_SIZE];
   const last = 2 ** (TILE_BITS - binBits) - 1;
-  const binAt = (position: number) => Math.min(Math.max(position, 0) >> binBits, last);
-  const [firstColumn, lastColumn] = [binAt(box[0] - left), binAt(box[2] - left)];
-  const [firstRow, lastRow] = [binAt(box[1] - bottom), binAt(box[3] - bottom)];
+  const firstColumn = clampBin((box[0] - left) >> binBits, last + 1);
+  const lastColumn = clampBin((box[2] - left) >> binBits, last + 1);
+  const firstRow = clampBin((box[1] - bottom) >> binBits, last + 1);
+  const lastRow = clampBin((box[3] - bottom) >> binBits, last + 1);
   // This is where the search spends most of its time, so it takes the numbers apart itself. Bins have
   // 9 to 12 bits, so each number is where these shifts expect it.
   const columnShift = 4 * binBits + 1 - 32;

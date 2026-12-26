@@ -1007,6 +1007,8 @@ export const NET_SHIFT = 28;
 export const MOST_NETS = 7;
 /** What a wire has in its second number apart from that: where it ends. The highest bit marks runs. */
 export const WIRE_END = 2 ** NET_SHIFT - 1;
+/** Where a wire starts, in its first number. The highest bit has another meaning. */
+export const WIRE_START = 2 ** 31 - 1;
 
 /** Reads bits of a 64-bit number. The shaders do the same. */
 export function bitsOf(low: number, high: number, first: number, count: number): number {

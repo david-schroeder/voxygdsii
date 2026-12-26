@@ -11,10 +11,9 @@ import {
 } from "./connections";
 import { turnBox, type Box } from "./drawings";
 import { spaceIn } from "./flat-cells";
-import { findLargeNets, type NetMarks } from "./large-nets";
+import { NetSearch, type NetMarks } from "./large-nets";
 import type { Layout } from "./layout";
 import { lazy } from "./lazy";
-import type { OnShare } from "./load-progress";
 import { unpackOrientation } from "./macros";
 import { finish, NetFinder, type FoundNet, type NetEnd } from "./net-finder";
 import { overlaps, PlacedShapes, type Owner, type PlacedCellId } from "./placed-shapes";
@@ -140,14 +139,29 @@ export class ShapeFinder {
     return this.shapes.layout;
   }
 
+  /** Starts the search for nets that are too large to be followed on a click. */
+  searchNets(): NetSearch {
+    return new NetSearch(this.shapes, this.inCells);
+  }
+
   /**
-   * Finds nets that are too large to be followed on a click, and writes their numbers into the shapes.
-   * It can stop after every step, and go on later. Returns `CellLibrary.rectData` with marks on rails.
+   * Finishes that search once all tiles are done, and writes the numbers of nets into the shapes. It can
+   * stop after every step, and go on later. Returns `CellLibrary.rectData` with marks on rails.
    */
-  *findLargeNets(onFound?: OnShare): Generator<void, Uint32Array<ArrayBuffer>> {
-    this.nets.large = yield* findLargeNets(this.shapes, this.inCells, this.names, onFound);
+  *finishNets(
+    search: NetSearch,
+    onFound?: (share: number) => void,
+  ): Generator<void, Uint32Array<ArrayBuffer>> {
+    this.nets.large = yield* search.finish(this.names, onFound);
     this.forgetNets();
     return this.inCells.markRails();
+  }
+
+  /** Does the whole search. */
+  *findLargeNets(): Generator<void, Uint32Array<ArrayBuffer>> {
+    const search = this.searchNets();
+    yield* search.connect();
+    return yield* this.finishNets(search);
   }
 
   /** The box around a large net. Null if it can be anywhere in the layout. */

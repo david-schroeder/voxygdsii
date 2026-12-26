@@ -7,6 +7,18 @@ import { siteOf, type RowGroup } from "./rows";
 import type { StoredLayout } from "./stored-layout";
 import { firstWhere } from "./tiled-shapes";
 
+/** The cells in some rows. */
+export interface CopiedRows {
+  /** The first of the rows. */
+  row: number;
+  /** The number of the first cell in each row. */
+  firsts: Uint32Array;
+  /** Where each row starts in `cells`. One more at the end has the length. */
+  starts: Uint32Array;
+  /** As in `StoredLayout.cells`. */
+  cells: Uint32Array;
+}
+
 /**
  * Finds the standard cells in a group of rows. Their numbers are those in `StoredLayout.cells`, and rows
  * count from the first one of the group. Boxes count from the corner of its first site.
@@ -45,19 +57,53 @@ export class RowCells {
   }
 
   /** Visits the cells whose shapes can reach into a box. */
-  find([x0, y0, x1, y1]: Box, visit: (index: number, row: number) => void): void {
-    const { width, height, overhang, group } = this;
-    const { cells } = this.stored;
-    const startOf = (index: number) => unpackCell(cells[index]).site * width;
-    const last = Math.min(Math.floor((y1 + overhang.y) / height), group.rowCount - 1);
-    for (let row = Math.max(Math.floor((y0 - overhang.y) / height), 0); row <= last; row++) {
-      const [first, end] = this.cellsIn(row);
-      // Cells don't overlap, so of those that start before the box, only the last can reach into it.
-      const next = firstWhere(first, end, (index) => startOf(index) > x0 - overhang.x);
-      for (let i = Math.max(next - 1, first); i < end && startOf(i) < x1 + overhang.x; i++) {
-        visit(i, row);
-      }
+  find(box: Box, visit: (index: number, row: number) => void): void {
+    const [first, end] = this.rowsAt(box);
+    for (let row = first; row < end; row++) {
+      const [from, to] = this.rangeIn(row, box);
+      for (let i = from; i < to; i++) visit(i, row);
     }
+  }
+
+  /** Copies those cells row by row. Returns null if there are none. */
+  copyIn(box: Box): CopiedRows | null {
+    const [first, end] = this.rowsAt(box);
+    if (first >= end) return null;
+    const firsts = new Uint32Array(end - first);
+    const starts = new Uint32Array(end - first + 1);
+    for (let i = 0; i < firsts.length; i++) {
+      const [from, to] = this.rangeIn(first + i, box);
+      firsts[i] = from;
+      starts[i + 1] = starts[i] + Math.max(to - from, 0);
+    }
+    const count = starts[firsts.length];
+    if (count === 0) return null;
+    const cells = new Uint32Array(count);
+    for (let i = 0; i < firsts.length; i++) {
+      const length = starts[i + 1] - starts[i];
+      cells.set(this.stored.cells.subarray(firsts[i], firsts[i] + length), starts[i]);
+    }
+    return { row: first, firsts, starts, cells };
+  }
+
+  /** The rows with cells that can reach into a box. */
+  private rowsAt([, y0, , y1]: Box): [first: number, end: number] {
+    const { height, overhang, group } = this;
+    const last = Math.min(Math.floor((y1 + overhang.y) / height), group.rowCount - 1);
+    return [Math.max(Math.floor((y0 - overhang.y) / height), 0), last + 1];
+  }
+
+  /** The cells of a row that can reach into a box. */
+  private rangeIn(row: number, [x0, , x1]: Box): [first: number, end: number] {
+    const { width, overhang } = this;
+    const { cells } = this.stored;
+    const [first, end] = this.cellsIn(row);
+    if (first === end) return [first, first];
+    const nextAfter = (from: number, x: number) =>
+      firstWhere(from, end, (index) => unpackCell(cells[index]).site * width > x);
+    // Cells don't overlap, so of those that start before the box, only the last can reach into it.
+    const from = Math.max(nextAfter(first, x0 - overhang.x) - 1, first);
+    return [from, nextAfter(from, x1 + overhang.x)];
   }
 
   kindOf(index: number): number {

@@ -82,8 +82,8 @@ block it is. If the file has names of nets and instances, as those from OpenROAD
 Labels on metal count as names of nets.
 
 Power nets are too large to be followed right away. So the viewer searches them once after opening a file,
-starting at the power rails of standard cells and at names like VDD or VSS. That takes a second to some 20
-seconds, while you can look around already. Afterwards, the whole supply is highlighted a moment after the
+starting at the power rails of standard cells and at names like VDD or VSS. That takes a second to about
+a minute, while you can look around already. Afterwards, the whole supply is highlighted a moment after the
 shape that you point at, but it doesn't shine through what covers it. Other nets with more than 20,000
 shapes aren't followed, so only the shape itself is highlighted.
 

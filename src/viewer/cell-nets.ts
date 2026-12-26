@@ -3,6 +3,8 @@ import { roleOf, type PinRole, type Tech } from "@/pdk/tech";
 import { runsOf } from "./cell-library";
 import type { Box } from "./drawings";
 import type { PlacedShapes } from "./placed-shapes";
+import { siteOf } from "./rows";
+import type { Conductors } from "./tile-nets";
 import { contains } from "./tiled-shapes";
 
 /** Another layer that touches one. */
@@ -25,15 +27,20 @@ export interface CellNet {
   pin: string | null;
   role: PinRole | null;
 }
-/** What is connected inside of a kind of standard cell, before it is turned. */
-interface KindNets {
-  nets: CellNet[];
-  /** By layer, the net of each box in `PlacedShapes.rectsIn`. */
-  netOf: Map<number, number[]>;
+/** What of a kind of standard cell can touch power rails outside of it, before it is turned. */
+export interface CellRails {
+  space: [width: number, height: number];
   /** The rails at the lower and at the upper edge. Those across the cell touch the ones beside it. */
   rails: { layer: number; box: Box; isAcross: boolean }[][];
   /** What else is connected to each of these rails, and can touch more outside of the cell. */
   besideRails: CellNet["boxes"][];
+}
+
+/** What is connected inside of a kind of standard cell, before it is turned. */
+interface KindNets extends CellRails {
+  nets: CellNet[];
+  /** By layer, the net of each box in `PlacedShapes.rectsIn`. */
+  netOf: Map<number, number[]>;
 }
 
 /** Layers that are closer than this touch each other, in nm. */
@@ -52,6 +59,7 @@ export class CellNets {
   /** Those that some standard cell has. */
   readonly inCells: Set<number>;
   private readonly known: (KindNets | undefined)[] = [];
+  private knownRailLayers: Set<number> | null = null;
 
   constructor(private readonly shapes: PlacedShapes) {
     const { library, layers } = shapes.layout;
@@ -71,6 +79,26 @@ export class CellNets {
 
   of(kind: number): KindNets {
     return (this.known[kind] ??= this.connect(kind));
+  }
+
+  /** What is needed to find out what is connected in a tile. This looks at all kinds of cells. */
+  conductors(): Conductors {
+    const { neighbors, shapes } = this;
+    const kinds = shapes.kinds.map((_, kind): CellRails => {
+      const { space, rails, besideRails } = this.of(kind);
+      return { space, rails, besideRails };
+    });
+    return { neighbors, site: siteOf(shapes.layout.library), kinds };
+  }
+
+  /** The layers of rails in standard cells, and of what is connected to them there. */
+  get railLayers(): Set<number> {
+    return (this.knownRailLayers ??= new Set(
+      this.shapes.kinds.flatMap((_, kind) => {
+        const { rails, besideRails } = this.of(kind);
+        return [...rails, ...besideRails].flat().map(({ layer }) => layer);
+      }),
+    ));
   }
 
   /**
@@ -130,7 +158,7 @@ export class CellNets {
       return Map.groupBy(own, ({ box }) => isRailAt(box, width, edge));
     });
     return {
-      ...{ netOf, nets },
+      ...{ netOf, nets, space: [width, height] },
       rails: sides.map((boxes) =>
         (boxes.get(true) ?? []).map((own) => ({
           ...own,
