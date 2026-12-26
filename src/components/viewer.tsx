@@ -5,10 +5,11 @@ import { useEffect, useRef, useState, type DragEvent } from "react";
 import { PDKS, type Pdk } from "@/pdk";
 import type { Content, View, Viewport } from "@/viewer/viewport";
 
-import { LayerPanel } from "./layer-panel";
+import { SettingsPanel } from "./settings-panel";
 import { StatsPanel } from "./stats-panel";
 import { ToolBar } from "./tool-bar";
 import styles from "./viewer.module.css";
+
 interface Selection {
   pdk: Pdk;
   content: Content;
@@ -129,6 +130,20 @@ export function Viewer({ designs }: Props) {
       onDragLeave={onDrag}
       onDrop={onDrag}
     >
+      {!error && (
+        <SettingsPanel
+          view={view}
+          cellNames={cells && cells.pdk === shownPdk ? cells.names : NO_NAMES}
+          designs={designs}
+          file={opened && opened.pdk === shownPdk ? opened.file : null}
+          onOpenFile={openFile}
+          onSelectPdk={(pdk) => setSelection(defaultOf(pdk, designs))}
+          onSelectContent={(content) => view && setSelection({ pdk: view.pdk, content })}
+          onHideLayers={(hidden) =>
+            view && viewport && setView({ ...view, ...viewport.hideLayers(hidden) })
+          }
+        />
+      )}
       <div className={styles.viewport}>
         <div ref={containerRef} className={styles.canvas} />
 
@@ -140,18 +155,16 @@ export function Viewer({ designs }: Props) {
         {!error && !problem && !view && <p className={styles.message}>Starting GPU…</p>}
         {!error && viewport && view && (
           <div className={styles.controls}>
-            <LayerPanel
-              view={view}
-              cellNames={cells?.pdk === view.pdk ? cells.names : NO_NAMES}
-              designs={designs}
-              file={opened?.pdk === view.pdk ? opened.file : null}
-              status={isLoading ? `Loading ${nameOf(selection.content)}…` : null}
-              problem={problem}
-              onOpenFile={openFile}
-              onSelectPdk={(pdk) => setSelection(defaultOf(pdk, designs))}
-              onSelectContent={(content) => setSelection({ pdk: view.pdk, content })}
-              onHideLayers={(hidden) => setView({ ...view, ...viewport.hideLayers(hidden) })}
-            />
+            {isLoading && (
+              <p className={styles.status} role="status">
+                Loading {nameOf(selection.content)}…
+              </p>
+            )}
+            {problem && (
+              <p className={styles.problem} role="alert">
+                {problem}
+              </p>
+            )}
             <ToolBar viewport={viewport} />
           </div>
         )}

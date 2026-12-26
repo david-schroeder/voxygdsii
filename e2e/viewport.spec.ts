@@ -24,7 +24,9 @@ declare global {
   }
 }
 
-const CENTER = { x: 500, y: 350 };
+/** Where the 3D view starts. Next to it are the settings. */
+const LEFT = 272;
+const CENTER = { x: LEFT + 500, y: 350 };
 const GCD = "/pdks/asap7/designs/gcd.gds.gz";
 /** Without the file, the viewer shows random cells first. */
 const hasGcd = existsSync(`public${GCD}`);
@@ -54,7 +56,8 @@ function measureCell(page: Page) {
         bottom = Math.max(bottom, y);
       }
     }
-    return { area, x: (left + right) / 2, y: (top + bottom) / 2 };
+    const { x } = document.querySelector("canvas")!.getBoundingClientRect();
+    return { area, x: x + (left + right) / 2, y: (top + bottom) / 2 };
   });
 }
 
@@ -118,7 +121,7 @@ const button = (page: Page, name: string) =>
 /** Without a tool, nothing lights up where the mouse is. */
 const turnOffTool = (page: Page) => button(page, "Net").click();
 /** Moves the mouse off the image, so that it doesn't point at anything. */
-const pointAway = (page: Page) => page.mouse.move(1200, 350);
+const pointAway = (page: Page) => page.mouse.move(LEFT + 1200, 350);
 
 /** Selects one more, or deselects it if it was selected. */
 async function selectMore(page: Page, x = CENTER.x, y = CENTER.y) {
@@ -152,7 +155,7 @@ test("renders a cell that can be orbited, panned, zoomed and reset", async ({ pa
   expect(initial.area).toBeGreaterThan(10_000);
   // Perspective makes the near corner reach further out, so the outline of a centered
   // cell is not centered itself. This is where its bounding box projects to.
-  expect(Math.abs(initial.x - 474)).toBeLessThan(15);
+  expect(Math.abs(initial.x - (LEFT + 474))).toBeLessThan(15);
   expect(Math.abs(initial.y - 389)).toBeLessThan(15);
 
   // Seen from straight above, no sides are visible, so the cell covers less area, and it
@@ -1176,11 +1179,11 @@ test("resizes and collapses the panel with statistics, and remembers it", async 
     await page.mouse.move(x, 300, { steps: 5 });
     await page.mouse.up();
   };
-  await dragEdgeTo(888);
+  await dragEdgeTo(LEFT + 888);
   await expect(fact(page, "Image")).toHaveText("888 × 700");
-  await dragEdgeTo(100);
+  await dragEdgeTo(LEFT + 100);
   await expect(fact(page, "Image")).toHaveText("768 × 700");
-  await dragEdgeTo(1280);
+  await dragEdgeTo(LEFT + 1280);
   await expect(fact(page, "Image")).toHaveText("1048 × 700");
   await edge.press("ArrowLeft");
   await expect(fact(page, "Image")).toHaveText("1032 × 700");
@@ -1200,6 +1203,43 @@ test("resizes and collapses the panel with statistics, and remembers it", async 
   await expect(fact(page, "Image")).toHaveText("1000 × 700");
 });
 
+test("has a panel with settings on the left, and says what is going on without it", async ({
+  page,
+}) => {
+  await warmUpGpu(page);
+  await page.goto("/");
+  await expect(fact(page, "Image")).toHaveText("1000 × 700");
+  const settings = page.getByRole("complementary", { name: "Settings" });
+  const sections = settings.getByRole("heading", { level: 2 });
+  await expect(sections).toHaveText(["File", "Layers"]);
+  const edge = page.getByRole("separator", { name: "Width of Settings" });
+  await page.mouse.move(LEFT, 300);
+  await page.mouse.down();
+  await page.mouse.move(LEFT + 100, 300, { steps: 5 });
+  await page.mouse.up();
+  await expect(fact(page, "Image")).toHaveText("900 × 700");
+  await edge.press("ArrowLeft");
+  await expect(fact(page, "Image")).toHaveText("916 × 700");
+  await edge.press("End");
+  await expect(fact(page, "Image")).toHaveText("852 × 700");
+  await edge.press("Home");
+  await expect(fact(page, "Image")).toHaveText("1052 × 700");
+
+  await page.getByRole("button", { name: "Hide Settings" }).click();
+  await expect(settings.getByRole("checkbox")).toHaveCount(0);
+  // Files can still be dropped, and there is a message if that goes wrong.
+  const dropped = await page.evaluateHandle(() => {
+    const data = new DataTransfer();
+    data.items.add(new File(["no GDSII"], "notes.gds"));
+    return data;
+  });
+  await page.getByLabel("3D viewport").dispatchEvent("drop", { dataTransfer: dropped });
+  await expect(page.getByRole("alert").filter({ hasText: "notes.gds" })).toBeVisible();
+  await page.reload();
+  await page.getByRole("button", { name: "Show Settings" }).click();
+  await expect(sections).toHaveText(["File", "Layers"]);
+  await expect(fact(page, "Image")).toHaveText("1052 × 700");
+});
 test.describe("on a screen with a high resolution", () => {
   test.use({ deviceScaleFactor: 2 });
 
@@ -1208,7 +1248,7 @@ test.describe("on a screen with a high resolution", () => {
     await page.goto("/");
     await expect(fact(page, "Image")).toHaveText("2000 × 1400");
     const canvas = await page.getByLabel("3D viewport").boundingBox();
-    expect(canvas).toEqual({ x: 0, y: 0, width: 1000, height: 700 });
+    expect(canvas).toEqual({ x: LEFT, y: 0, width: 1000, height: 700 });
   });
 });
 

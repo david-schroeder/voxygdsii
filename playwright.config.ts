@@ -19,8 +19,8 @@ export default defineConfig({
     // Selects full Chromium; the default headless shell has no GPU support.
     channel: "chromium",
     launchOptions: { args: GPU_FLAGS },
-    // The panel with statistics is 288 wide, which leaves 1000 x 700 for the 3D view.
-    viewport: { width: 1288, height: 700 },
+    // The panels are 272 and 288 wide, which leaves 1000 x 700 for the 3D view.
+    viewport: { width: 1560, height: 700 },
   },
   webServer: BASE_URL
     ? undefined

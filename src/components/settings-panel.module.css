@@ -1,16 +1,28 @@
-.panel {
-  /* It scrolls if there isn't enough room for all layers above the tools. */
-  min-height: 0;
-  padding: 0.5rem;
-  align-self: flex-start;
-  overflow-y: auto;
+.sections {
+  padding: 0 0.875rem 1rem;
   font-size: 0.75rem;
-  background: rgb(14 17 22 / 75%);
-  border-radius: 6px;
 }
 
-.panel select,
-.panel button {
+.sections section {
+  padding: 0.75rem 0;
+}
+
+.sections section:first-child {
+  padding-top: 0;
+}
+
+.sections section + section {
+  border-top: 1px solid var(--line);
+}
+
+.sections h2 {
+  margin: 0 0 0.375rem;
+  font-size: 0.8125rem;
+  font-weight: 600;
+}
+
+.sections select,
+.sections button {
   font: inherit;
   font-size: 0.8125rem;
   color: var(--foreground);
@@ -19,86 +31,68 @@
   border-radius: 4px;
 }
 
-.panel select,
-.panel > button {
+.sections select,
+.sections section > button {
   display: block;
   width: 100%;
-  margin-bottom: 0.375rem;
   padding: 0.25rem 0.4rem;
 }
 
-.panel button {
+.sections label:has(select) {
+  display: block;
+  margin-bottom: 0.5rem;
+  color: var(--muted);
+}
+
+.sections button {
   cursor: pointer;
 }
 
-.panel button:hover {
+.sections button:hover {
   background: #262e39;
 }
 
-.panel button:disabled {
+.sections button:disabled {
   color: var(--muted);
   cursor: default;
   background: none;
 }
 
-.status,
-.problem {
-  max-width: 17rem;
-  margin: 0.375rem 0;
-  overflow-wrap: anywhere;
-}
-
-.status {
-  color: var(--muted);
-  /* Most things load too fast to read this. */
-  animation: appear 0s 0.3s both;
-}
-
-.problem {
-  color: #ff9d8a;
-}
-
-@keyframes appear {
-  from {
-    visibility: hidden;
-  }
-}
-
 .all {
   display: flex;
   gap: 0.375rem;
-  margin: 0.5rem 0;
+  margin: 0 0 0.5rem;
 }
 
-.panel .all button {
+.sections .all button {
   flex: 1;
   padding: 0.1rem 0.4rem;
   font-size: 0.75rem;
 }
 
-.panel ul {
+.sections ul {
   padding: 0;
   margin: 0;
   list-style: none;
 }
 
-.panel li {
+.sections li {
   position: relative;
   display: flex;
   align-items: center;
   line-height: 1.5;
 }
 
-.panel li:hover {
+.sections li:hover {
   background: rgb(255 255 255 / 6%);
 }
 
 /* The layout has nothing on these. */
-.panel li[data-unused="true"] {
+.sections li[data-unused="true"] {
   opacity: 0.4;
 }
 
-.panel label {
+.sections li label {
   display: flex;
   flex: 1;
   gap: 0.5rem;
@@ -106,12 +100,12 @@
   cursor: pointer;
 }
 
-.panel label:has(input:not(:checked)) {
+.sections li label:has(input:not(:checked)) {
   color: var(--muted);
 }
 
 /* A square in the color of the layer. Only its outline is left if the layer is hidden. */
-.panel input[type="checkbox"] {
+.sections input[type="checkbox"] {
   width: 0.7rem;
   height: 0.7rem;
   margin: 0;
@@ -121,11 +115,11 @@
   border-radius: 2px;
 }
 
-.panel input[type="checkbox"]:checked {
+.sections input[type="checkbox"]:checked {
   background: currentcolor;
 }
 
-.panel input[type="checkbox"]:focus-visible {
+.sections input[type="checkbox"]:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 1px;
 }
@@ -137,7 +131,7 @@
 }
 
 /* This takes the place of the heights while the mouse is over the layer. */
-.panel li button {
+.sections li button {
   position: absolute;
   right: 0;
   padding: 0 0.4rem;
@@ -145,12 +139,12 @@
   opacity: 0;
 }
 
-.panel li:hover button,
-.panel li button:focus-visible {
+.sections li:hover button,
+.sections li button:focus-visible {
   opacity: 1;
 }
 
-.panel li:hover .heights,
-.panel li:has(button:focus-visible) .heights {
+.sections li:hover .heights,
+.sections li:has(button:focus-visible) .heights {
   visibility: hidden;
 }

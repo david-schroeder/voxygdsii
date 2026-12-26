@@ -26,7 +26,7 @@ const LISTED_NAMES = 20;
 /** Tells what is selected, how fast the renderer is, what takes memory, and what is in the layout. */
 export function StatsPanel({ viewport, view }: Props) {
   return (
-    <SidePanel title="Statistics" minWidth={240} defaultWidth={288} maxWidth={520}>
+    <SidePanel title="Statistics" side="right" minWidth={240} defaultWidth={288} maxWidth={520}>
       {viewport && view && <Sections viewport={viewport} view={view} />}
     </SidePanel>
   );

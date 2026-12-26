@@ -5,6 +5,8 @@ import { useStored } from "./use-stored";
 
 interface Props {
   title: string;
+  /** Of the page. */
+  side: "left" | "right";
   /** Widths in CSS pixels. */
   minWidth: number;
   defaultWidth: number;
@@ -16,16 +18,18 @@ interface Props {
 const KEY_STEP = 16;
 
 /**
- * A panel on the right of the page. The user can drag its edge and collapse it, and the browser
+ * A panel on the left or right of the page. The user can drag its edge and collapse it, and the browser
  * remembers both. While it is collapsed, its content isn't mounted and costs nothing.
  */
-export function SidePanel({ title, minWidth, defaultWidth, maxWidth, children }: Props) {
+export function SidePanel({ title, side, minWidth, defaultWidth, maxWidth, children }: Props) {
   const contentId = useId();
   const [storedWidth, storeWidth] = useStored(`${title} width`);
   const [collapsed, storeCollapsed] = useStored(`${title} collapsed`);
   /** While the edge is dragged: the width, and how far the mouse is from the edge. */
   const [drag, setDrag] = useState<{ width: number; offset: number } | null>(null);
   const isCollapsed = collapsed === "true";
+  /** Moving the mouse by one pixel to the right changes the width by this. */
+  const growth = side === "left" ? 1 : -1;
   const clamp = (width: number) => Math.min(Math.max(Math.round(width), minWidth), maxWidth);
   const width = drag?.width ?? clamp(Number(storedWidth) || defaultWidth);
 
@@ -33,11 +37,11 @@ export function SidePanel({ title, minWidth, defaultWidth, maxWidth, children }:
     if (button !== 0) return;
     // Keeps the drag going when the mouse leaves the narrow edge.
     currentTarget.setPointerCapture(pointerId);
-    setDrag({ width, offset: width + clientX });
+    setDrag({ width, offset: width - growth * clientX });
   }
 
   function onPointerMove({ clientX }: PointerEvent) {
-    if (drag) setDrag({ ...drag, width: clamp(drag.offset - clientX) });
+    if (drag) setDrag({ ...drag, width: clamp(drag.offset + growth * clientX) });
   }
 
   function endDrag() {
@@ -47,8 +51,8 @@ export function SidePanel({ title, minWidth, defaultWidth, maxWidth, children }:
 
   function onKeyDown(event: KeyboardEvent) {
     const widths: Record<string, number> = {
-      ArrowLeft: width + KEY_STEP,
-      ArrowRight: width - KEY_STEP,
+      ArrowLeft: width - growth * KEY_STEP,
+      ArrowRight: width + growth * KEY_STEP,
       Home: minWidth,
       End: maxWidth,
     };
@@ -61,6 +65,7 @@ export function SidePanel({ title, minWidth, defaultWidth, maxWidth, children }:
     <aside
       className={styles.panel}
       aria-label={title}
+      data-side={side}
       data-collapsed={isCollapsed}
       style={isCollapsed ? undefined : { width }}
     >
@@ -94,7 +99,7 @@ export function SidePanel({ title, minWidth, defaultWidth, maxWidth, children }:
           onClick={() => storeCollapsed(String(!isCollapsed))}
         >
           <svg viewBox="0 0 16 16" aria-hidden="true">
-            <path d={isCollapsed ? "M10 3 5 8l5 5" : "m6 3 5 5-5 5"} />
+            <path d={isCollapsed === (side === "right") ? "M10 3 5 8l5 5" : "m6 3 5 5-5 5"} />
           </svg>
         </button>
         {!isCollapsed && <h1>{title}</h1>}

@@ -51,7 +51,8 @@ example](#example-design).
 
 ### Layers
 
-The list on the left shows and hides layers. Point at a layer and choose _only_ to hide all others.
+The settings on the left have a list that shows and hides layers. Point at a layer and choose _only_ to
+hide all others.
 Hidden layers stay hidden in other layouts of the same PDK, until you reload the page.
 
 ### Selecting shapes, nets and cells

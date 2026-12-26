@@ -82,15 +82,17 @@ To launch the app and look at it, use the `run-viewer` skill.
 - `src/pdk/`: one tech file per PDK (layer heights, colors and tracks) and their validator
 - `public/pdks/`: the PDKs' standard cells as gzipped GDSII, with their licenses. Git ignores the
   `designs` folders in it, because `gcd` has no clear license.
-- `src/components/`: React UI. `viewer.tsx` mounts a `Viewport`, `layer-panel.tsx` and `tool-bar.tsx` lie
-  on top of it, and `stats-panel.tsx` is next to it. `side-panel.tsx` is the frame for panels like that
-  one.
+- `src/components/`: React UI. `viewer.tsx` mounts a `Viewport`, and `tool-bar.tsx` lies on top of it.
+  `settings-panel.tsx` is on its left, with `layer-list.tsx` in it, and `stats-panel.tsx` on its right.
+  `side-panel.tsx` is the frame for such panels.
 - `e2e/`: Playwright tests
 
 ## UI rules
 
 - **Side panels can be resized and collapsed.** Put new ones in a `SidePanel`. It has limits for its
-  width, a button at the top that collapses it, and remembers both.
+  width, a button at the top that collapses it, and remembers both. What the user has to see at any time,
+  like what is loading, goes on top of the image, because a collapsed panel shows nothing.
+- **Settings are on the left, and what there is to know on the right.**
 
 ## Rendering rules
 
