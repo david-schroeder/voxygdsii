@@ -17,6 +17,14 @@ export interface Drawing {
   places: Int32Array[];
 }
 
+/** Draws rectangles where they are. */
+export function drawingOf(rects: Int32Array[]): Drawing {
+  return {
+    ...{ rects, outlines: [], isFill: false },
+    ...{ orientation: { mirrored: false, quarterTurns: 0 }, places: [new Int32Array(2)] },
+  };
+}
+
 /**
  * Copies what lies in a window, and leaves out most of the rest. The outlines have to be cut into
  * rectangles already.

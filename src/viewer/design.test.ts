@@ -413,6 +413,15 @@ describe("readDesign", () => {
     expect(countsOf(half(2, 20, 0), half(2, 0, 621))).toEqual([2, 2, 0]);
   });
 
+  test("says so if rows are too long", () => {
+    // Positions in rows have 18 bits, and sites are 54 nm wide.
+    const [fits, wide] = [262_000, 290_000].map((site) =>
+      design([cell(0, 0), cell(site * 54, 0)], []),
+    );
+    expect(sortDesign(fits, tech).start.cellCount).toBe(2);
+    expect(() => sortDesign(wide, tech)).toThrow("Its rows are 15.7 mm long, and 14.2 mm fit");
+  });
+
   test("reads files without standard cells, or with nothing else", () => {
     const { cells } = design([], [rect(20, 0, 36, 90, 54), rect(20, 0, 72, 90, 90)]);
     const only = (...names: string[]) => ({

@@ -176,8 +176,12 @@ export class LayoutBuilder {
   ): void {
     this.sites = Math.max(this.sites, lastSite + cell.sites);
     this.rowCount = Math.max(this.rowCount, lastRow + 1);
-    if (this.sites > MAX_SITE || cell.index > MAX_CELL) throw new Error("The row is too long");
     const { width, height } = this.library.tech.site;
+    if (cell.index > MAX_CELL) throw new Error("The design has too many different standard cells");
+    if (this.sites > MAX_SITE) {
+      const [own, most] = [this.sites, MAX_SITE].map((sites) => ((sites * width) / 1e6).toFixed(1));
+      throw new Error(`The design is too large. Its rows are ${own} mm long, and ${most} mm fit.`);
+    }
     const { min, max } = cell;
     this.include(
       firstSite * width + (flipX ? cell.sites * width - max[0] : min[0]),

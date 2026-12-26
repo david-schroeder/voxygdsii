@@ -132,7 +132,7 @@ export function readDesign(
 }
 
 /** About how much of the time has passed after each step of `sortDesign`, from 0 to 1. */
-const SORT_ENDS = { library: 0.15, rows: 0.25, macros: 0.35, cells: 0.95 };
+const SORT_ENDS = { library: 0.15, rows: 0.25, cells: 0.95 };
 
 /** The first part of `readDesign`. Packing the layers takes the most time. */
 export function sortDesign(gds: GdsFile, tech: Tech, onSorted: OnShare = () => {}): SortedDesign {
@@ -166,8 +166,20 @@ export function sortDesign(gds: GdsFile, tech: Tech, onSorted: OnShare = () => {
   }
 
   const macros: OpenMacro[] = [];
-  const { rows: before, macros: end } = SORT_ENDS;
-  onSorted(before);
+  // A macro can be a small SRAM or a large part of a chip. The more it has, the longer it takes.
+  const sizes = blocks.map(({ loose, standardCells }) => countPlaces([...loose, ...standardCells]));
+  const cellCounts = blocks.map(({ name, standardCells }) => {
+    const copies = shifts.get(name)!.reduce((sum, { count }) => sum + count, 0);
+    return countPlaces(standardCells) * copies;
+  });
+  // The design lists the cells of all copies again, but that is about five times as fast.
+  sizes[sizes.length - 1] += cellCounts.reduce((sum, count) => sum + count, 0) / 5;
+  const { rows: before, cells: end } = SORT_ENDS;
+  const total = sizes.reduce((sum, size) => sum + size, 0);
+  let sorted = 0;
+  const report = (size: number) =>
+    onSorted(before + ((end - before) * (sorted + size)) / Math.max(total, 1));
+  report(0);
   for (const { name, ...opened } of blocks.slice(0, -1)) {
     const block = { ...opened, copies: listCopies(opened.macros, macros) };
     takeChanged(block, macros, finder);
@@ -175,14 +187,15 @@ export function sortDesign(gds: GdsFile, tech: Tech, onSorted: OnShare = () => {
     const macro = { ...block, name, cell, ...sortMacro(gds, library, drawnAs, block, macros) };
     macros.push(macro);
     finder.add(macro);
-    onSorted(before + ((end - before) * macros.length) / chosen.length);
+    sorted += sizes[macros.length - 1];
+    report(0);
   }
   const last = blocks.at(-1)!;
   const design: OpenBlock = { ...last, copies: listCopies(last.macros, macros) };
   const builder = new LayoutBuilder(library);
   const standardCells = standardCellsIn(design, macros);
   const origin = addStandardCells(builder, library, standardCells, undefined, (share) =>
-    onSorted(end + (SORT_ENDS.cells - end) * share),
+    report(sizes.at(-1)! * share),
   );
   takeChanged(design, macros, finder);
   const placed = design.copies.placesOf(macros);

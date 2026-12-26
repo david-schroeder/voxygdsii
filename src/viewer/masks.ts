@@ -92,10 +92,18 @@ export class ShapeMap {
     const near = new RecordList();
     for (const list of places) {
       for (let i = 0; i < list.length; i += 2) {
-        if (this.visit(box, list[i], list[i + 1], false)) near.append([list[i], list[i + 1]]);
+        if (!this.isNear(box, list[i], list[i + 1])) continue;
+        const at = near.reserve(2);
+        near.current[at] = list[i];
+        near.current[at + 1] = list[i + 1];
       }
     }
     return [...near.chunks()];
+  }
+
+  /** Whether a box may touch one of the shapes if it is at a place. */
+  isNear(box: Box, x: number, y: number): boolean {
+    return this.visit(box, x, y, false);
   }
 
   private add(drawing: Drawing): void {
@@ -119,11 +127,11 @@ export class ShapeMap {
   /** Marks the squares that a box touches at a place, or finds out if any of them is marked. */
   private visit(box: Box, x: number, y: number, isMarking: boolean): boolean {
     const { left, bottom, bits, columns, rows, squares } = this;
-    const size = 2 ** bits;
-    const firstColumn = Math.max(Math.floor((box[0] + x - left) / size), 0);
-    const lastColumn = Math.min(Math.floor((box[2] + x - left) / size), columns - 1);
-    const firstRow = Math.max(Math.floor((box[1] + y - bottom) / size), 0);
-    const lastRow = Math.min(Math.floor((box[3] + y - bottom) / size), rows - 1);
+    // Large designs do this for many millions of places. Shifting is much faster than dividing.
+    const firstColumn = Math.max((box[0] + x - left) >> bits, 0);
+    const lastColumn = Math.min((box[2] + x - left) >> bits, columns - 1);
+    const firstRow = Math.max((box[1] + y - bottom) >> bits, 0);
+    const lastRow = Math.min((box[3] + y - bottom) >> bits, rows - 1);
     for (let row = firstRow; row <= lastRow; row++) {
       for (let column = firstColumn; column <= lastColumn; column++) {
         if (isMarking) squares[row * columns + column] = 1;
