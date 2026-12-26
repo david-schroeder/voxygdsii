@@ -8,6 +8,7 @@ import type { Content, View, Viewport } from "@/viewer/viewport";
 import { SettingsPanel } from "./settings-panel";
 import { StatsPanel } from "./stats-panel";
 import { ToolBar } from "./tool-bar";
+import { useStored } from "./use-stored";
 import styles from "./viewer.module.css";
 
 interface Selection {
@@ -22,7 +23,8 @@ interface Failure {
 }
 
 const NO_NAMES: string[] = [];
-
+/** How much shows of what isn't selected, in percent. */
+const REST_OPACITY = 30;
 interface Props {
   /** URLs of the designs whose files are there. */
   designs: string[];
@@ -90,6 +92,11 @@ export function Viewer({ designs }: Props) {
     );
   }, [viewport, selection]);
 
+  const [storedOpacity, storeOpacity] = useStored("rest opacity");
+  const restOpacity = storedOpacity === null ? REST_OPACITY : Number(storedOpacity);
+  // This also has to happen while the panel with the setting is collapsed.
+  useEffect(() => viewport?.setRestOpacity(restOpacity / 100), [viewport, restOpacity]);
+
   const shownPdk = view?.pdk;
   useEffect(() => {
     if (!viewport || !shownPdk) return;
@@ -135,6 +142,8 @@ export function Viewer({ designs }: Props) {
           view={view}
           cellNames={cells && cells.pdk === shownPdk ? cells.names : NO_NAMES}
           designs={designs}
+          restOpacity={restOpacity}
+          onRestOpacity={(percent) => storeOpacity(`${percent}`)}
           file={opened && opened.pdk === shownPdk ? opened.file : null}
           onOpenFile={openFile}
           onSelectPdk={(pdk) => setSelection(defaultOf(pdk, designs))}

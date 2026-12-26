@@ -579,6 +579,36 @@ test("highlights the whole net of a clicked shape", async ({ page }) => {
   await settle(page);
   expect(await compare()).toEqual(net);
 
+  // The rest can also vanish, so that only what is selected is left, or be nearly as bright as before.
+  const opacity = page.getByRole("slider", { name: "Opacity of the rest" });
+  const colorAt = (x: number, y: number) =>
+    page.evaluate(
+      async ([x, y]) => {
+        const { data, width } = await window.readFrame();
+        return [...data.slice((y * width + x) * 4, (y * width + x) * 4 + 3)];
+      },
+      [x - LEFT, y] as const,
+    );
+  const background = await colorAt(LEFT + 5, 5);
+  const usual = await colorAt(...other);
+  await opacity.fill("0");
+  await settle(page);
+  // It is made of several rays, so allow for rounding.
+  for (const [i, v] of (await colorAt(...other)).entries()) {
+    expect(Math.abs(v - background[i])).toBeLessThan(3);
+  }
+  expect((await compare()).same).toBeGreaterThan(net.same * 0.95);
+  await opacity.fill("90");
+  await settle(page);
+  expect(Math.max(...(await colorAt(...other)))).toBeGreaterThan(Math.max(...usual) * 1.5);
+  // Keys still choose tools after using the slider.
+  await page.keyboard.press("s");
+  await expect(button(page, "Shape")).toHaveAttribute("aria-pressed", "true");
+  await page.keyboard.press("n");
+  await opacity.fill("30");
+  await settle(page);
+  expect(await compare()).toEqual(net);
+
   // The rest doesn't have to get darker. The selection is brighter then.
   await page.keyboard.press("d");
   await expect(button(page, "Darken rest")).toHaveAttribute("aria-pressed", "false");
@@ -887,6 +917,64 @@ test("highlights a whole supply, which is too large to follow, near and far", as
     await expect.poll(usedMemory).toBe(memory);
   }
 });
+
+test("shows all of a supply where what covers it has faded away, near and far", async ({
+  page,
+}) => {
+  await warmUpGpu(page);
+  await captureFrames(page);
+  await page.goto("/");
+  await expect(fact(page, "Standard cells")).toBeVisible();
+  const vias = Array.from({ length: 4000 }, (_, i) => {
+    const [x, y] = [200 + (i % 40) * 400, 200 + Math.floor(i / 40) * 398];
+    return rect(35, x, y, x + 100, y + 100);
+  });
+  const plates = [
+    ...[named("VDD", rect(40, 0, 0, 20_000, 40_000)), ...vias],
+    // The plate and the wires on M5 cover some of it, but don't touch it.
+    rect(50, 12_000, 4000, 30_000, 30_000),
+    ...Array.from({ length: 8 }, (_, i) => rect(50, 1000 + i * 1152, 0, 1096 + i * 1152, 40_000)),
+    rect(40, 21_000, 0, 40_000, 40_000),
+  ];
+  const buffer = Buffer.from(gdsFile({ plates }));
+  await page.getByLabel("GDSII file").setInputFiles({ name: "cover.gds", mimeType: "", buffer });
+  await expect(fact(page, "Shapes outside cells")).toHaveText("4,011");
+  const selected = page.getByRole("region", { name: "Selection" });
+  const opacity = page.getByRole("slider", { name: "Opacity of the rest" });
+  const m5 = page.getByRole("checkbox", { name: "M5", exact: true });
+
+  for (const zoom of [0, 3000]) {
+    await page.mouse.move(CENTER.x, CENTER.y);
+    await page.mouse.wheel(0, zoom);
+    await page.waitForTimeout(300);
+    await settle(page);
+    await m5.uncheck();
+    await opacity.fill("0");
+    await settle(page);
+    await page.mouse.click(CENTER.x - (zoom ? 15 : 150), CENTER.y);
+    await expect(fact(page, "Net", selected)).toHaveText("VDD");
+    await pointAway(page);
+    await settle(page);
+    // Large nets come a moment later.
+    await page.waitForTimeout(500);
+    await settle(page);
+    await page.evaluate(async () => {
+      window.savedFrame = await window.readFrame();
+    });
+    await opacity.fill("30");
+    await m5.check();
+    await settle(page);
+    expect((await compareWithSaved(page, 6)).darker).toBeGreaterThan(zoom ? 100 : 5000);
+    await opacity.fill("0");
+    await settle(page);
+    const { same, darker, brighter } = await compareWithSaved(page, 6);
+    expect(same).toBeGreaterThan(zoom ? 500 : 20_000);
+    expect(darker + brighter).toBeLessThan(same * 0.02);
+    await opacity.fill("30");
+    await page.keyboard.press("Escape");
+  }
+});
+
 test("opens designs with millions of shapes, which several workers read", async ({ page }) => {
   await warmUpGpu(page);
   await captureFrames(page);
@@ -1211,7 +1299,7 @@ test("has a panel with settings on the left, and says what is going on without i
   await expect(fact(page, "Image")).toHaveText("1000 × 700");
   const settings = page.getByRole("complementary", { name: "Settings" });
   const sections = settings.getByRole("heading", { level: 2 });
-  await expect(sections).toHaveText(["File", "Layers"]);
+  await expect(sections).toHaveText(["File", "Highlighting", "Layers"]);
   const edge = page.getByRole("separator", { name: "Width of Settings" });
   await page.mouse.move(LEFT, 300);
   await page.mouse.down();
@@ -1225,6 +1313,8 @@ test("has a panel with settings on the left, and says what is going on without i
   await edge.press("Home");
   await expect(fact(page, "Image")).toHaveText("1052 × 700");
 
+  await settings.getByRole("slider", { name: "Opacity of the rest" }).fill("55");
+
   await page.getByRole("button", { name: "Hide Settings" }).click();
   await expect(settings.getByRole("checkbox")).toHaveCount(0);
   // Files can still be dropped, and there is a message if that goes wrong.
@@ -1237,7 +1327,8 @@ test("has a panel with settings on the left, and says what is going on without i
   await expect(page.getByRole("alert").filter({ hasText: "notes.gds" })).toBeVisible();
   await page.reload();
   await page.getByRole("button", { name: "Show Settings" }).click();
-  await expect(sections).toHaveText(["File", "Layers"]);
+  await expect(sections).toHaveText(["File", "Highlighting", "Layers"]);
+  await expect(settings.getByRole("slider")).toHaveValue("55");
   await expect(fact(page, "Image")).toHaveText("1052 × 700");
 });
 test.describe("on a screen with a high resolution", () => {

@@ -71,7 +71,8 @@ switch to its tool, or hold it down to use the tool only until you release it. T
 active tool turns it off, so that clicks do nothing.
 
 All else gets darker while something is selected, and the selection shines through what covers it. Turn off
-**Darken rest** (D) to keep the rest as it is. The selection is brighter then. **Zoom to selection** (F)
+**Darken rest** (D) to keep the rest as it is. The selection is brighter then. **Opacity of the rest** in
+the settings chooses how dark it gets. With 0%, there is only the selection. **Zoom to selection** (F)
 moves the camera to everything that is selected, without turning it. Large nets count as the whole layout.
 The panel on the right lists what is selected, and can deselect it as well.
 

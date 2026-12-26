@@ -44,10 +44,27 @@
   color: var(--muted);
 }
 
+.sections label > span:has(output) {
+  display: flex;
+  justify-content: space-between;
+  color: var(--muted);
+}
+
+.sections output {
+  font-variant-numeric: tabular-nums;
+  color: var(--foreground);
+}
+
+.sections input[type="range"] {
+  display: block;
+  width: 100%;
+  margin: 0.25rem 0 0;
+  accent-color: var(--accent);
+}
+
 .sections button {
   cursor: pointer;
 }
-
 .sections button:hover {
   background: #262e39;
 }

@@ -277,7 +277,9 @@ To launch the app and look at it, use the `run-viewer` skill.
 - **Nets are drawn into the hits of each frame**, between tracing and coloring. So they get smooth edges
   like all else, and moving images can use them. Their boxes come from the page's memory, so nets are
   sharp where rays only read maps. Hits have bits for what is part of the net, and for what of it is
-  covered. All else gets darker by `Camera.others`, which is 1 without a net.
+  covered. All else fades into the background by `Camera.others`, which is 1 without a net. The user
+  chooses how much. What has faded also covers less of the net (`Camera.covered`). Large nets don't shine
+  through, so rays go through what has faded away completely (`isNetAlone`).
 - **Small nets are searched when the mouse gets to them**, and only the latest one is kept. Two layers
   touch if one starts where the other ends in height. The search ends at transistors, because only metal
   and polysilicon conduct. What is connected inside a standard cell is found once per kind of cell.

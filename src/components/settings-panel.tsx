@@ -21,15 +21,37 @@ interface Props {
   onSelectContent: (content: Content) => void;
   /** Gets the layers to hide, as indices into `Tech.layers`. All others are shown. */
   onHideLayers: (hidden: ReadonlySet<number>) => void;
+  /** How much shows of what isn't selected, in percent. */
+  restOpacity: number;
+  onRestOpacity: (percent: number) => void;
 }
 
+/** With more, the selection is hard to tell from the rest. */
+const MOST_OPACITY = 90;
 /** Lets the user choose what to show, and how. */
-export function SettingsPanel({ view, onHideLayers, ...props }: Props) {
+export function SettingsPanel(props: Props) {
+  const { view, onHideLayers, restOpacity, onRestOpacity, ...file } = props;
   return (
     <SidePanel title="Settings" side="left" minWidth={220} defaultWidth={272} maxWidth={420}>
       {view && (
         <div className={styles.sections}>
-          <FileSection view={view} {...props} />
+          <FileSection view={view} {...file} />
+          <section aria-label="Highlighting">
+            <h2>Highlighting</h2>
+            <label title="How much shows of what isn’t selected, while “Darken rest” is on. With 0%, there is only the selection.">
+              <span>
+                Opacity of the rest <output>{restOpacity}%</output>
+              </span>
+              <input
+                type="range"
+                aria-label="Opacity of the rest"
+                max={MOST_OPACITY}
+                step={5}
+                value={restOpacity}
+                onChange={(event) => onRestOpacity(event.target.valueAsNumber)}
+              />
+            </label>
+          </section>
           <LayerList view={view} onHide={onHideLayers} />
         </div>
       )}
@@ -37,8 +59,9 @@ export function SettingsPanel({ view, onHideLayers, ...props }: Props) {
   );
 }
 
-type FileProps = Omit<Props, "view" | "onHideLayers"> & { view: View };
-
+type FileProps = Omit<Props, "view" | "onHideLayers" | "restOpacity" | "onRestOpacity"> & {
+  view: View;
+};
 /** The PDK, and which of its layouts or the user's files to show. */
 function FileSection(props: FileProps) {
   const { view, cellNames, designs, file } = props;

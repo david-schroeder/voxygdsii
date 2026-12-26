@@ -62,8 +62,10 @@ const MAP_SAMPLES = 8;
 const OUT_OF_REACH = 1e9;
 // What takes turns on the GPU to draw a frame.
 const [TRACE, SHADE, SHOW] = [0, 1, 2];
-/** How bright everything else is while something is selected, as a linear color. */
-const OTHER_BRIGHTNESS = 0.08;
+/** How bright the selection is where something covers it, as a linear color, if that shows as usual. */
+const COVERED_BRIGHTNESS = 0.3;
+/** How much of everything else shows as usual while something is selected. */
+export const REST_OPACITY = 0.3;
 /** So many frames can wait for the GPU, so that it always has something to do. */
 const MOST_WAITING = 2;
 /** How many large nets, or groups of them, keep their maps. The mouse often goes back and forth. */
@@ -111,12 +113,16 @@ interface ShownNet {
   nearPipeline: GPUComputePipeline;
 }
 
-/** How bright everything is that isn't highlighted, and how much white large nets get. */
+/** How everything looks while something is highlighted. All of it is for linear colors. */
 interface Look {
+  /** How much shows of what isn't highlighted. The rest is background. */
   others: number;
+  /** How much white large nets get. */
   glow: number;
+  /** How bright nets are where something covers them. */
+  covered: number;
 }
-
+const PLAIN: Look = { others: 1, glow: 0, covered: 1 };
 /** What every image needs, apart from tracing rays. */
 interface Pipelines {
   bake: GPUComputePipeline;
@@ -235,7 +241,8 @@ export class Raytracer {
   private readonly netPass: NetPass;
   private readonly glow: Glow;
   /** Whether everything that isn't highlighted is darker. Otherwise, large nets are brighter. */
-  private isDark = false;
+  /** Null if everything else looks as usual while something is highlighted. */
+  private restOpacity: number | null = null;
   /** Whether what highlights shapes is compiled, or being compiled. */
   private isPrepared = false;
   /** The camera of the latest frame, and the index of what its rays have hit. */
@@ -873,13 +880,13 @@ export class Raytracer {
   }
 
   /**
-   * Whether everything gets darker that isn't in a net from `highlightNet`, and not in `highlightBoxes`
-   * either. If not, such nets get brighter. Returns whether there is a new image now, so that frames have
-   * to follow.
+   * How opaque everything is that isn't in a net from `highlightNet`, and not in `highlightBoxes` either.
+   * With null, it stays as it is, and such nets get brighter. Returns whether there is a new image now, so
+   * that frames have to follow.
    */
-  darkenOthers(isDark: boolean): boolean {
-    if (this.isDark === isDark) return false;
-    this.isDark = isDark;
+  fadeOthers(opacity: number | null): boolean {
+    if (this.restOpacity === opacity) return false;
+    this.restOpacity = opacity;
     const { scene, visible } = this;
     if (!scene || !visible || (!this.net && !this.netPass.writeHits)) return false;
     const { library } = scene.stored.layout;
@@ -889,7 +896,7 @@ export class Raytracer {
   }
 
   /**
-   * Leaves everything in these boxes as it is, like nets or cells, while `darkenOthers` makes all else
+   * Leaves everything in these boxes as it is, like nets or cells, while `fadeOthers` makes all else
    * darker. That takes a new image, so frames have to follow. Returns whether they do.
    */
   highlightBoxes(layers: LayerBoxes[]): boolean {
@@ -1030,7 +1037,7 @@ export class Raytracer {
         if (hidden.has(layer)) new Float32Array(data, layer * LAYER_BYTES, 2).fill(OUT_OF_REACH);
       }
       this.device.queue.writeBuffer(layers, 0, data);
-      this.bakeColumns(uploaded, library, { buffer: columns }, 0, { others: 1, glow: 0 });
+      this.bakeColumns(uploaded, library, { buffer: columns }, 0, PLAIN);
     }
     if (!this.net) return;
     const { columns: versions } = this.net;
@@ -1042,7 +1049,13 @@ export class Raytracer {
 
   /** How large nets and all else look now. */
   private get look(): Look {
-    return this.isDark ? { others: OTHER_BRIGHTNESS, glow: 0 } : { others: 1, glow: GLOW };
+    const { restOpacity } = this;
+    if (restOpacity === null) return { ...PLAIN, glow: GLOW };
+    // What shows less also covers less.
+    const cover = Math.min(restOpacity / REST_OPACITY, 1);
+    // Screens don't show colors in a linear way.
+    const others = restOpacity ** 2.2;
+    return { others, glow: 0, covered: 1 - cover * (1 - COVERED_BRIGHTNESS) };
   }
 
   /** Bakes one version of the columns, with the shapes on these rails as part of the net. */
@@ -1132,10 +1145,9 @@ export class Raytracer {
     data.set([...up, site, ...forward, row], 8);
     data.set([...offset, (2 * up.length()) / this.canvas.height], 16);
     numbers.set([samples, frame, image, this.oldFrames.length], 19);
-    const { others, glow } =
-      this.netPass.writeHits || this.net ? this.look : { others: 1, glow: 0 };
+    const { others, glow, covered } = this.netPass.writeHits || this.net ? this.look : PLAIN;
     // With a large net, the averages that rays read from maps are darker already.
-    data.set([others, this.net ? 1 : others, glow], 23);
+    data.set([others, this.net ? 1 : others, glow, covered], 23);
     for (const [i, old] of this.oldFrames.entries()) {
       const at = OLD_CAMERA_OFFSET / 4 + i * 16;
       const moved = eye.position.clone().sub(old.eye.position).divideScalar(nmPerUnit);

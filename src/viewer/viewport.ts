@@ -18,7 +18,7 @@ import {
 import { loadCellLibrary } from "./load-library";
 import { pageMemoryInUse, pageMemoryOf, type GpuMemory, type PageMemory } from "./memory";
 import { Previews } from "./previews";
-import { Raytracer, type LayerBoxes } from "./raytracer";
+import { Raytracer, REST_OPACITY, type LayerBoxes } from "./raytracer";
 import { OLD_FRAMES } from "./raytracer.wgsl";
 import { nameBuffers } from "./shape-names";
 import {
@@ -86,8 +86,9 @@ export interface Handling {
   tool: Tool | null;
   /** Whether everything that isn't selected gets darker. */
   darkensRest: boolean;
+  /** How much of it still shows then, from 0 to 1. */
+  restOpacity: number;
 }
-
 /** What is highlighted as boxes. Shapes are the same objects as long as nothing changes. */
 interface Boxes {
   shapes: readonly FoundShape[];
@@ -177,7 +178,7 @@ export class Viewport {
   private readonly clicks: Clicks;
   private readonly hover: Hover;
   private readonly tools: Tools;
-  private handling: Handling = { tool: null, darkensRest: true };
+  private handling: Handling = { tool: null, darkensRest: true, restOpacity: REST_OPACITY };
   private readonly handlingListeners = new Set<() => void>();
   private stopped = false;
   private pdk: Pdk | null = null;
@@ -261,7 +262,7 @@ export class Viewport {
     this.hover = new Hover(this.canvas, this.followMouse);
     this.clicks = new Clicks(this.canvas, this.selectAt);
     this.tools = new Tools(this.changeTool);
-    this.handling = { tool: this.tools.active, darkensRest: true };
+    this.handling = { ...this.handling, tool: this.tools.active };
     window.addEventListener("keydown", this.onKeyDown);
 
     this.stats = this.collectStats();
@@ -317,6 +318,13 @@ export class Viewport {
   /** Chooses whether everything that isn't selected gets darker. */
   toggleDarkening(): void {
     this.handle({ darkensRest: !this.handling.darkensRest });
+    this.highlight();
+  }
+
+  /** Chooses how much of that shows, from 0 to 1. */
+  setRestOpacity(restOpacity: number): void {
+    if (restOpacity === this.handling.restOpacity) return;
+    this.handle({ restOpacity });
     this.highlight();
   }
 
@@ -746,7 +754,8 @@ export class Viewport {
   private highlight(): void {
     const { selection, pointedAt } = this;
     clearTimeout(this.largeNetTimer);
-    if (this.raytracer.darkenOthers(this.isDark)) this.requestFrame();
+    const opacity = this.isDark ? this.handling.restOpacity : null;
+    if (this.raytracer.fadeOthers(opacity)) this.requestFrame();
     const numbersOf = (some: readonly FoundShape[]) =>
       some.flatMap(({ net }) => net?.number || []).sort((a, b) => a - b);
     const all = numbersOf(pointedAt ? [...selection, pointedAt] : selection);

@@ -86,12 +86,15 @@ struct Camera {
   image: u32,
   // How many of the frames before can be used, and all of their cameras.
   oldCount: u32,
-  // How bright everything is that isn't part of the highlighted net. It is 1 if there is none.
+  // How much of everything shows that isn't part of the highlighted net. The rest is background. It is 1
+  // if there is no net.
   others: f32,
   // The same for average colors. If the net is a large one, they are as dark as they should be.
   averages: f32,
   // How much white the highlighted net gets, where everything else isn't darker.
   glow: f32,
+  // How bright the highlighted net is where something covers it.
+  covered: f32,
   @align(16) old: array<OldCamera, ${OLD_FRAMES}>,
 }
 struct OldCamera {
@@ -415,11 +418,17 @@ fn intersectCell(ray: Ray, cell: Cell, bounds: Span) -> Hit {
   return hit;
 }
 
+// If this isn't 0, rays only find shapes on these rails of a cell: 1 for the lower one, plus 2 for the
+// upper one.
+var<private> onlyRails = 0u;
+
 // Tests the rectangles of one layer, extruded to the heights that the slab covers.
 fn intersectRects(ray: Ray, first: u32, count: u32, layer: u32, slab: Span,
                   hit: ptr<function, Hit>) {
   for (var i = first; i < first + count; i++) {
     let rect = rects[i];
+    let rails = (rect.x >> 31) | ((rect.y >> 31) << 1);
+    if (HAS_NET && onlyRails != 0 && (rails & onlyRails) == 0) { continue; }
     let span = clipToRect(ray, corner(rect.x), corner(rect.y), slab);
     // A span that starts at 0 means the camera is inside the shape. Look through it.
     if (span.near <= span.far && span.near < (*hit).distance && span.near > 0) {
@@ -587,6 +596,10 @@ fn intersectPlaced(ray: Ray, level: i32, index: u32, row: i32, noise: f32, span:
   let cell = cells[(bits >> 2) & 0xfff];
   let space = vec2f(startOf(index), startOfRow(row));
   let flip = vec2<bool>((bits & 1) != 0, (bits & 2) != 0);
+  if (isNetAlone()) {
+    onlyRails = railsInNet(index, row, flip.y);
+    if (onlyRails == 0) { return; }
+  }
   if (level >= 0) {
     intersectColumns(ray, cell, u32(level), index, row, space, flip, noise, span, nearest);
     return;
@@ -953,6 +966,7 @@ fn intersectPieces(ray: Ray, index: u32, lists: Lists, bin: vec2i, corner: vec2f
   for (; next < end; next++) {
     let piece = pieceAt(firstPiece, next);
     if (bitsOf(piece, firstColumnBit, ${TILE_BITS} - bits) != u32(bin.x)) { break; }
+    if (isNetAlone() && netBit(piece.y) == 0) { continue; }
     let low = vec2u(bitsOf(piece, 0, bits), bitsOf(piece, bits, bits));
     let high = vec2u(bitsOf(piece, 2 * bits, bits), bitsOf(piece, 3 * bits, bits)) + 1;
     let hit = intersectBox(ray, index, corner + vec2f(low), corner + vec2f(high), inside);
@@ -964,6 +978,11 @@ fn intersectPieces(ray: Ray, index: u32, lists: Lists, bin: vec2i, corner: vec2f
   }
   if (nearest.surface == 0) { return Nearest(reach, 0); }
   return nearest;
+}
+
+// Whether everything else has faded away, so that rays have to go through it.
+fn isNetAlone() -> bool {
+  return HAS_NET && camera.others == 0;
 }
 
 // IS_NET if the second number of a wire or piece says that it is part of the highlighted net.
@@ -1033,15 +1052,19 @@ fn intersectTrack(ray: Ray, index: u32, lists: Lists, track: u32, center: f32, o
   }
 
   // The ray hits that wire, or else the next one in its direction. If the camera is inside
-  // the first wire, look through it.
+  // the first wire, look through it. There can be any number of wires that have faded away.
   let forward = ray.direction[along] > 0;
-  for (var i = 0; i < 2; i++) {
+  let isAlone = isNetAlone();
+  for (var i = 0; i < 2 || isAlone; i++) {
     let place = firstWire + found * 2;
     let second = loose[place + 1];
     let ends = vec2i(startOfWire(place), i32(second & ${WIRE_END})) + origin;
     let low = f32(ends.x);
     let high = f32(ends.y);
-    if (select(high >= b, low <= b, forward) && select(low <= a, high >= a, forward)) {
+    let isNear = select(high >= b, low <= b, forward);
+    if (isAlone && !isNear && i > 0) { break; }
+    let isSeen = !isAlone || netBit(second) != 0;
+    if (isSeen && isNear && select(low <= a, high >= a, forward)) {
       var hit = Nearest(0, 0);
       if (second >= 0x80000000) {
         hit = intersectRun(ray, index, lists, center, ends, a);
@@ -1224,7 +1247,7 @@ fn blendLayers(ray: Ray, width: f32, level: u32, noise: f32) -> Nearest {
 fn highlighted(color: vec3f, light: f32, shares: vec2f) -> vec3f {
   if (!HAS_NET) { return color; }
   let net = saturate(shares.y / max(shares.x, 1e-3));
-  return mix(camera.others * color, brighten(color, light, camera.glow), net);
+  return mix(faded(color, camera.others), brighten(color, light, camera.glow), net);
 }
 // Which of the maps near the camera fits to a pixel of this width. If none does, it is their number.
 fn nearLevelAt(width: f32, noise: f32) -> u32 {
@@ -1248,7 +1271,7 @@ fn coveredShare(ray: Ray, distance: f32, index: u32, firstLevel: u32, along: vec
   let point = ray.origin.xy + distance * ray.direction.xy;
   for (var level = firstLevel; level < nearMaps.count; level++) {
     let shares = nearShares(level, point, index, ofNet, along, across);
-    if (shares.x >= 0) { return shares; }
+    if (shares.x >= 0) { return select(shares, shares.yy, isNetAlone()); }
   }
   let place = (point + vec2f(cameraCorner() - coverage.list[index].corner)) / coverage.size;
   if (any(place < vec2f(0)) || any(place > vec2f(1))) { return vec2f(0); }
@@ -1259,9 +1282,8 @@ fn coveredShare(ray: Ray, distance: f32, index: u32, firstLevel: u32, along: vec
     shares.y = textureSampleGrad(coverageMaps, smoothly, place, ofNet - 1, along / coverage.size,
                                  across / coverage.size).x;
   }
-  return shares;
+  return select(shares, shares.yy, isNetAlone());
 }
-
 fn litColor(layer: u32, side: u32) -> vec3f {
   return shade((layer + 1) | (side << 8));
 }
@@ -1347,8 +1369,10 @@ fn packHit(nearest: Nearest, pixel: vec2u) -> u32 {
 @group(3) @binding(0) var traced: texture_2d_array<u32>;
 
 const BACKGROUND = vec3f(14, 17, 22) / 255;
-// How bright the net is where something covers it.
-const COVERED_NET = 0.3;
+// A linear color, with some of the background showing through.
+fn faded(color: vec3f, share: f32) -> vec3f {
+  return mix(pow(BACKGROUND, vec3f(2.2)), color, share);
+}
 ${LIGHT}
 fn layerColor(surface: u32) -> vec3f {
   return unpack4x8unorm(layers[(surface & 0xff) - 1].color).zyx;
@@ -1369,17 +1393,17 @@ fn shade(surface: u32) -> vec3f {
 fn shadeHit(hit: u32) -> vec3f {
   if ((hit & IS_PACKED_COLOR) != 0) {
     let color = vec3f((vec3u(hit) >> vec3u(10, 5, 0)) & vec3u(31)) / 31;
-    return camera.averages * pow(color, vec3f(2.2));
+    return faded(pow(color, vec3f(2.2)), camera.averages);
   }
   let color = shade(hit & 0x7ff);
-  if ((hit & IS_COVERED) != 0) { return COVERED_NET * color; }
+  if ((hit & IS_COVERED) != 0) { return camera.covered * color; }
   return highlightedSurface(color, hit);
 }
 
 // The color of a surface, given that without a highlight. The background is always the same.
 fn highlightedSurface(color: vec3f, surface: u32) -> vec3f {
   if (surface == 0) { return color; }
-  if ((surface & IS_NET) == 0) { return camera.others * color; }
+  if ((surface & IS_NET) == 0) { return faded(color, camera.others); }
   return brighten(color, lightOn((surface >> 8) & 7), camera.glow);
 }
 @vertex
@@ -1479,7 +1503,7 @@ fn showMain(@builtin(position) position: vec4f) -> @location(0) vec4f {
 @group(2) @binding(0) var<storage, read_write> baked: array<Column>;
 struct Baking {
   // Shapes on these rails are part of the highlighted net: 1 for the lower one, plus 2 for the upper
-  // one. All others can be darker, or these brighter, as in Camera.
+  // one. Less of all others can show, or these can be brighter, as in Camera.
   rails: u32,
   others: f32,
   glow: f32,
@@ -1564,7 +1588,7 @@ fn bakeMain(@builtin(global_invocation_id) id: vec3u) {
     let under = traceAmongCopies(rayFrom(vec3f(point, cell.bottom - 1), upwards), cell);
     if (under.surface != 0) {
       let light = lightOn((under.surface >> 8) & 7);
-      below += vec4f(bakedColor(shade(under.surface), light, under.surface), 1);
+      below += vec4f(bakedColor(shade(under.surface), light, under.surface, shade(0)), 1);
     }
   }
   height /= f32(STRAIGHT_RAYS);
@@ -1601,14 +1625,13 @@ fn bakeMain(@builtin(global_invocation_id) id: vec3u) {
 // The color of a surface without light, and a 1 to count it. The background shows through
 // gaps. It gets no light either, so cancel the light that it will get.
 fn unlit(surface: u32, side: u32) -> vec4f {
-  var color = BACKGROUND / lightOn(side);
-  if (surface != 0) { color = layerColor(surface); }
-  return vec4f(bakedColor(pow(color, vec3f(2.2)), 1, surface), 1);
+  let ground = pow(BACKGROUND / lightOn(side), vec3f(2.2));
+  if (surface == 0) { return vec4f(ground, 1); }
+  return vec4f(bakedColor(pow(layerColor(surface), vec3f(2.2)), 1, surface, ground), 1);
 }
 
-fn bakedColor(color: vec3f, light: f32, surface: u32) -> vec3f {
-  if (surface == 0) { return color; }
-  if (((surface / ON_LOW_RAIL) & baking.rails) == 0) { return baking.others * color; }
+fn bakedColor(color: vec3f, light: f32, surface: u32, ground: vec3f) -> vec3f {
+  if (((surface / ON_LOW_RAIL) & baking.rails) == 0) { return mix(ground, color, baking.others); }
   return brighten(color, light, baking.glow);
 }
 `;

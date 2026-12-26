@@ -78,7 +78,7 @@ export class Tools {
 export function isShortcut({ ctrlKey, altKey, metaKey, repeat, target }: KeyboardEvent): boolean {
   if (ctrlKey || altKey || metaKey || repeat) return false;
   const { tagName, type, isContentEditable } = (target ?? {}) as Partial<HTMLInputElement>;
-  // Letters choose something in a menu. Checkboxes and buttons don't need them.
+  // Letters choose something in a menu. Checkboxes, sliders and buttons don't need them.
   if (isContentEditable || tagName === "SELECT" || tagName === "TEXTAREA") return false;
-  return tagName !== "INPUT" || type === "checkbox" || type === "file";
+  return tagName !== "INPUT" || ["checkbox", "range", "file"].includes(type ?? "");
 }
