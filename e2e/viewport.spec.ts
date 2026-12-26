@@ -115,6 +115,18 @@ function fact(page: Page, name: string, part = statistics(page)) {
   return part.locator("dl > div", { has: term }).getByRole("definition");
 }
 
+const INVERTER = "INVx1_ASAP7_75t_R";
+
+/** A file with ASAP7's inverter, copied from the library, besides other cells. */
+function withInverter(cells: Record<string, number[][]>): Buffer {
+  const library = gunzipSync(readFileSync("public/pdks/asap7/cells.gds.gz"));
+  const start = library.indexOf(Buffer.from(cellStart(INVERTER)));
+  const inverter = library.subarray(start, library.indexOf(Buffer.from(cellEnd), start));
+  const file = gdsFile(cells, 0.25);
+  const end = gdsFile({}).length - END.length;
+  return Buffer.concat([file.slice(0, end), inverter, file.slice(end)]);
+}
+
 const toolBar = (page: Page) => page.getByRole("toolbar", { name: "Tools" });
 const button = (page: Page, name: string) =>
   toolBar(page).getByRole("button", { name, exact: true });
@@ -651,20 +663,14 @@ test("finds standard cells below other shapes", async ({ page }) => {
   await page.goto("/");
   await expect(fact(page, "Standard cells")).toBeVisible();
   // Rows of ASAP7's inverters, copied from the library, below a plate of M4.
-  const inverter = "INVx1_ASAP7_75t_R";
-  const library = gunzipSync(readFileSync("public/pdks/asap7/cells.gds.gz"));
-  const start = library.indexOf(Buffer.from(cellStart(inverter)));
-  const cell = library.subarray(start, library.indexOf(Buffer.from(cellEnd), start));
   const cells = Array.from({ length: 240 }, (_, i) => {
     const [x, row] = [(i % 20) * 648, Math.floor(i / 20)];
     const isFlipped = row % 2 === 1;
     const y = (row + (isFlipped ? 1 : 0)) * 1080;
-    return named(`u_${i}`, reference(inverter, x, y, { mirrored: isFlipped }));
+    return named(`u_${i}`, reference(INVERTER, x, y, { mirrored: isFlipped }));
   });
   const plate = named("clk", rect(40, -2000, -2000, 15_000, 15_000));
-  const top = gdsFile({ top: [...cells, plate] }, 0.25);
-  const end = gdsFile({}).length - END.length;
-  const buffer = Buffer.concat([top.slice(0, end), cell, top.slice(end)]);
+  const buffer = withInverter({ top: [...cells, plate] });
   await page.getByLabel("GDSII file").setInputFiles({ name: "cells.gds", mimeType: "", buffer });
   await expect(fact(page, "Standard cells")).toHaveText("240");
   await settle(page);
@@ -695,7 +701,7 @@ test("finds standard cells below other shapes", async ({ page }) => {
   await expect(known("Standard cell")).toHaveCount(0);
   await page.mouse.down();
   await page.mouse.up();
-  await expect(known("Standard cell")).toHaveText(inverter);
+  await expect(known("Standard cell")).toHaveText(INVERTER);
   await expect(known("Size")).toHaveText("162 nm × 270 nm");
   const name = await known("Instance").innerText();
   expect(name).toMatch(/^u_\d+$/);
@@ -713,7 +719,7 @@ test("finds standard cells below other shapes", async ({ page }) => {
   // Without the shape that was clicked, the cell is still there.
   const layer = await known("Layer").innerText();
   await page.getByRole("checkbox", { name: layer, exact: true }).uncheck();
-  await expect(known("Standard cell")).toHaveText(inverter);
+  await expect(known("Standard cell")).toHaveText(INVERTER);
   await page.getByRole("checkbox", { name: layer, exact: true }).check();
 
   // More cells and a net can be selected together.
@@ -823,6 +829,127 @@ test("chooses tools with keys and buttons, and moves the camera to what is selec
     await button(page, name).click({ trial: true });
   }
   await expect(page.getByLabel("PDK")).toBeInViewport({ ratio: 1 });
+});
+
+test("shows what is connected to a cell, and grows the selection along nets", async ({ page }) => {
+  await warmUpGpu(page);
+  await captureFrames(page);
+  await page.goto("/");
+  await expect(fact(page, "Standard cells")).toBeVisible();
+  // Seven of ASAP7's inverters in a row. The first one drives three, and the last of those the rest.
+  const nets = { n1: [0, 1, 2, 3], n2: [3, 4, 5, 6] };
+  const [input, output] = [
+    [188, 546],
+    [542, 458],
+  ];
+  const around = (layer: number, x: number, y: number, size: number) =>
+    rect(layer, x - size, y - size, x + size, y + size);
+  const wires = Object.entries(nets).flatMap(([name, ends], i) => {
+    const line = 1400 + i * 200;
+    const places = ends.map((cell, i) => {
+      const [x, y] = i === 0 ? output : input;
+      return [cell * 648 + x, y];
+    });
+    const across = places.map(([x]) => x);
+    return [
+      ...places.flatMap(([x, y]) => [
+        ...[around(21, x, y, 8), around(20, x, y, 8), around(25, x, y, 8)],
+        ...[rect(30, x - 20, y - 20, x + 20, line + 20), around(35, x, line, 20)],
+      ]),
+      named(
+        name,
+        rect(40, Math.min(...across) - 20, line - 20, Math.max(...across) + 20, line + 20),
+      ),
+    ];
+  });
+  const cells = Array.from({ length: 7 }, (_, i) =>
+    named(`u_${i}`, reference(INVERTER, i * 648, 0)),
+  );
+  // As much below the cells as above them, so that they are in the middle.
+  const below = rect(40, 0, -540, 96, -500);
+  const buffer = withInverter({ top: [...cells, ...wires, below] });
+  await page.getByLabel("GDSII file").setInputFiles({ name: "chain.gds", mimeType: "", buffer });
+  await expect(fact(page, "Standard cells")).toHaveText("7");
+  await settle(page);
+
+  const selected = page.getByRole("region", { name: "Selection" });
+  const list = selected.getByRole("list", { name: "Connected" });
+  const [drivers, loads] = [/^Drivers/, /^Loads/].map((name) =>
+    toolBar(page).getByRole("button", { name }),
+  );
+  const pick = async () => {
+    await page.keyboard.press("Escape");
+    await page.mouse.click(CENTER.x, CENTER.y);
+    await expect(fact(page, "Instance", selected)).toHaveText("u_3");
+  };
+  await expect(loads).toBeDisabled();
+  await page.keyboard.press("c");
+  await pick();
+  await expect(drivers).toHaveText(/\+1 /);
+  await expect(loads).toHaveText(/\+3 /);
+  await expect(list).toHaveCount(0);
+
+  // What is connected gets brighter, but not as bright as if it were selected.
+  await pointAway(page);
+  await settle(page);
+  await page.evaluate(async () => {
+    window.savedFrame = await window.readFrame();
+  });
+  await page.keyboard.press("x");
+  await expect(list.getByRole("listitem")).toHaveText([/^Y.*n2/, /^A.*n1/]);
+  await settle(page);
+  expect(await differenceFromSaved(page)).toBeGreaterThan(0.05);
+  await page.keyboard.press("x");
+  await expect(list).toHaveCount(0);
+  await settle(page);
+  expect(await differenceFromSaved(page)).toBeLessThan(0.01);
+  await page.keyboard.press("x");
+
+  // Only the driver is added, and not what else it goes to.
+  await page.keyboard.press("q");
+  await expect(selected.getByRole("heading").first()).toHaveText(/^3 selected/);
+  for (const name of ["u_0", "u_3", "n1"]) {
+    await expect(
+      selected.getByRole("button", { name: `Deselect ${name}`, exact: true }),
+    ).toBeVisible();
+  }
+  // Nothing drives the net at its input.
+  await expect(drivers).toHaveText(/\+1 net /);
+  await loads.click();
+  // The other two at n1 as well.
+  await expect(selected.getByRole("heading").first()).toHaveText(/^9 selected/);
+
+  // With a lower limit, it asks first.
+  const settings = page.getByRole("region", { name: "Nets" });
+  const limit = settings.getByRole("spinbutton", { name: "Ask before adding more than" });
+  await limit.fill("0");
+  await expect(limit).toHaveJSProperty("validity.valid", false);
+  await limit.fill("2");
+  await limit.blur();
+  await pick();
+  await expect(loads).toHaveText(/>2 /);
+  await page.keyboard.press("e");
+  const question = page.getByRole("status");
+  await expect(question).toHaveText(/^This adds 3 cells/);
+  await expect(fact(page, "Instance", selected)).toHaveText("u_3");
+  await page.keyboard.press("e");
+  await expect(selected.getByRole("heading").first()).toHaveText(/^5 selected/);
+  await expect(question).toHaveCount(0);
+
+  // A net can be selected in the list, and then be excluded.
+  await pick();
+  await list.getByRole("button", { name: /n2/ }).click();
+  await expect(fact(page, "Net", selected)).toHaveText("n2");
+  await expect(list.getByRole("listitem")).toHaveCount(4);
+  await selected.getByRole("button", { name: "Don’t follow it" }).click();
+  await pick();
+  await expect(loads).toBeDisabled();
+  await expect(drivers).toBeEnabled();
+  await settings.getByRole("button", { name: "Follow n2 again" }).click();
+  await expect(loads).toBeEnabled();
+
+  await page.reload();
+  await expect(limit).toHaveValue("2");
 });
 
 test("highlights a whole supply, which is too large to follow, near and far", async ({ page }) => {
@@ -1313,7 +1440,7 @@ test("has a panel with settings on the left, and says what is going on without i
   await expect(fact(page, "Image")).toHaveText("1000 × 700");
   const settings = page.getByRole("complementary", { name: "Settings" });
   const sections = settings.getByRole("heading", { level: 2 });
-  await expect(sections).toHaveText(["File", "Highlighting", "Layers"]);
+  await expect(sections).toHaveText(["File", "Highlighting", "Layers", "Nets"]);
   const edge = page.getByRole("separator", { name: "Width of Settings" });
   await page.mouse.move(LEFT, 300);
   await page.mouse.down();
@@ -1341,7 +1468,7 @@ test("has a panel with settings on the left, and says what is going on without i
   await expect(page.getByRole("alert").filter({ hasText: "notes.gds" })).toBeVisible();
   await page.reload();
   await page.getByRole("button", { name: "Show Settings" }).click();
-  await expect(sections).toHaveText(["File", "Highlighting", "Layers"]);
+  await expect(sections).toHaveText(["File", "Highlighting", "Layers", "Nets"]);
   await expect(settings.getByRole("slider")).toHaveValue("55");
   await expect(fact(page, "Image")).toHaveText("1052 × 700");
 });

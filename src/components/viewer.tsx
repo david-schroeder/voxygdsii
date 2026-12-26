@@ -97,6 +97,9 @@ export function Viewer({ designs }: Props) {
   // This also has to happen while the panel with the setting is collapsed.
   useEffect(() => viewport?.setRestOpacity(restOpacity / 100), [viewport, restOpacity]);
 
+  const [storedNets, storeNets] = useStored("nets");
+  useEffect(() => viewport?.setNetSettings(storedNets), [viewport, storedNets]);
+
   const shownPdk = view?.pdk;
   useEffect(() => {
     if (!viewport || !shownPdk) return;
@@ -144,6 +147,8 @@ export function Viewer({ designs }: Props) {
           designs={designs}
           restOpacity={restOpacity}
           onRestOpacity={(percent) => storeOpacity(`${percent}`)}
+          viewport={viewport}
+          onNetSettings={(settings) => storeNets(JSON.stringify(settings))}
           file={opened && opened.pdk === shownPdk ? opened.file : null}
           onOpenFile={openFile}
           onSelectPdk={(pdk) => setSelection(defaultOf(pdk, designs))}

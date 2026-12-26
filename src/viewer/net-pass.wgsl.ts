@@ -66,6 +66,12 @@ fn isBehind(point: FacePoint, extra: f32) -> bool {
   let isSimilar = (hit & IS_PACKED_COLOR) != 0 || (hit & 0xff) == (point.surface & 0xff);
   return point.distance > distanceOf(hit) * (1 + select(MARGIN, WIDE_MARGIN, isSimilar)) + extra;
 }
+
+// Whether the image shows something there that is highlighted, even if it only shines through.
+fn isHighlighted(point: FacePoint) -> bool {
+  let hit = textureLoad(traced, vec2i(point.position.xy), 0).x;
+  return (hit & (IS_PACKED_COLOR | IS_NET)) == IS_NET;
+}
 `;
 
 /** Draws the boxes of a net into what the rays of a frame have hit. */

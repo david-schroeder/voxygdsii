@@ -14,6 +14,7 @@ import type { DesignPlan } from "./design.worker";
 import type { Box } from "./drawings";
 import type { FrameTime } from "./frame-history";
 import { Glow } from "./glow";
+import { Look as BoxLook, LOOK_SHIFT } from "./glow.wgsl";
 import { GpuTimer } from "./gpu-timer";
 import { Highlight } from "./highlight";
 import type { Layout } from "./layout";
@@ -64,6 +65,11 @@ const OUT_OF_REACH = 1e9;
 const [TRACE, SHADE, SHOW] = [0, 1, 2];
 /** How bright the selection is where something covers it, as a linear color, if that shows as usual. */
 const COVERED_BRIGHTNESS = 0.3;
+/**
+ * How bright what is connected to the selection is, on the way from everything else to the selection, as a
+ * linear color.
+ */
+const SOFT_SHARE = 0.25;
 /** How much of everything else shows as usual while something is selected. */
 export const REST_OPACITY = 0.3;
 /** So many frames can wait for the GPU, so that it always has something to do. */
@@ -863,10 +869,32 @@ export class Raytracer {
     this.redraw();
   }
 
-  /** Brightens these boxes, or none, in the image that is there and in all that follow. */
-  brighten(layers: LayerBoxes[]): void {
-    const { scene } = this;
-    if (this.glow.set(scene ? layers.map((own) => this.describe(own, scene)) : [])) this.redraw();
+  /**
+   * Brightens these boxes, or none, in the image that is there and in all that follow. The softer ones are
+   * less bright. If `fadeOthers` has made everything else dark, they are between that and the selection.
+   */
+  brighten(layers: LayerBoxes[], softer: LayerBoxes[]): void {
+    const { scene, restOpacity } = this;
+    const { others } = this.look;
+    const share = (others + (1 - others) * SOFT_SHARE) ** (1 / 2.2);
+    const lookOf = (color: number) => {
+      if (restOpacity === null) return color | (BoxLook.soft << LOOK_SHIFT);
+      const channels = [16, 8, 0].map(
+        (bits) => Math.round(((color >> bits) & 0xff) * share) << bits,
+      );
+      return channels.reduce((all, channel) => all | channel, BoxLook.plain << LOOK_SHIFT);
+    };
+    // Where two are at the same place, the first one shows.
+    const all = scene
+      ? [
+          ...layers.map((own) => this.describe(own, scene)),
+          ...softer.map((own) => {
+            const layer = this.describe(own, scene);
+            return { ...layer, color: lookOf(layer.color) };
+          }),
+        ]
+      : [];
+    if (this.glow.set(all)) this.redraw();
   }
 
   /** Draws what is over the image again. */

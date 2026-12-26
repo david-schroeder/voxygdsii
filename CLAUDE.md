@@ -57,6 +57,8 @@ To launch the app and look at it, use the `run-viewer` skill.
     `net-finder.ts` everything that is connected to it. `placed-shapes.ts` finds the shapes at a place for
     both, with `tiled-shapes.ts` for what is outside the cells. `shape-names.ts` finds the names of nets
     and instances. `store-for-test.ts` sorts layouts without a GPU, so that tests can use them.
+  - `connections.ts` finds what is at the pins of cells and nets, and what comes next to a selection.
+    `net-settings.ts` has the limits for that.
   - `pins.ts` finds the labels on the pins of standard cells. `named-layers.ts` tells which layers labels
     belong to.
   - `large-nets.ts` finds nets like those of power once, after a layout is shown, and numbers their
@@ -301,6 +303,15 @@ To launch the app and look at it, use the `run-viewer` skill.
 - **From afar, a large net has maps and columns of its own**, next to those of all shapes, until it is
   deselected. Rays blend by both shares. Columns have four versions: with none, one or both of the rails
   in the net. Compare them with the real shapes like the others.
+- **Growing stops at pins, not at nets.** Nets of the clock tree look like all others, but clock pins are known.
+  `Tech.pins` has what they do, and unit tests compare it with the LEF and Liberty files. `Connections.grow`
+  goes one cell further, in one direction. Going back, it only takes the drivers, or else every net would add
+  all of its loads. Cells that the user has clicked aren't ends, even if they are registers.
+- **Nothing is searched next to the selection before large nets are known.** The search could end up in the
+  supplies otherwise. `Viewport.explore` starts again whenever the selection or a limit changes. Most of the
+  time, it is done before the next image, and else it goes on in short steps.
+- **What is connected is drawn over the image** by `Glow`, so it takes no rays. Cells and nets share the
+  shapes of pins, and those of the selection win.
 - **Names are points in shapes of the file.** Boxes and wires don't know their names, because loading
   merges and cuts them. Most nets only keep one, because the search finds the rest. Nets that are too
   large for that keep one per stretch of each line.

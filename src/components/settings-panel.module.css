@@ -44,6 +44,59 @@
   color: var(--muted);
 }
 
+.sections h3 {
+  margin: 0.625rem 0 0.25rem;
+  font-size: 0.75rem;
+  font-weight: 600;
+}
+
+.sections p {
+  margin: 0.375rem 0 0;
+  line-height: 1.5;
+  color: var(--muted);
+}
+
+.sections .number {
+  display: flex;
+  gap: 0.5rem;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 0.25rem;
+  color: var(--muted);
+}
+
+.sections input[type="number"] {
+  width: 4.75rem;
+  padding: 0.1rem 0.3rem;
+  font: inherit;
+  font-variant-numeric: tabular-nums;
+  color: var(--foreground);
+  text-align: right;
+  background: #1c222b;
+  border: 1px solid #343c48;
+  border-radius: 4px;
+}
+
+.sections input[type="number"]:invalid {
+  border-color: #ff9d8a;
+}
+
+.sections .barred {
+  gap: 0.5rem;
+  justify-content: space-between;
+}
+
+.barred span {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+/* Unlike those of layers, it is always there. */
+.sections .barred button {
+  position: static;
+  opacity: 1;
+}
+
 .sections label > span:has(> span) {
   display: flex;
   justify-content: space-between;

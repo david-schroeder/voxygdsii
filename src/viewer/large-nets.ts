@@ -104,6 +104,31 @@ export class LargeNets {
     return name;
   }
 
+  /** The box around the copies of macros that a net is in. Null if it is also outside of them. */
+  extentOf(net: number): Box | null {
+    const { meanings, rails, shapes } = this;
+    const extent: Box = [Infinity, Infinity, -Infinity, -Infinity];
+    const add = ([x0, y0, x1, y1]: Box) => {
+      extent[0] = Math.min(extent[0], x0);
+      extent[1] = Math.min(extent[1], y0);
+      extent[2] = Math.max(extent[2], x1);
+      extent[3] = Math.max(extent[3], y1);
+    };
+    for (let at = 0; at < meanings.length; at++) {
+      if (meanings[at] !== net) continue;
+      const copy = Math.floor(at / PER_COPY) - 1;
+      if (copy < 0) return null;
+      add(shapes.boxOfCopyAt(copy));
+    }
+    for (let at = 0; at < rails.length; at += RAIL.numbers) {
+      if (rails[at + RAIL.net] !== net) continue;
+      const row = rails[at + RAIL.place] >> 1;
+      add(shapes.spaceOf(rails[at + RAIL.first], row));
+      add(shapes.spaceOf(rails[at + RAIL.end] - 1, row));
+    }
+    return extent;
+  }
+
   /** What the raytracer needs to highlight these nets together. */
   marksOf(nets: number[]): NetMarks {
     const { meanings, rails } = this;

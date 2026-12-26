@@ -73,7 +73,8 @@ active tool turns it off, so that clicks do nothing.
 All else gets darker while something is selected, and the selection shines through what covers it. Turn off
 **Darken rest** (D) to keep the rest as it is. The selection is brighter then. **Opacity of the rest** in
 the settings chooses how dark it gets. With 0%, there is only the selection. **Zoom to selection** (F)
-moves the camera to everything that is selected, without turning it. Large nets count as the whole layout.
+moves the camera to everything that is selected, without turning it. A supply that is only inside of large
+blocks that repeat, like SRAMs, counts as those blocks, and any other as the whole layout.
 The panel on the right lists what is selected, and can deselect it as well.
 
 For the latest one, the panel tells the layer, size and position in the file, and which standard cell or repeated
@@ -85,6 +86,27 @@ starting at the power rails of standard cells and at names like VDD or VSS. That
 seconds, while you can look around already. Afterwards, the whole supply is highlighted a moment after the
 shape that you point at, but it doesn't shine through what covers it. Other nets with more than 20,000
 shapes aren't followed, so only the shape itself is highlighted.
+
+### Following signals
+
+**Connected** (X) also highlights what is connected to the selection, less bright: the cells that a net goes
+to, or the nets at a cell's pins. The panel on the right lists them with the names of the pins. A click there
+selects one instead, and Shift + click adds it.
+
+**Drivers** (Q) and **Loads** (E) let the selection grow. Drivers adds the cells that drive it, and Loads
+those that it goes to, with the nets on the way. Every press goes one cell further, and the buttons tell how
+many cells that would add. Drivers doesn't add what else the drivers go to.
+
+So that this doesn't end up in the whole chip, it ends at some places. **Nets** in the settings has the rules:
+
+- Flip-flops and latches are added, but it doesn't go on behind them. Click one to go on from there.
+- It doesn't go through clock and reset pins, so it stays out of the clock tree.
+- It never follows supplies, nets with too many shapes, or nets that you exclude with **Don't follow it** in
+  their details.
+- If a press would add more than 200 cells, it tells how many, and only adds them if you press again. It never
+  adds more than 5,000 at once.
+
+This only knows standard cells, so it ends at blocks like SRAMs. What each pin does comes from the PDK.
 
 ### Controls
 
@@ -98,6 +120,8 @@ shapes aren't followed, so only the shape itself is highlighted.
 | S, N, C                  | Choose a tool, or hold it down to use it for a moment |
 | D                        | Darken what isn't selected, or not                    |
 | F                        | Zoom to what is selected                              |
+| X                        | Highlight what is connected, or not                   |
+| Q, E                     | Also select the drivers, or the loads                 |
 | Escape                   | Deselect everything                                   |
 | R                        | Reset the view                                        |
 

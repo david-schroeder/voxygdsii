@@ -47,10 +47,10 @@ interface Open {
 }
 
 /**
- * Nets with more boxes than this are too large. With half as many, the search often ends before it finds
- * out that a net of power is one.
+ * Nets with more boxes than this are too large, unless the user chooses another limit. With half as many,
+ * the search often ends before it finds out that a net of power is one.
  */
-const MOST_BOXES = 20_000;
+export const MOST_BOXES = 20_000;
 /** Large nets have been recognized long before this many boxes. */
 const MOST_AGAIN = 500;
 /** Boxes that were cut into more parts than this are plates. */
@@ -62,6 +62,8 @@ export class NetFinder {
   /** Nets that don't have to be followed. Null until they are known. */
   large: LargeNets | null = null;
   names: NameFinder | null = null;
+  mostBoxes = MOST_BOXES;
+
   constructor(
     private readonly shapes: PlacedShapes,
     private readonly inCells: CellNets,
@@ -79,8 +81,8 @@ export class NetFinder {
     before: FoundNet | null = null,
   ): Generator<void, FoundNet | null> {
     if (before?.size === "whole") return before;
-    const isTooLarge = before !== null && countBoxes(before) > MOST_BOXES;
-    const mostBoxes = isTooLarge ? MOST_AGAIN : MOST_BOXES;
+    const isTooLarge = before !== null && countBoxes(before) > this.mostBoxes;
+    const mostBoxes = isTooLarge ? MOST_AGAIN : this.mostBoxes;
     const { neighbors, layers } = this.inCells;
     if (!neighbors.has(layer)) return null;
     const { large } = this;

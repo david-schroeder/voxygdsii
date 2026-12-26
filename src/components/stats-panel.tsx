@@ -4,12 +4,13 @@ import { totalTimeOf } from "@/viewer/frame-history";
 import type { Layout } from "@/viewer/layout";
 import { COPY_NUMBERS } from "@/viewer/macros";
 import type { LooseMemory } from "@/viewer/memory";
-import type { FoundShape } from "@/viewer/shape-finder";
+import { isSameGroup, type FoundShape, type Links } from "@/viewer/shape-finder";
 import type { Tool } from "@/viewer/tools";
 import type { Stats, View, Viewport } from "@/viewer/viewport";
 
 import { formatBytes, formatCount, formatExactLength, formatLength, formatTime } from "./format";
 import { FrameChart } from "./frame-chart";
+import { nameOfCell, nameOfNet } from "./names";
 import { SidePanel } from "./side-panel";
 import styles from "./stats-panel.module.css";
 
@@ -22,7 +23,8 @@ interface Props {
 
 /** How many missing cells to list by name. */
 const LISTED_NAMES = 20;
-
+/** The same for what is selected, and for what is connected to it. */
+const LISTED_SHAPES = 50;
 /** Tells what is selected, how fast the renderer is, what takes memory, and what is in the layout. */
 export function StatsPanel({ viewport, view }: Props) {
   return (
@@ -49,6 +51,8 @@ function Sections({ viewport, view }: { viewport: Viewport; view: View }) {
 /** What is selected, and what is known about the shape or the standard cell that was clicked last. */
 function Selection({ viewport, view }: { viewport: Viewport; view: View }) {
   const shapes = useSyncExternalStore(viewport.onSelection, viewport.getSelection);
+  const { links, isWaiting } = useSyncExternalStore(viewport.onSelection, viewport.getSurroundings);
+  const { showsConnected } = useSyncExternalStore(viewport.onHandling, viewport.getHandling);
   const latest = shapes.at(-1);
   if (!latest) {
     return (
@@ -74,26 +78,81 @@ function Selection({ viewport, view }: { viewport: Viewport; view: View }) {
       {shapes.length > 1 && (
         <>
           <ul className={styles.selected}>
-            {shapes.toReversed().map((shape, i) => {
-              const { name, kind } = titleOf(shape, view.layout);
-              const deselect = () => viewport.select(shapes.filter((other) => other !== shape));
-              return (
-                <li key={shapes.length - i}>
-                  <span>
-                    {name} <small>{kind}</small>
-                  </span>
-                  <button type="button" aria-label={`Deselect ${name}`} onClick={deselect}>
-                    ×
-                  </button>
-                </li>
-              );
-            })}
+            {shapes
+              .slice(-LISTED_SHAPES)
+              .toReversed()
+              .map((shape, i) => {
+                const { name, kind } = titleOf(shape, view.layout);
+                const deselect = () => viewport.select(shapes.filter((other) => other !== shape));
+                return (
+                  <li key={shapes.length - i}>
+                    <span>
+                      {name} <small>{kind}</small>
+                    </span>
+                    <button type="button" aria-label={`Deselect ${name}`} onClick={deselect}>
+                      ×
+                    </button>
+                  </li>
+                );
+              })}
+            {shapes.length > LISTED_SHAPES && (
+              <li>and {formatCount(shapes.length - LISTED_SHAPES)} more</li>
+            )}
           </ul>
           <h3>Latest {what}</h3>
         </>
       )}
-      <Details shape={latest} view={view} />
+      <Details shape={latest} view={view} viewport={viewport} />
+      {links && <Connected shape={latest} links={links} viewport={viewport} />}
+      {showsConnected && isWaiting && (
+        <p>What is connected shows up once the search for supplies has ended.</p>
+      )}
     </section>
+  );
+}
+
+/** Lists what a cell's pins are connected to, or the pins that a net goes to. A click selects it instead. */
+function Connected(props: { shape: FoundShape; links: Links; viewport: Viewport }) {
+  const { shape, links, viewport } = props;
+  const isCell = shape.wholeCell !== null;
+  // Supplies go nearly everywhere, and other nets of that size aren't followed.
+  if (!isCell && shape.net?.size !== "whole") return null;
+  const listed = links.links.slice(0, LISTED_SHAPES);
+  return (
+    <>
+      <h3>{isCell ? "Nets at its pins" : "Pins that it goes to"}</h3>
+      {listed.length === 0 && (
+        <p>
+          {isCell ? "It has none, apart from supplies." : "It doesn’t get to any standard cell."}
+        </p>
+      )}
+      <ul className={`${styles.selected} ${styles.links}`} aria-label="Connected">
+        {listed.map(({ pin, to }, i) => {
+          // Signals go from outputs to inputs.
+          const isAway = isCell === (pin.role === "output");
+          const name = isCell ? nameOfNet(to) : nameOfCell(to);
+          const isLarge = to.net !== null && to.net.size !== "whole";
+          return (
+            <li key={i}>
+              <button
+                type="button"
+                title={`${isCell ? "Net" : to.cell}. Click to select it instead, or with Shift as well.`}
+                onClick={({ shiftKey }) => viewport.pick(to, shiftKey)}
+              >
+                <small>{isCell ? pin.name : ""}</small>
+                <small>{isAway ? "→" : "←"}</small>
+                <span>
+                  {name} <small>{isCell ? (isLarge ? "large" : "") : pin.name}</small>
+                </span>
+              </button>
+            </li>
+          );
+        })}
+        {links.count > listed.length && (
+          <li>and {formatCount(links.count - listed.length)} more</li>
+        )}
+      </ul>
+    </>
   );
 }
 
@@ -108,49 +167,70 @@ function titleOf(shape: FoundShape, { library }: Layout) {
   const { name } = library.tech.layers[layer];
   switch (kindOf(shape)) {
     case "cell":
-      return { name: instance ?? cell, kind: instance ? cell : "Cell" };
+      return { name: nameOfCell(shape), kind: instance ? cell : "Cell" };
     case "net":
-      return { name: net!.name ?? "Unnamed", kind: net!.name ? "Net" : `Net on ${name}` };
+      return { name: nameOfNet(shape), kind: net!.name ? "Net" : `Net on ${name}` };
     case "shape":
       return { name, kind: "Shape" };
   }
 }
-function Details({ shape, view }: { shape: FoundShape; view: View }) {
-  const { tool, cell, blocks, instance, net, wholeCell, layer: index } = shape;
+function Details(props: { shape: FoundShape; view: View; viewport: Viewport }) {
+  const { shape, view, viewport } = props;
+  const { tool, cell, blocks, instance, net, wholeCell, isReached, layer: index } = shape;
+  const { barred } = useSyncExternalStore(viewport.onHandling, viewport.getHandling);
+  const isBarred = barred.some((own) => isSameGroup(own, shape));
   const layer = view.layout.library.tech.layers[index];
+  // Nets that were found through a cell have no shape that was clicked.
+  const isPlaced = !isReached || wholeCell !== null;
   const { size, position } = placeOf(wholeCell ? [wholeCell.space] : shape.boxes, view.layout);
   return (
     <>
       <dl>
-        <Fact name="Layer" hint={tool === "shape" ? undefined : "Of the shape that was clicked"}>
-          <span className={styles.swatch} style={{ background: layer.color }} />
-          {layer.name}
-        </Fact>
-        <Fact name="Size" hint="Along x and along y">
-          {size.map(formatExactLength).join(" × ")}
-        </Fact>
-        {!wholeCell && (
+        {!isReached && (
+          <Fact name="Layer" hint={tool === "shape" ? undefined : "Of the shape that was clicked"}>
+            <span className={styles.swatch} style={{ background: layer.color }} />
+            {layer.name}
+          </Fact>
+        )}
+        {isPlaced && (
+          <Fact name="Size" hint="Along x and along y">
+            {size.map(formatExactLength).join(" × ")}
+          </Fact>
+        )}
+        {isPlaced && !wholeCell && (
           <Fact name="Height" hint="Where the layer is, from the silicon">
             {[layer.bottom, layer.bottom + layer.thickness].map(formatExactLength).join(" to ")}
           </Fact>
         )}
-        <Fact name="Position" hint="Of the lower left corner in the file, along x and along y">
-          {position.map(formatExactLength).join(", ")}
-        </Fact>
+        {isPlaced && (
+          <Fact name="Position" hint="Of the lower left corner in the file, along x and along y">
+            {position.map(formatExactLength).join(", ")}
+          </Fact>
+        )}
         {net?.name && <Fact name="Net">{net.name}</Fact>}
         {(net?.size === "whole" || net?.size === "large") && net.cellCount > 0 && (
           <Fact name="Connected cells" hint="Standard cells that the net goes to">
             {formatCount(net.cellCount)}
           </Fact>
         )}
-        {cell !== null && <Fact name="Standard cell">{cell}</Fact>}
-        {instance !== null && <Fact name="Instance">{instance}</Fact>}
-        {blocks.length > 0 && (
+        {isPlaced && cell !== null && <Fact name="Standard cell">{cell}</Fact>}
+        {isPlaced && instance !== null && <Fact name="Instance">{instance}</Fact>}
+        {isPlaced && blocks.length > 0 && (
           <Fact name="Block" hint="A cell that the design has several times">
             {blocks.join(" › ")}
           </Fact>
         )}
       </dl>
+      {net?.size === "whole" && (
+        <button
+          type="button"
+          aria-pressed={isBarred}
+          title="“Drivers” and “Loads” end at this net then, like at supplies."
+          onClick={() => viewport.bar(shape, !isBarred)}
+        >
+          {isBarred ? "Follow it again" : "Don’t follow it"}
+        </button>
+      )}
       {net?.size === "unknown" && (
         <p>This net is large. The search for such nets is still running.</p>
       )}
@@ -322,7 +402,7 @@ function Contents({ view: { layout, content, pdk } }: { view: View }) {
         {flatCellCount > 0 && (
           <Fact
             name="Cells off the rows"
-            hint="They don’t line up with the others, so their shapes count as outside cells"
+            hint="They don’t line up with the others, so their shapes count as outside cells. The Cell tool finds them, too"
           >
             {formatCount(flatCellCount)}
           </Fact>

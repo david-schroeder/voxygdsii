@@ -299,6 +299,12 @@ test("starts at labels where there are no standard cells", () => {
   expect(nets.count).toBe(2);
   expect([1, 2].map((net) => nets.nameOf(net))).toEqual(["VDD!", "VDD!"]);
 
+  // The first one is also outside of the blocks, and the second one only in the last block.
+  expect(nets.extentOf(1)).toBeNull();
+  const [left, bottom] = layout.origin;
+  const last = [40_000 - left, 0 - bottom, 53_000 - left, COUNT * 200 + 100 - bottom];
+  expect(nets.extentOf(2)).toEqual(last);
+
   // The same number in the block's shapes stands for the first net in two copies, and for the second
   // in the other one.
   const [first, second] = [1, 2].map((net) => [...nets.marksOf([net]).masks]);

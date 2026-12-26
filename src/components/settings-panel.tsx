@@ -1,9 +1,10 @@
 import { useMemo, useRef } from "react";
 
 import { PDKS, type Pdk } from "@/pdk";
-import type { Content, View } from "@/viewer/viewport";
-
+import type { NetSettings } from "@/viewer/net-settings";
+import type { Content, View, Viewport } from "@/viewer/viewport";
 import { LayerList } from "./layer-list";
+import { NetSection } from "./net-section";
 import styles from "./settings-panel.module.css";
 import { SidePanel } from "./side-panel";
 
@@ -24,13 +25,16 @@ interface Props {
   /** How much shows of what isn't selected, in percent. */
   restOpacity: number;
   onRestOpacity: (percent: number) => void;
+  /** Null until the GPU is ready. */
+  viewport: Viewport | null;
+  onNetSettings: (settings: NetSettings) => void;
 }
-
 /** With more, the selection is hard to tell from the rest. */
 const MOST_OPACITY = 90;
 /** Lets the user choose what to show, and how. */
 export function SettingsPanel(props: Props) {
-  const { view, onHideLayers, restOpacity, onRestOpacity, ...file } = props;
+  const { view, onHideLayers, restOpacity, onRestOpacity, viewport, onNetSettings, ...file } =
+    props;
   return (
     <SidePanel title="Settings" side="left" minWidth={220} defaultWidth={272} maxWidth={420}>
       {view && (
@@ -54,15 +58,15 @@ export function SettingsPanel(props: Props) {
             </label>
           </section>
           <LayerList view={view} onHide={onHideLayers} />
+          {viewport && <NetSection viewport={viewport} onChange={onNetSettings} />}
         </div>
       )}
     </SidePanel>
   );
 }
 
-type FileProps = Omit<Props, "view" | "onHideLayers" | "restOpacity" | "onRestOpacity"> & {
-  view: View;
-};
+type FileProps = Pick<Props, "cellNames" | "designs" | "file"> &
+  Pick<Props, "onOpenFile" | "onSelectPdk" | "onSelectContent"> & { view: View };
 /** The PDK, and which of its layouts or the user's files to show. */
 function FileSection(props: FileProps) {
   const { view, cellNames, designs, file } = props;

@@ -85,6 +85,29 @@
   color: var(--foreground);
 }
 
+/* Each one is a button from side to side: the pin, which way signals go, and what is there. */
+.sections .links button {
+  display: flex;
+  flex: 1;
+  gap: 0.375rem;
+  padding: 0;
+  text-align: left;
+  background: none;
+  border: none;
+}
+
+.sections .links button:hover {
+  background: #1c222b;
+}
+
+.links button > small:first-child:empty {
+  display: none;
+}
+
+.links button > small:first-child {
+  min-width: 2.25rem;
+}
+
 /* Names can be long. */
 .selection dd,
 .selected span {

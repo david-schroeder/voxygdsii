@@ -5,6 +5,7 @@ import { PDKS, type Pdk } from "@/pdk";
 
 import type { CellLibrary } from "./cell-library";
 import { Clicks } from "./clicks";
+import type { Direction, Step } from "./connections";
 import { FrameHistory, type FrameTime } from "./frame-history";
 import { acquireGpu, type Gpu } from "./gpu";
 import { Hover, type Place } from "./hover";
@@ -16,16 +17,25 @@ import {
   type PartialDesign,
 } from "./load-design";
 import { loadCellLibrary } from "./load-library";
+import {
+  DEFAULT_NET_SETTINGS,
+  MOST_ADDED,
+  readNetSettings,
+  type NetSettings,
+} from "./net-settings";
 import { pageMemoryInUse, pageMemoryOf, type GpuMemory, type PageMemory } from "./memory";
 import { Previews } from "./previews";
 import { Raytracer, REST_OPACITY, type LayerBoxes } from "./raytracer";
 import { OLD_FRAMES } from "./raytracer.wgsl";
+import type { FoundNet } from "./net-finder";
 import { nameBuffers } from "./shape-names";
 import {
   groupOf,
   isSameGroup,
+  isSameNet,
   ShapeFinder,
   type FoundShape,
+  type Links,
   type Point,
   type SightLine,
 } from "./shape-finder";
@@ -47,6 +57,8 @@ const SEARCH_TIME = { drawing: 4, resting: 12 };
  * the mouse shouldn't just be passing over.
  */
 const LARGE_NET_DELAY = 120;
+/** Selecting something also looks for what is connected to it, for this long before the next image, in ms. */
+const EXPLORE_TIME = 6;
 /**
  * How long to follow the net that the mouse points at per frame, in ms. Some take several frames, and the
  * mouse shouldn't stutter while it crosses them.
@@ -88,7 +100,30 @@ export interface Handling {
   darkensRest: boolean;
   /** How much of it still shows then, from 0 to 1. */
   restOpacity: number;
+  /** Whether what is connected to the selection is highlighted a bit, too. */
+  showsConnected: boolean;
+  nets: NetSettings;
+  /** The nets that are never followed from one cell to the next. Those of power aren't either. */
+  barred: readonly FoundShape[];
 }
+
+/** What is connected to the selection. */
+export interface Surroundings {
+  /** Of what was selected last. Null if that isn't known yet, or not shown. */
+  links: Links | null;
+  /** What growing would add. Null if that isn't known yet. */
+  next: Record<Direction, Step | null>;
+  /**
+   * Where growing would add more cells than the user has allowed at once. It does that if it is asked
+   * again.
+   */
+  asked: Direction | null;
+  /** Whether this has to wait until nets like those of power are known. */
+  isWaiting: boolean;
+}
+const UNKNOWN: Surroundings = {
+  ...{ links: null, next: { drivers: null, loads: null }, asked: null, isWaiting: false },
+};
 /** What is highlighted as boxes. Shapes are the same objects as long as nothing changes. */
 interface Boxes {
   shapes: readonly FoundShape[];
@@ -178,7 +213,10 @@ export class Viewport {
   private readonly clicks: Clicks;
   private readonly hover: Hover;
   private readonly tools: Tools;
-  private handling: Handling = { tool: null, darkensRest: true, restOpacity: REST_OPACITY };
+  private handling: Handling = {
+    ...{ tool: null, darkensRest: true, restOpacity: REST_OPACITY, showsConnected: false },
+    ...{ nets: DEFAULT_NET_SETTINGS, barred: [] },
+  };
   private readonly handlingListeners = new Set<() => void>();
   private stopped = false;
   private pdk: Pdk | null = null;
@@ -195,6 +233,13 @@ export class Viewport {
   /** The latest one is last. No two of them have the same net or cell. */
   private selection: readonly FoundShape[] = [];
   private readonly selectionListeners = new Set<() => void>();
+  private surroundings: Surroundings = UNKNOWN;
+  /** Changes whenever what is around the selection has to be found again. */
+  private exploration = 0;
+  /** The nets and cells that are connected to the selection, if they are shown. */
+  private neighbors: readonly FoundShape[] = [];
+  /** The numbers of cells that were selected by growing. */
+  private grown = new Set<number>();
   /** What a click would select now. */
   private hovered: FoundShape | null = null;
   /** Where the mouse points at a net, and the search for the rest of it. */
@@ -207,6 +252,8 @@ export class Viewport {
   /** What stays as bright as it is while everything else is darker, and what gets brighter. */
   private kept: Boxes = { shapes: [], hidden: NONE };
   private brightened: Boxes = { shapes: [], hidden: NONE };
+  /** The same for what is connected to the selection. How bright that is depends on the opacity. */
+  private softened: Boxes & { opacity?: number | null } = { shapes: [], hidden: NONE };
   /** The large nets among them that rays highlight, or will once there are maps of them. */
   private litNets: { numbers: number[]; hidden: ReadonlySet<number> } = {
     numbers: [],
@@ -296,11 +343,112 @@ export class Viewport {
   select(shapes: readonly FoundShape[]): void {
     if (this.stopped || (shapes.length === 0 && this.selection.length === 0)) return;
     this.selection = shapes;
+    if (shapes.length === 0) this.grown.clear();
+    this.explore();
     this.highlight();
     this.outline();
     this.selectionListeners.forEach((listener) => listener());
   }
 
+  /**
+   * Selects something instead of everything else, as if it had been clicked. Or adds it to the selection, or
+   * removes it if it was selected.
+   */
+  pick(found: FoundShape, isMore: boolean): void {
+    // The user wants to go on from here.
+    if (found.wholeCell) this.grown.delete(found.wholeCell.index);
+    if (!isMore) return this.select([found]);
+    const others = this.selection.filter((shape) => !isSameGroup(shape, found));
+    this.select(others.length === this.selection.length ? [...others, found] : others);
+  }
+
+  /** What is connected to the selection. The same object until there is something new. */
+  readonly getSurroundings = (): Surroundings => this.surroundings;
+
+  /**
+   * Adds what drives the selection, or where it goes to. If these are more cells than the user has allowed at
+   * once, it only says so, and has to be called again.
+   */
+  grow(direction: Direction): void {
+    const { finder, surroundings, selection } = this;
+    const { next, asked } = surroundings;
+    const step = next[direction];
+    if (!finder || !step || (step.cells.length === 0 && step.nets.length === 0)) return;
+    if (step.cells.length > this.handling.nets.mostGrown && asked !== direction) {
+      this.surround({ asked: direction });
+      if (!step.isComplete) void this.countAll(finder, direction);
+      return;
+    }
+    if (!step.isComplete) return;
+    for (const { index } of step.cells) this.grown.add(index);
+    // What was clicked last stays the last one.
+    this.select([...finder.shapesOf(step), ...selection]);
+  }
+
+  /** Finds out how many cells growing would really add. */
+  private async countAll(finder: ShapeFinder, direction: Direction): Promise<void> {
+    const { exploration } = this;
+    const steps = this.growing(finder, direction, MOST_ADDED);
+    const step = await this.run(steps, () => this.exploration !== exploration);
+    if (step) this.surround({ next: { ...this.surroundings.next, [direction]: step.value } });
+  }
+
+  private growing(finder: ShapeFinder, direction: Direction, mostCells: number) {
+    const { nets, barred } = this.handling;
+    const isBarred = (net: FoundNet) => barred.some((own) => isSameNet(own.net!, net));
+    return finder.grow(this.selection, direction, { ...nets, isBarred, mostCells }, this.grown);
+  }
+
+  private surround(changed: Partial<Surroundings>): void {
+    this.surroundings = { ...this.surroundings, ...changed };
+    this.selectionListeners.forEach((listener) => listener());
+  }
+
+  /** Finds out what is connected to the selection. Most of the time, that is known before the next image. */
+  private explore(): void {
+    const { finder, selection } = this;
+    const exploration = ++this.exploration;
+    this.surroundings = UNKNOWN;
+    this.neighbors = [];
+    // Without knowing nets like those of power, the search could end up there.
+    if (!finder || selection.length === 0) return;
+    if (!finder.hasLargeNets) {
+      this.surroundings = { ...UNKNOWN, isWaiting: true };
+      return;
+    }
+    const steps = this.surroundingsOf(finder);
+    const end = performance.now() + EXPLORE_TIME;
+    while (performance.now() < end) if (steps.next().done) return;
+    void this.run(steps, () => this.exploration !== exploration);
+  }
+
+  private *surroundingsOf(finder: ShapeFinder): Generator<void, void> {
+    const { selection, handling } = this;
+    if (handling.showsConnected) {
+      const { mostConnected } = handling.nets;
+      const keyOf = ({ wholeCell, net }: FoundShape) =>
+        wholeCell?.index ?? (net?.number ? `net ${net.number}` : net);
+      // What is selected as well doesn't count.
+      const known = new Set(selection.map(keyOf));
+      const neighbors: FoundShape[] = [];
+      for (const shape of selection.toReversed()) {
+        const links = yield* finder.linksOf(shape, mostConnected);
+        if (shape === selection.at(-1)) this.surround({ links });
+        for (const { to } of links.links) {
+          if (known.has(keyOf(to))) continue;
+          known.add(keyOf(to));
+          neighbors.push(to);
+        }
+        if (neighbors.length >= mostConnected) break;
+      }
+      this.neighbors = neighbors.slice(0, mostConnected);
+      this.highlight();
+    }
+    for (const direction of ["drivers", "loads"] as const) {
+      const step = yield* this.growing(finder, direction, handling.nets.mostGrown);
+      this.surround({ next: { ...this.surroundings.next, [direction]: step } });
+    }
+  }
   /** Which tool is active, and what else the user can switch. The same object until that changes. */
   readonly getHandling = (): Handling => this.handling;
 
@@ -326,6 +474,39 @@ export class Viewport {
     if (restOpacity === this.handling.restOpacity) return;
     this.handle({ restOpacity });
     this.highlight();
+  }
+
+  /** Chooses whether what is connected to the selection is highlighted, too. */
+  toggleConnected(): void {
+    this.handle({ showsConnected: !this.handling.showsConnected });
+    this.explore();
+    this.highlight();
+    this.surround({});
+  }
+
+  /** Takes the limits and rules for nets, as they were stored. */
+  setNetSettings(stored: string | null): void {
+    const nets = readNetSettings(stored);
+    const { nets: before } = this.handling;
+    if (JSON.stringify(nets) === JSON.stringify(before)) return;
+    this.handle({ nets });
+    const { finder } = this;
+    if (finder && nets.mostShapes !== before.mostShapes) {
+      finder.mostShapes = nets.mostShapes;
+      this.updateFound(finder, "limit");
+    }
+    this.explore();
+    this.highlight();
+    this.surround({});
+  }
+
+  /** Chooses whether a net is never followed from one cell to the next. */
+  bar(shape: FoundShape, isBarred: boolean): void {
+    const others = this.handling.barred.filter((own) => !isSameGroup(own, shape));
+    this.handle({ barred: isBarred ? [...others, shape] : others });
+    this.explore();
+    this.highlight();
+    this.surround({});
   }
 
   private handle(changed: Partial<Handling>): void {
@@ -397,6 +578,7 @@ export class Viewport {
       this.select([]);
       this.highlight();
       this.finder = null;
+      if (this.handling.barred.length > 0) this.handle({ barred: [] });
     }
     const hiddenBefore = this.hiddenOf(pdk);
     await this.raytracer.show(stored, hiddenBefore, !isComplete);
@@ -410,6 +592,7 @@ export class Viewport {
     this.isUpdate = !isNew;
     if (isComplete) {
       this.finder = new ShapeFinder(stored);
+      this.finder.mostShapes = this.handling.nets.mostShapes;
       this.isHoverOld = true;
       this.nameBytes = 0;
       void this.findNets(this.finder, named);
@@ -473,7 +656,9 @@ export class Viewport {
     this.raytracer.hide(hidden);
     // A cell is still there without the shape that was clicked.
     const { selection } = this;
-    const left = selection.filter(({ wholeCell, layer }) => wholeCell || !hidden.has(layer));
+    const left = selection.filter(
+      ({ wholeCell, isReached, layer }) => wholeCell || isReached || !hidden.has(layer),
+    );
     if (left.length < selection.length) this.select(left);
     this.highlight();
     this.outline();
@@ -497,7 +682,7 @@ export class Viewport {
     const { finder, camera, controls } = this;
     if (!finder || this.selection.length === 0) return;
     const { layout } = finder;
-    const [min, max] = extentOf(this.selection, layout);
+    const [min, max] = extentOf(this.selection, finder);
     const direction = camera.position.clone().sub(controls.target).normalize();
     const least = LEAST_ROWS * layout.library.tech.site.height;
     const distance = Math.max(this.distanceToSee(min, max, direction) * ZOOM_MARGIN, least);
@@ -606,29 +791,37 @@ export class Viewport {
    * Until it is done, these nets can't be highlighted.
    */
   private async findLargeNets(finder: ShapeFinder): Promise<void> {
-    const search = finder.findLargeNets();
+    const found = await this.run(finder.findLargeNets(), () => this.finder !== finder);
+    if (!found) return;
+    this.raytracer.takeNets(found.value);
+    this.updateFound(finder, "nets");
+  }
+
+  /** Does something step by step while there are images. Returns null if nobody needs it anymore. */
+  private async run<T>(
+    steps: Generator<void, T>,
+    isOutdated: () => boolean,
+  ): Promise<{ value: T } | null> {
     for (;;) {
       const isDrawing = this.frame !== 0;
       await new Promise((resolve) => {
         if (isDrawing) requestAnimationFrame(resolve);
         else setTimeout(resolve);
       });
-      if (this.stopped || this.finder !== finder) return;
+      if (this.stopped || isOutdated()) return null;
       if (!this.raytracer.hasImage) continue;
       const end = performance.now() + (isDrawing ? SEARCH_TIME.drawing : SEARCH_TIME.resting);
       while (performance.now() < end) {
-        const { done, value } = search.next();
-        if (!done) continue;
-        this.raytracer.takeNets(value);
-        this.updateFound(finder, "nets");
-        return;
+        const { done, value } = steps.next();
+        if (done) return { value };
       }
     }
   }
-
   /** Now there can be more to tell and to highlight. */
-  private updateFound(finder: ShapeFinder, isNew: "names" | "nets"): void {
+  private updateFound(finder: ShapeFinder, isNew: "names" | "nets" | "limit"): void {
     this.forgetHovered();
+    const { barred } = this.handling;
+    if (barred.length > 0) this.handle({ barred: barred.map((own) => finder.update(own, isNew)) });
     if (this.selection.length === 0) this.highlight();
     else {
       const updated = this.selection.map((shape) => finder.update(shape, isNew));
@@ -647,16 +840,14 @@ export class Viewport {
     if (!tool) return;
     this.tools.use();
     const found = this.findAt(place, tool);
-    if (!isMore) return this.select(found ? [found] : []);
-    if (!found) return;
-    const others = this.selection.filter((shape) => !isSameGroup(shape, found));
-    if (others.length === this.selection.length) return this.select([...others, found]);
-    // It would still be highlighted otherwise, as if nothing had happened.
-    this.removed = found;
-    this.forgetHovered();
-    this.select(others);
+    if (!found) return isMore ? undefined : this.select([]);
+    if (isMore && this.selection.some((shape) => isSameGroup(shape, found))) {
+      // It would still be highlighted otherwise, as if nothing had happened.
+      this.removed = found;
+      this.forgetHovered();
+    }
+    this.pick(found, isMore);
   };
-
   /** Has to be called before `highlight` if the mouse shouldn't point at anything for now. */
   private forgetHovered(): void {
     this.netSearch = null;
@@ -736,7 +927,8 @@ export class Viewport {
   /** Outlines the shapes that are selected. */
   private outline(): void {
     const hidden = this.pdk ? this.hiddenOf(this.pdk) : NONE;
-    this.raytracer.outline(this.selection.filter(({ layer }) => !hidden.has(layer)));
+    const clicked = this.selection.filter(({ isReached }) => !isReached);
+    this.raytracer.outline(clicked.filter(({ layer }) => !hidden.has(layer)));
   }
 
   /** Whether a selection makes everything else darker. If not, it is brighter itself. */
@@ -789,9 +981,15 @@ export class Viewport {
       this.kept = kept;
       if (raytracer.highlightBoxes(layersOf(kept))) this.requestFrame();
     }
-    if (!isSame(brightened, this.brightened)) {
+    const opacity = this.isDark ? this.handling.restOpacity : null;
+    const softened = { ...boxesOf(this.neighbors), opacity };
+    const isSoftened = softened.shapes.length > 0 || this.softened.shapes.length > 0;
+    const isSameSoftened =
+      isSame(softened, this.softened) && (!isSoftened || opacity === this.softened.opacity);
+    if (!isSame(brightened, this.brightened) || !isSameSoftened) {
       this.brightened = brightened;
-      raytracer.brighten(layersOf(brightened));
+      this.softened = softened;
+      raytracer.brighten(layersOf(brightened), layersOf(softened));
     }
   }
 
@@ -821,6 +1019,9 @@ export class Viewport {
       d: () => this.toggleDarkening(),
       f: () => this.zoomToSelection(),
       r: () => this.resetView(),
+      x: () => this.toggleConnected(),
+      q: () => this.grow("drivers"),
+      e: () => this.grow("loads"),
     };
     const act = isShortcut(event) && actions[key.toLowerCase()];
     if (!act) return;
@@ -969,16 +1170,20 @@ function tileCountOf({ loose, macros }: StoredLayout): number {
   );
 }
 
-/** The box around shapes with their nets or cells, in nm as in `Layout`. Large nets go everywhere. */
-function extentOf(
-  shapes: readonly FoundShape[],
-  { min, max, library }: Layout,
-): [min: Point, max: Point] {
-  if (shapes.some(({ net }) => net?.number)) return [min, max];
+/** The box around shapes with their nets or cells, in nm as in `Layout`. Most large nets go everywhere. */
+function extentOf(shapes: readonly FoundShape[], finder: ShapeFinder): [min: Point, max: Point] {
+  const { min, max, library } = finder.layout;
+  const inMacros = shapes.flatMap(({ net }) =>
+    net?.number ? [finder.extentOfNet(net.number)] : [],
+  );
+  if (inMacros.includes(null)) return [min, max];
   const { layers } = library.tech;
   const low: Point = [Infinity, Infinity, Infinity];
   const high: Point = [-Infinity, -Infinity, -Infinity];
-  for (const [layer, boxes] of shapes.flatMap((shape) => [...groupOf(shape)])) {
+  const boxesOf = shapes.flatMap((shape) => [...groupOf(shape)]);
+  // How high they are doesn't matter much.
+  for (const box of inMacros) boxesOf.push([shapes[0].layer, [box!]]);
+  for (const [layer, boxes] of boxesOf) {
     const { bottom, thickness } = layers[layer];
     low[2] = Math.min(low[2], bottom);
     high[2] = Math.max(high[2], bottom + thickness);

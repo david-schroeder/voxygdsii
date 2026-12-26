@@ -1,13 +1,21 @@
 import { toRects } from "@/gds/rects";
+import { PIN_ROLES } from "@/pdk/tech";
 
 import { CellNets } from "./cell-nets";
+import {
+  Connections,
+  type Direction,
+  type GrowOptions,
+  type PlacedPin,
+  type Step,
+} from "./connections";
 import { turnBox, type Box } from "./drawings";
 import { spaceIn } from "./flat-cells";
 import { findLargeNets, type NetMarks } from "./large-nets";
 import type { Layout } from "./layout";
 import { lazy } from "./lazy";
 import { unpackOrientation } from "./macros";
-import { finish, NetFinder, type FoundNet } from "./net-finder";
+import { finish, NetFinder, type FoundNet, type NetEnd } from "./net-finder";
 import { overlaps, PlacedShapes, type Owner, type PlacedCellId } from "./placed-shapes";
 import { NameFinder, placeAround, type Place } from "./shape-names";
 import type { StoredLayout } from "./stored-layout";
@@ -42,21 +50,40 @@ export interface FoundShape {
   net: FoundNet | null;
   /** All of the standard cell that it is in, if that was asked for. */
   wholeCell: FoundCell | null;
+  /**
+   * Whether nobody clicked on it, because it was found through what it is connected to. The shape is just
+   * any of the net or cell then.
+   */
+  isReached: boolean;
 }
 
 /** A standard cell in the layout. */
-export interface FoundCell {
-  /** Its number, as in `PlacedCellId`. */
-  index: number;
+export interface FoundCell extends PlacedCellId {
   /** The space that it takes up. */
   space: Box;
   /** What it has on each layer, by the index into `Tech.layers`. */
   boxes: Map<number, Box[]>;
 }
+
+/** What something is connected to through one of its pins, or one of those that it goes to. */
+export interface Link {
+  /** The name of the pin, and what it does. */
+  pin: Pick<PlacedPin, "name" | "role">;
+  to: FoundShape;
+}
+
+export interface Links {
+  /** What drives it comes first. */
+  links: Link[];
+  /** How many there are, with those that are left out. */
+  count: number;
+}
+
 interface Hit extends Owner {
   distance: number;
   layer: number;
   box: Box;
+  isReached?: boolean;
 }
 
 /** How far to follow a line at once, in grid units. It looks at everything around each part. */
@@ -68,6 +95,7 @@ export class ShapeFinder {
   private names: NameFinder | null = null;
   private readonly inCells: CellNets;
   private readonly nets: NetFinder;
+  private readonly connections: Connections;
   /** Where the shapes were found. */
   private readonly hits = new WeakMap<FoundShape, Hit>();
   /** The latest net that was followed to its ends. The mouse often stays on the same one. */
@@ -78,6 +106,7 @@ export class ShapeFinder {
     this.shapes = new PlacedShapes(stored);
     this.inCells = new CellNets(this.shapes);
     this.nets = new NetFinder(this.shapes, this.inCells);
+    this.connections = new Connections(this.shapes, this.inCells, this.nets);
     this.layersInCells = new Set(this.shapes.kinds.flatMap(({ info }) => [...info.layers]));
     this.takeNames();
   }
@@ -87,7 +116,23 @@ export class ShapeFinder {
     const { names, library } = this.layout;
     this.names = names && new NameFinder(names, library.tech);
     this.nets.names = this.names;
+    this.forgetNets();
+  }
+
+  /** Nets with more shapes than this aren't followed. */
+  set mostShapes(count: number) {
+    this.nets.mostBoxes = count;
+    this.forgetNets();
+  }
+
+  private forgetNets(): void {
     this.latestNet = null;
+    this.connections.forget();
+  }
+
+  /** Whether nets like those of power are known. Until then, others can still turn out to be one. */
+  get hasLargeNets(): boolean {
+    return this.nets.large !== null;
   }
 
   get layout(): Layout {
@@ -100,8 +145,13 @@ export class ShapeFinder {
    */
   *findLargeNets(): Generator<void, Uint32Array<ArrayBuffer>> {
     this.nets.large = yield* findLargeNets(this.shapes, this.inCells, this.names);
-    this.latestNet = null;
+    this.forgetNets();
     return this.inCells.markRails();
+  }
+
+  /** The box around a large net. Null if it can be anywhere in the layout. */
+  extentOfNet(number: number): Box | null {
+    return this.nets.large?.extentOf(number) ?? null;
   }
 
   /** What rays need to know about nets from `FoundNet.number`. Null if there are none. */
@@ -109,8 +159,66 @@ export class ShapeFinder {
     return (nets.length > 0 && this.nets.large?.marksOf(nets)) || null;
   }
 
-  /** Describes a shape again, once names or large nets are known. */
-  update(shape: FoundShape, isNew: "names" | "nets"): FoundShape {
+  /**
+   * Finds what a net or a cell is connected to, but not more than so many. It can stop after every step.
+   * Shapes alone aren't connected to anything.
+   */
+  *linksOf({ net, wholeCell }: FoundShape, most: number): Generator<void, Links> {
+    const { connections } = this;
+    const pins = wholeCell ? connections.pinsOf(wholeCell) : net ? connections.endsOf(net) : [];
+    pins.sort((a, b) => PIN_ROLES.indexOf(a.role) - PIN_ROLES.indexOf(b.role));
+    const links: Link[] = [];
+    for (const pin of pins.slice(0, most)) {
+      const to = wholeCell
+        ? this.shapeOfNet(yield* connections.netAt(pin), pin)
+        : this.shapeOfCell(pin.cell);
+      links.push({ pin, to });
+      yield;
+    }
+    return { links, count: pins.length };
+  }
+
+  /**
+   * Finds what comes next to nets and cells, see `Connections.grow`. `grown` has the numbers of the cells
+   * that were found that way before.
+   */
+  *grow(
+    selection: readonly FoundShape[],
+    direction: Direction,
+    options: GrowOptions,
+    grown: ReadonlySet<number> = new Set(),
+  ): Generator<void, Step> {
+    const members = {
+      nets: selection.flatMap(({ net }) => (net?.size === "whole" ? [net] : [])),
+      cells: selection.flatMap(({ wholeCell }) =>
+        wholeCell ? [{ id: wholeCell, isEnd: grown.has(wholeCell.index) }] : [],
+      ),
+    };
+    return yield* this.connections.grow(members, direction, options);
+  }
+
+  /** Describes what has been found by growing. */
+  shapesOf({ cells, nets }: Step): FoundShape[] {
+    return [
+      ...cells.map((cell) => this.shapeOfCell(cell)),
+      ...nets.map((net) => this.shapeOfNet(net, net.ends[0])),
+    ];
+  }
+
+  private shapeOfCell(cell: PlacedCellId): FoundShape {
+    const [layer] = this.shapes.kinds[this.shapes.kindOf(cell.index)].info.layers;
+    const [box] = this.shapes.rectsOf(cell.index, cell.row, layer);
+    return this.describe({ cell, layer, box, distance: 0, isReached: true }, "cell", null);
+  }
+
+  /** Needs one of the places where the net goes to a cell. */
+  private shapeOfNet(net: FoundNet, { cell, inside }: NetEnd): FoundShape {
+    const { layer, box, owner } = this.connections.placeOf(cell, inside);
+    return this.describe({ ...owner, layer, box, distance: 0, isReached: true }, "net", net);
+  }
+
+  /** Describes a shape again, once names or large nets are known, or if there is another limit. */
+  update(shape: FoundShape, isNew: "names" | "nets" | "limit"): FoundShape {
     const { tool, net } = shape;
     const hit = this.hits.get(shape)!;
     return this.describe(hit, tool, this.netFor(tool, hit, isNew === "nets" ? net : null));
@@ -203,6 +311,7 @@ export class ShapeFinder {
       },
       net,
       wholeCell: tool === "cell" ? this.cellOf(hit.cell!) : null,
+      isReached: hit.isReached ?? false,
     };
     this.hits.set(shape, hit);
     return shape;
@@ -219,7 +328,8 @@ export class ShapeFinder {
     const { latestNet } = this;
     // Shapes that overlap on the same layer are always connected.
     if (latestNet?.boxes.get(layer)?.some((own) => contains(own, box))) return latestNet;
-    const net = yield* this.nets.find(layer, box, { cell, copy }, before);
+    const found = yield* this.nets.find(layer, box, { cell, copy }, before);
+    const net = found && this.connections.keep(found);
     if (net?.size === "whole") this.latestNet = net;
     return net;
   }
@@ -227,7 +337,7 @@ export class ShapeFinder {
   private cellOf({ index, row }: PlacedCellId): FoundCell {
     const { layers } = this.shapes.kinds[this.shapes.kindOf(index)].info;
     return {
-      ...{ index, space: this.shapes.spaceOf(index, row) },
+      ...{ index, row, space: this.shapes.spaceOf(index, row) },
       boxes: new Map(
         [...layers].map((layer) => [layer, this.shapes.rectsOf(index, row, layer)] as const),
       ),
@@ -304,7 +414,7 @@ export function isSameGroup(a: FoundShape, b: FoundShape): boolean {
 }
 
 /** Whether two nets that were followed to their ends are the same, even if that started elsewhere. */
-function isSameNet(a: FoundNet, b: FoundNet): boolean {
+export function isSameNet(a: FoundNet, b: FoundNet): boolean {
   if (a === b) return true;
   // Shapes that overlap on the same layer are always connected.
   const [[layer, [box]]] = b.boxes;
