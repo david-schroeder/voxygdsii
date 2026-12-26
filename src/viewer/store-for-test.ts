@@ -1,3 +1,5 @@
+import type { GdsFile } from "@/gds/parse";
+
 import type { readDesign } from "./design";
 import {
   bitsOf,
@@ -53,6 +55,15 @@ export function storeForTest({
       return { tiles: area, layers: own };
     }),
   };
+}
+
+/** Adds a cell from another file, with the names in it. */
+export function copyCell(from: GdsFile, name: string, to: GdsFile): void {
+  const cell = from.cells.get(name)!;
+  const first = to.parts.length;
+  to.parts.push(...from.parts);
+  const names = cell.names.map((own) => ({ ...own, part: own.part + first }));
+  to.cells.set(name, { ...cell, names });
 }
 
 function sortTiles(grid: LayerGrid, batches: ShapeBatch[], area: TileArea): StoredTiles {

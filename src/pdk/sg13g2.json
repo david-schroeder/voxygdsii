@@ -8,6 +8,34 @@
     "height": 3780
   },
   "boundary": [189, 4],
+  "pins": {
+    "output": ["GCLK", "L_HI", "L_LO", "Q", "Q_N", "X", "Y", "Z"],
+    "input": [
+      "A",
+      "A0",
+      "A1",
+      "A2",
+      "A3",
+      "A_N",
+      "B",
+      "B1",
+      "B2",
+      "B_N",
+      "C",
+      "C1",
+      "D",
+      "S",
+      "S0",
+      "S1",
+      "SCD",
+      "SCE",
+      "TE_B"
+    ],
+    "clock": ["CLK", "GATE", "GATE_N"],
+    "reset": ["RESET_B", "SET_B"],
+    "exceptions": { "sg13g2_lgcp_1": { "GATE": "input" }, "sg13g2_slgcp_1": { "GATE": "input" } },
+    "source": "libs.ref/sg13g2_stdcell/lef/sg13g2_stdcell.lef, DIRECTION. Clocks and resets are clock, clear and preset in libs.ref/sg13g2_stdcell/lib/sg13g2_stdcell_typ_1p20V_25C.lib"
+  },
   "layers": [
     {
       "name": "Activ",

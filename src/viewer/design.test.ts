@@ -12,6 +12,7 @@ import { unpackCell, type Layout } from "./layout";
 import { unpackWire, type ShapeBatch } from "./loose-layers";
 import { COPY_NUMBERS } from "./macros";
 import type { LayerJob } from "./pack-layer";
+import { copyCell } from "./store-for-test";
 
 const [{ tech, cells, designs }] = PDKS;
 const load = (url: string) => parseGds(gunzipSync(readFileSync(`public${url}`)));
@@ -62,7 +63,7 @@ describe("readDesign", () => {
   ): GdsFile => {
     const cells = { ...others, top: [...shapes, ...references] };
     const gds = parseGds(gdsFile(cells, library.nmPerUnit));
-    gds.cells.set(INVERTER, library.cells.get(INVERTER)!);
+    copyCell(library, INVERTER, gds);
     return gds;
   };
 

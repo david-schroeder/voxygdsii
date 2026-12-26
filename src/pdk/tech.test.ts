@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { describe, expect, test } from "vitest";
 
 import { PDKS } from ".";
-import { parseTech, tracksOf } from "./tech";
+import { parseTech, PIN_ROLES, roleOf, tracksOf } from "./tech";
 
 const [asap7, sg13g2] = PDKS.map(({ tech }) => tech);
 const layerOf = (tech: typeof asap7, name: string) => {
@@ -77,6 +77,22 @@ describe("parseTech", () => {
   ])("rejects tracks with a wrong %s", (key, value, message) => {
     const layers = [{ ...layer, tracks: { ...tracks, [key]: value } }];
     expect(() => parseTech({ ...tech, layers })).toThrow(`Layer "M1", tracks: ${message}`);
+  });
+
+  test("knows what pins do, also where a cell is an exception", () => {
+    const pins = {
+      ...{ output: ["Q"], input: ["D"], clock: ["CLK", "GATE"], reset: ["R"], source: "test" },
+      exceptions: { gater: { GATE: "input" } },
+    };
+    const valid = parseTech({ ...tech, pins });
+    const roles = ["Q", "CLK", "GATE", "R", "VDD"].map((pin) => roleOf(valid, "latch", pin));
+    expect(roles).toEqual(["output", "clock", "clock", "reset", null]);
+    expect(roleOf(valid, "gater", "GATE")).toBe("input");
+    expect(roleOf(parseTech(tech), "latch", "Q")).toBeNull();
+    const twice = { ...pins, reset: ["D"] };
+    expect(() => parseTech({ ...tech, pins: twice })).toThrow('pins: "D" is listed twice');
+    const wrong = { ...pins, exceptions: { gater: { GATE: "enable" } } };
+    expect(() => parseTech({ ...tech, pins: wrong })).toThrow("gater: GATE must be one of output");
   });
 
   test("rejects duplicate layers", () => {
@@ -184,4 +200,68 @@ test.skipIf(!existsSync(ASAP7_LEF) || !existsSync(SG13G2_LEF)).each([
     compared.push(layer.name);
   }
   expect(compared.length).toBeGreaterThan(5);
+});
+
+const ASAP7_CELLS = join(
+  process.env.ASAP7_ROOT ?? join(homedir(), "asap7"),
+  "asap7sc7p5t_28/LEF/asap7sc7p5t_28_R_1x_220121a.lef",
+);
+const ASAP7_LIB = join(
+  process.env.ORFS_ROOT ?? join(homedir(), "work/tools/ORFS"),
+  "flow/platforms/asap7/lib/NLDM/asap7sc7p5t_SEQ_RVT_TT_nldm_220123.lib",
+);
+const SG13G2_CELLS = join(SG13G2_LEF, "../sg13g2_stdcell.lef");
+const SG13G2_LIB = join(SG13G2_LEF, "../../lib/sg13g2_stdcell_typ_1p20V_25C.lib");
+
+/** The pins of each cell in a LEF file, apart from those of power. */
+function lefPins(file: string) {
+  const pins: { cell: string; pin: string; direction: string; isClock: boolean }[] = [];
+  for (const [, cell, body] of read(file).matchAll(/^MACRO (\S+)\s*\n([\s\S]*?)^END \1\s*$/gm)) {
+    for (const [, pin, own] of body.matchAll(/^\s*PIN (\S+)\s*\n([\s\S]*?)^\s*END \1\s*$/gm)) {
+      const field = (key: string) => own.match(new RegExp(`^\\s*${key}\\s+(\\w+)`, "m"))?.[1];
+      const use = field("USE") ?? "SIGNAL";
+      if (use === "POWER" || use === "GROUND") continue;
+      pins.push({ cell, pin, direction: field("DIRECTION")!, isClock: use === "CLOCK" });
+    }
+  }
+  return pins;
+}
+
+/** Which pins are clocks or resets in a Liberty file, as `cell/pin`. */
+function libertyPins(file: string) {
+  const [clocks, resets] = [new Set<string>(), new Set<string>()];
+  let [cell, pin] = ["", ""];
+  for (const line of read(file).split("\n")) {
+    cell = line.match(/^\s*cell\s*\(\s*"?(\w+)/)?.[1] ?? cell;
+    pin = line.match(/^\s*pin\s*\(\s*"?(\w+)/)?.[1] ?? pin;
+    if (/^\s*clock\s*:\s*"?true/.test(line)) clocks.add(`${cell}/${pin}`);
+    const reset = line.match(/^\s*(?:clear|preset)\s*:\s*"\W*(\w+)\W*"/)?.[1];
+    if (reset) resets.add(`${cell}/${reset}`);
+  }
+  return { clocks, resets };
+}
+
+test.skipIf(![ASAP7_CELLS, ASAP7_LIB, SG13G2_CELLS, SG13G2_LIB].every(existsSync)).each([
+  ["ASAP7", asap7, ASAP7_CELLS, ASAP7_LIB, 1100],
+  ["SG13G2", sg13g2, SG13G2_CELLS, SG13G2_LIB, 280],
+] as const)("%s pins do what the PDK says", (_, tech, lef, liberty, least) => {
+  const { clocks, resets } = libertyPins(liberty);
+  expect(Math.min(clocks.size, resets.size)).toBeGreaterThan(1);
+  const pins = lefPins(lef);
+  expect(pins.length).toBeGreaterThan(least);
+  const wrong = pins.filter(({ cell, pin, direction, isClock }) => {
+    const name = `${cell}/${pin}`;
+    const role = roleOf(tech, cell, pin);
+    // Neither an output nor an input, like the pin of a cell that keeps the level of a wire.
+    if (direction === "INOUT") return role !== null;
+    if (direction === "OUTPUT") return role !== "output";
+    if (resets.has(name)) return role !== "reset";
+    if (isClock || clocks.has(name)) return role !== "clock";
+    return role !== "input";
+  });
+  expect(wrong).toEqual([]);
+  // Nothing is listed that no cell has.
+  const used = new Set(pins.map(({ pin }) => pin));
+  const listed = PIN_ROLES.flatMap((role) => tech.pins![role]);
+  expect(listed.filter((pin) => !used.has(pin))).toEqual([]);
 });

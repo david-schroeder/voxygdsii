@@ -3,6 +3,8 @@ import { isRectilinear, toRects, type Rect } from "@/gds/rects";
 import { placeCells, turn } from "@/gds/walk";
 import type { GdsLayer, LayerRule, Tech } from "@/pdk/tech";
 
+import { pinsOf, type Pin } from "./pins";
+
 /** Rectangles per group. Groups let rays skip many rectangles with one test. */
 export const GROUP_SIZE = 8;
 
@@ -43,8 +45,9 @@ export interface CellInfo {
   max: [x: number, y: number, z: number];
   /** Indices into `Tech.layers` of the layers this cell uses. */
   layers: Set<number>;
+  /** Those that have a label. */
+  pins: Pin[];
 }
-
 /**
  * Every standard cell of a PDK, packed for the raytracer.
  *
@@ -149,6 +152,7 @@ export function packCells(
       min: [offset.x * nmPerUnit, offset.y * nmPerUnit, bottom],
       max: [(offset.x + width) * nmPerUnit, (offset.y + height) * nmPerUnit, top],
       layers: new Set(runs.map(({ layer }) => layer)),
+      pins: pinsOf(gds, tech, name, [space.x0, space.y0]),
     });
 
     const add = ({ x0, y0, x1, y1 }: Rect) =>

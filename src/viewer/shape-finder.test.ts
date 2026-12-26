@@ -12,7 +12,7 @@ import { rectsOn } from "./cell-library";
 import { readDesign } from "./design";
 import { turnBox, type Box } from "./drawings";
 import { groupOf, isSameGroup, ShapeFinder, type SightLine } from "./shape-finder";
-import { storeForTest } from "./store-for-test";
+import { copyCell, storeForTest } from "./store-for-test";
 import type { Tool } from "./tools";
 
 const [{ tech, cells }] = PDKS;
@@ -33,7 +33,7 @@ const random = (limit: number) => {
 /** Reads a file, and adds the inverter if there are any. */
 const load = (cells: Record<string, number[][]>): GdsFile => {
   const gds = parseGds(gdsFile(cells, nmPerUnit));
-  if (gds.names.includes(INVERTER)) gds.cells.set(INVERTER, library.cells.get(INVERTER)!);
+  if (gds.names.includes(INVERTER)) copyCell(library, INVERTER, gds);
   return gds;
 };
 const finderOf = (gds: GdsFile) => {

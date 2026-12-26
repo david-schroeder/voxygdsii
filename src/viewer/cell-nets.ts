@@ -1,6 +1,6 @@
-import type { Tech } from "@/pdk/tech";
-import { runsOf } from "./cell-library";
+import { roleOf, type PinRole, type Tech } from "@/pdk/tech";
 
+import { runsOf } from "./cell-library";
 import type { Box } from "./drawings";
 import type { PlacedShapes } from "./placed-shapes";
 import { contains } from "./tiled-shapes";
@@ -21,8 +21,10 @@ export interface CellNet {
   boxes: { layer: number; box: Box }[];
   /** If the net has a rail, which one. Others can go on in the cells next to it, but only outside. */
   rail: number;
+  /** The name of the cell's pin that it is on, and what that does. Both are null if nobody tells. */
+  pin: string | null;
+  role: PinRole | null;
 }
-
 /** What is connected inside of a kind of standard cell, before it is turned. */
 interface KindNets {
   nets: CellNet[];
@@ -114,7 +116,7 @@ export class CellNets {
         }
       }
       const boxes = own.map((i) => all[i]);
-      nets.push({ boxes, rail: this.railOf(kind, boxes) });
+      nets.push({ boxes, rail: this.railOf(kind, boxes), ...this.pinOf(kind, boxes) });
     }
     const netOf = new Map<number, number[]>();
     all.forEach(({ layer }, i) => {
@@ -155,6 +157,15 @@ export class CellNets {
         return isTouched(other.layer) && !isSame;
       });
     });
+  }
+
+  private pinOf(kind: number, boxes: CellNet["boxes"]): Pick<CellNet, "pin" | "role"> {
+    const { name: cell, info } = this.shapes.kinds[kind];
+    const pin = info.pins.find(({ layer: own, x, y }) =>
+      boxes.some(({ layer, box }) => layer === own && contains(box, [x, y, x, y])),
+    );
+    if (!pin) return { pin: null, role: null };
+    return { pin: pin.name, role: roleOf(this.shapes.layout.library.tech, cell, pin.name) };
   }
 
   private railOf(kind: number, boxes: CellNet["boxes"]): number {

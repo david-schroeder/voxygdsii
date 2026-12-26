@@ -8,6 +8,34 @@
     "height": 270
   },
   "boundary": [100, 0],
+  "pins": {
+    "output": ["CON", "GCLK", "H", "L", "Q", "QN", "SN", "Y", "Z"],
+    "input": [
+      "A",
+      "A1",
+      "A2",
+      "A3",
+      "B",
+      "B1",
+      "B2",
+      "B3",
+      "C",
+      "C1",
+      "C2",
+      "C3",
+      "CI",
+      "D",
+      "E",
+      "EN",
+      "ENA",
+      "S",
+      "SE",
+      "SI"
+    ],
+    "clock": ["CLK"],
+    "reset": ["RESETN", "SETN"],
+    "source": "asap7sc7p5t_28/LEF/asap7sc7p5t_28_R_1x_220121a.lef, DIRECTION and USE. Resets are clear and preset in OpenROAD-flow-scripts/flow/platforms/asap7/lib/NLDM/asap7sc7p5t_SEQ_RVT_TT_nldm_220123.lib"
+  },
   "layers": [
     {
       "name": "STI",

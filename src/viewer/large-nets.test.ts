@@ -14,7 +14,7 @@ import { turnBox, type Box } from "./drawings";
 import { findLargeNets, splitRuns, type LargeNets } from "./large-nets";
 import { PlacedShapes, type Owner } from "./placed-shapes";
 import { NameFinder } from "./shape-names";
-import { storeForTest } from "./store-for-test";
+import { copyCell, storeForTest } from "./store-for-test";
 
 const [{ tech, cells }] = PDKS;
 const INVERTER = "INVx1_ASAP7_75t_R";
@@ -25,7 +25,7 @@ const layerOf = (name: string) => tech.layers.findIndex((layer) => layer.name ==
 
 function open(cells: Record<string, number[][]>) {
   const gds = parseGds(gdsFile(cells, nmPerUnit));
-  if (gds.names.includes(INVERTER)) gds.cells.set(INVERTER, library.cells.get(INVERTER)!);
+  if (gds.names.includes(INVERTER)) copyCell(library, INVERTER, gds);
   const read = readDesign(gds, tech);
   const { layout } = read;
   const stored = storeForTest(read);

@@ -57,6 +57,8 @@ To launch the app and look at it, use the `run-viewer` skill.
     `net-finder.ts` everything that is connected to it. `placed-shapes.ts` finds the shapes at a place for
     both, with `tiled-shapes.ts` for what is outside the cells. `shape-names.ts` finds the names of nets
     and instances. `store-for-test.ts` sorts layouts without a GPU, so that tests can use them.
+  - `pins.ts` finds the labels on the pins of standard cells. `named-layers.ts` tells which layers labels
+    belong to.
   - `large-nets.ts` finds nets like those of power once, after a layout is shown, and numbers their
     shapes. `islands.ts` finds what is connected within the design or a macro, and `cell-nets.ts` within
     a standard cell. `net-maps.ts` draws maps of such a net when it is selected.
@@ -347,6 +349,9 @@ To launch the app and look at it, use the `run-viewer` skill.
   in `ASAP7_ROOT` and `SG13G2_ROOT`.
 - **Tracks come from the PDK's LEF or its OpenROAD platform**, and name that source as well. The
   unit tests compare directions and widths with the LEF.
+- **Pins have roles**, by name: output, input, clock or reset. A name does the same in all cells of a PDK,
+  apart from a few `exceptions`. The unit tests compare them with LEF and Liberty. Pins without a role, like
+  those of power, are where the search for neighbors ends.
 - **Metal fill can have its own datatype**, which goes in `fill`. ASAP7 draws it like other metal.
 - **Layers must not overlap with visible faces in the same plane**, or it is arbitrary which one
   shows. Cut one with the other using `cutBy`, as LISD is cut by LIG. A unit test checks ASAP7.

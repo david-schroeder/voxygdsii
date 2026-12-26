@@ -1,10 +1,4 @@
-import {
-  LAYER_TAG_BITS,
-  layerKey,
-  packReference,
-  type GdsFile,
-  type Orientation,
-} from "@/gds/parse";
+import { LAYER_TAG_BITS, packReference, type GdsFile, type Orientation } from "@/gds/parse";
 import { NameJoiner } from "@/gds/join-names";
 import { textAt, type Texts } from "@/gds/text-table";
 import { turn, turnBack, type PlacedCell } from "@/gds/walk";
@@ -13,6 +7,7 @@ import { tracksOf, type Tech } from "@/pdk/tech";
 import { BoxMap } from "./box-map";
 import type { Box } from "./drawings";
 import { boxInCopy, boxOfCopy, COPY_NUMBERS, packOrientation, unpackOrientation } from "./macros";
+import { layersFor } from "./named-layers";
 
 /** The names of nets and instances in a file, as compact as possible. */
 export interface LayoutNames {
@@ -111,23 +106,6 @@ export function collectNames(
     });
     return { cells, layers: joiner.layers, placed: kinds, texts: joiner.texts };
   };
-}
-/**
- * The indices of layers, given by their keys, or -1 for those that aren't drawn. Labels often have a
- * datatype of their own, so all others with the number of a layer that conducts belong to it.
- */
-function layersFor(keys: number[], { layers }: Tech): number[] {
-  return keys.map((key) => {
-    const own = layers.findIndex(({ gds, fill }) =>
-      [gds, ...(fill ? [fill] : [])].some((drawn) => layerKey(...drawn) === key),
-    );
-    if (own >= 0) return own;
-    return layers.findIndex(
-      ({ gds, material }) =>
-        gds[0] === Math.floor(key / layerKey(1, 0)) &&
-        (material === "metal" || material === "polysilicon"),
-    );
-  });
 }
 
 /**

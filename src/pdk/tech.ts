@@ -49,6 +49,18 @@ export interface TechLayer {
   tracks?: (Tracks | { of: string; width: number }) & { source: string };
 }
 
+/** What a pin of a standard cell can do. Clocks and resets are inputs, too. */
+export const PIN_ROLES = ["output", "input", "clock", "reset"] as const;
+export type PinRole = (typeof PIN_ROLES)[number];
+
+/** The names of pins that have each role. Those of power aren't listed. */
+export type Pins = Record<PinRole, string[]> & {
+  /** Pins that do something else in some cells, by the name of the cell. */
+  exceptions?: Record<string, Record<string, PinRole>>;
+  /** Where the roles come from. */
+  source: string;
+};
+
 /** Everything the viewer needs to know about a PDK, apart from its cells. */
 export interface Tech {
   format: 1;
@@ -59,9 +71,17 @@ export interface Tech {
   site: { width: number; height: number };
   /** The layer that outlines the space a cell takes up in its row. */
   boundary: GdsLayer;
+  /** Without this, nobody knows which way signals go. */
+  pins?: Pins;
   layers: TechLayer[];
 }
 
+/** What a pin does. Null if the tech file doesn't tell. */
+export function roleOf({ pins }: Tech, cell: string, pin: string): PinRole | null {
+  if (!pins) return null;
+  const role = PIN_ROLES.find((role) => pins[role].includes(pin));
+  return pins.exceptions?.[cell]?.[pin] ?? role ?? null;
+}
 /** The tracks of a layer, or null if it is not a routing layer. */
 export function tracksOf(tech: Tech, { tracks }: TechLayer): Tracks | null {
   if (!tracks) return null;
@@ -78,7 +98,7 @@ export function parseTech(json: unknown): Tech {
   if (tech.format !== 1) throw new Error("Tech file: format must be 1");
   onlyKeys(
     tech,
-    ["format", "name", "version", "license", "site", "boundary", "layers"],
+    ["format", "name", "version", "license", "site", "boundary", "pins", "layers"],
     "Tech file",
   );
   for (const key of ["name", "version", "license"]) text(tech, key, "Tech file");
@@ -90,6 +110,7 @@ export function parseTech(json: unknown): Tech {
     }
   }
   gdsLayer(tech, "boundary", "Tech file");
+  if (tech.pins !== undefined) checkPins(object(tech.pins, "Tech file, pins"), "Tech file, pins");
 
   const { layers } = tech;
   // The raytracer stores a layer's index in 8 bits, with one value for "nothing hit".
@@ -110,6 +131,29 @@ export function parseTech(json: unknown): Tech {
     }
   }
   return json as Tech;
+}
+
+function checkPins(pins: Json, where: string) {
+  onlyKeys(pins, [...PIN_ROLES, "exceptions", "source"], where);
+  text(pins, "source", where);
+  const known = new Set<string>();
+  for (const role of PIN_ROLES) {
+    const names = pins[role];
+    if (!Array.isArray(names) || !names.every((name) => typeof name === "string" && name)) {
+      throw new Error(`${where}: ${role} must be a list of names`);
+    }
+    for (const name of names) {
+      if (known.has(name)) throw new Error(`${where}: "${name}" is listed twice`);
+      known.add(name);
+    }
+  }
+  if (pins.exceptions === undefined) return;
+  for (const [cell, own] of Object.entries(object(pins.exceptions, `${where}, exceptions`))) {
+    for (const [pin, role] of Object.entries(object(own, `${where}, ${cell}`))) {
+      if (PIN_ROLES.some((known) => known === role)) continue;
+      throw new Error(`${where}, ${cell}: ${pin} must be one of ${PIN_ROLES.join(", ")}`);
+    }
+  }
 }
 
 function checkLayer(layer: Json, where: string) {
