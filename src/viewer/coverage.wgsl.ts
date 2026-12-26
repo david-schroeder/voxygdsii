@@ -5,6 +5,8 @@ import { TILE_BITS, TILE_SIZE } from "./loose-layers";
 export const BLOCK = 4;
 /** Side of a workgroup, in blocks. */
 export const WORKGROUP_BLOCKS = 8;
+/** Cells are this many times narrower than squares, as a power of two. */
+export const CELL_BITS = 3;
 
 /**
  * Measures which share of every square of a map is covered. `measure` draws some tiles on the
@@ -51,7 +53,8 @@ struct Sizes {
 @group(0) @binding(2) var<storage, read> wires: array<vec2u>;
 @group(0) @binding(3) var<storage, read> binRows: array<u32>;
 @group(0) @binding(4) var<storage, read> pieces: array<vec2u>;
-// Versions of the map with 16 bits per square, row by row: the one before, and the next one.
+// Versions of the map with 16 bits per square, row by row: the one before, and the next one. Or the cells
+// of a macro in the same format, tile by tile, which measureCells writes and addCells reads.
 @group(0) @binding(5) var<storage, read> finer: array<u32>;
 @group(0) @binding(6) var<storage, read_write> coarser: array<u32>;
 @group(0) @binding(7) var<storage, read_write> texture: array<u32>;
@@ -59,7 +62,7 @@ struct Sizes {
 // Which share of each square in the region is covered, where FULL is all of it.
 @group(0) @binding(9) var<storage, read_write> sums: array<atomic<u32>>;
 const FULL = 16777216.0;
-// For addTiles and pack: where each tile is, and its number in the lists. For addCopies, two for each
+// For addTiles and pack: where each tile is, and its number in the lists. For the copies, two for each
 // tile of a copy: where the macro's corner is, how it is turned and the number of the tile, and then
 // the box that the macro has in the tile, from the macro's corner.
 @group(0) @binding(10) var<storage, read> places: array<vec4i>;
@@ -149,6 +152,62 @@ fn addCopies(@builtin(global_invocation_id) id: vec3u) {
     let at = vec2u(i % ${BLOCK}, i / ${BLOCK});
     addShare(first + vec2i(at), shareOf(squareInCopy(copy.z, at)));
   }
+}
+
+// Draws the cells of one tile of a macro, which are the squares here. Its number is z.
+@compute @workgroup_size(${WORKGROUP_BLOCKS}, ${WORKGROUP_BLOCKS})
+fn measureCells(@builtin(global_invocation_id) id: vec3u) {
+  let rowBits = ${TILE_BITS} - sizes.squareBits;
+  let first = id.xy * ${BLOCK};
+  if (any(first >= vec2u(1u << rowBits))) { return; }
+  let tile = sizes.first + id.z;
+  startTile(tile);
+  let low = vec2i(first << vec2u(sizes.squareBits));
+  measureSquares(low, 1i << sizes.squareBits, vec2i(0), vec2i(${TILE_SIZE}));
+  for (var i = 0u; i < 8; i++) {
+    let place = vec2u(i % 2 * 2, i / 2);
+    let row = (tile << rowBits) + first.y + place.y;
+    coarser[((row << rowBits) + first.x + place.x) / 2] =
+      pack2x16unorm(vec2f(shareOf(place), shareOf(place + vec2u(1, 0))));
+  }
+}
+
+// The same as addCopies, but with the cells of the macro instead of its shapes. That takes them for
+// evenly covered, which only matters for those on the edge of a square.
+@compute @workgroup_size(${WORKGROUP_BLOCKS}, ${WORKGROUP_BLOCKS})
+fn addCells(@builtin(global_invocation_id) id: vec3u) {
+  let index = (sizes.first + id.z) * 2;
+  let copy = places[index];
+  let part = places[index + 1];
+  let bits = vec2u(sizes.squareBits);
+  let mapCorner = (sizes.corner * ${BLOCK}) << bits;
+  let a = turn(copy.z, part.xy) + copy.xy;
+  let b = turn(copy.z, part.zw) + copy.xy;
+  let square = ((min(a, b) - mapCorner) >> bits) + vec2i(id.xy);
+  let low = mapCorner + (square << bits);
+  if (any(low >= max(a, b))) { return; }
+  // What the macro's box has of the square, from the corner of the tile.
+  let tileCorner = (part.xy >> vec2u(${TILE_BITS})) << vec2u(${TILE_BITS});
+  let c = turnBack(copy.z, low - copy.xy);
+  let d = turnBack(copy.z, low - copy.xy + (1i << sizes.squareBits));
+  let start = max(min(c, d), part.xy) - tileCorner;
+  let end = min(max(c, d), part.zw) - tileCorner;
+  if (any(start >= end)) { return; }
+  let cellBits = vec2u(sizes.squareBits - ${CELL_BITS});
+  let rowBits = ${TILE_BITS} - cellBits.x;
+  let last = (end - 1) >> cellBits;
+  var area = 0.0;
+  for (var y = start.y >> cellBits.y; y <= last.y; y++) {
+    let row = ((u32(copy.w) << rowBits) + u32(y)) << rowBits;
+    for (var x = start.x >> cellBits.x; x <= last.x; x++) {
+      let cell = vec2i(x, y) << cellBits;
+      let overlap = vec2f(min(cell + (1i << cellBits.x), end) - max(cell, start));
+      let at = row + u32(x);
+      area += overlap.x * overlap.y * unpack2x16unorm(finer[at / 2])[at % 2];
+    }
+  }
+  let width = f32(1u << sizes.squareBits);
+  addShare(square, area / (width * width));
 }
 
 // Stores the sums as the blocks of some tiles. The number of the place is z.

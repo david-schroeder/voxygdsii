@@ -157,7 +157,15 @@ export interface Drawing {
 }
 
 /** The shader's entry points. */
-const STEPS = ["measure", "halve", "addTiles", "addCopies", "pack"] as const;
+const STEPS = [
+  "measure",
+  "halve",
+  "addTiles",
+  "addCopies",
+  "measureCells",
+  "addCells",
+  "pack",
+] as const;
 type Step = (typeof STEPS)[number];
 interface StepOptions {
   plan: CoveragePlan;

@@ -164,8 +164,12 @@ To launch the app and look at it, use the `run-viewer` skill.
   buffers for all shapes of a design.
 - **The GPU sorts one batch at a time**, because that takes several times the memory of its shapes.
   Every tile is in one batch per layer. Its map is drawn right after sorting it. On each layer, macros
-  come first, because the maps of the design need them. Their lists stay on the GPU until all maps are
-  done.
+  come first, because the maps of the design need them. Their cells or lists stay on the GPU until all maps
+  are done.
+- **Macros are only measured once for maps**, if they have several copies. `MacroStamps` divides them into cells
+  that are 8 times narrower than the map's squares, and adds these up for each copy. That takes cells for evenly
+  covered, so it isn't exact on the edges of squares, but compression changes more. Macros with few
+  shapes keep their lists and stay exact. For each batch, only copies in its own tiles may be added up.
 - **Buffers can be larger than what is in them,** because bindings have a smallest size. Don't take the
   number of tiles or shapes from it.
 - **Wires are (start, end) pairs** within a tile, sorted along their track, and they never overlap.
@@ -221,8 +225,8 @@ To launch the app and look at it, use the `run-viewer` skill.
   with statistics shows it.
 - **All loose shapes share one buffer**, the one with the tiles. It also has the lists that find copies
   of macros. The trace pass uses all 8 storage buffers that WebGPU guarantees per stage.
-- **Check WGSL on a GPU.** Type checks and unit tests don't compile the shaders. `move` and `from`
-  are reserved words, and `a < b, c > d` is read as a template.
+- **Check WGSL on a GPU.** Type checks and unit tests don't compile the shaders. `move`, `from`
+  and `common` are reserved words, and `a < b, c > d` is read as a template.
 - **Shader coordinates are relative to a site and row near the camera.** 32-bit floats are too coarse
   for a whole layout. Go through `startOf` and `startOfRow`. For wires, subtract
   `cameraCorner` as whole numbers first.
@@ -266,7 +270,7 @@ To launch the app and look at it, use the `run-viewer` skill.
   All maps together stay below `MAX_BYTES` in the page's memory, so large layouts get wider squares. It
   has the maps of all layers, and the GPU those of the visible ones. The textures grow if more are visible,
   but don't shrink again.
-- **Coverage is exact.** `measureSquares` counts overlapping shapes once. SRAM cells overlap a lot, and
+- **Coverage is exact,** apart from the cells of macros. `measureSquares` counts overlapping shapes once. SRAM cells overlap a lot, and
   counting them twice changes their colors. It measures 4 x 4 squares with one search, which is many
   times faster than one by one. To check near maps, let them draw the same squares as the maps of the
   whole layout, instead of copying those: all bytes should be equal. Only where a macro overlaps something outside of it, that

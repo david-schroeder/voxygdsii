@@ -1,5 +1,5 @@
 import type { CoverageMapper, CoveragePlan, Drawing } from "./coverage";
-import { BLOCK, WORKGROUP_BLOCKS } from "./coverage.wgsl";
+import { BLOCK, CELL_BITS, WORKGROUP_BLOCKS } from "./coverage.wgsl";
 import { TILE_BITS, TILE_SIZE, type BatchGrid, type TileArea } from "./loose-layers";
 import { boxInTile, boxOfCopy, COPY_NUMBERS, tilesAt, type Macro } from "./macros";
 import type { ShapesOnGpu } from "./sorter";
@@ -8,12 +8,16 @@ import type { ShapesOnGpu } from "./sorter";
 const REGION_SQUARES = 4096;
 /** The most workgroups in one direction. */
 const MOST_GROUPS = 65535;
+/** With fewer copies, dividing a macro into cells takes longer than measuring its shapes for each. */
+const LEAST_COPIES = 4;
 
 /** What a macro has on a layer in some of its tiles. */
 interface Stamp {
   macro: Pick<Macro, "extent" | "copies">;
   grid: BatchGrid;
-  shapes: ShapesOnGpu;
+  /** The shapes, or else how much of each cell they cover. */
+  shapes: ShapesOnGpu | null;
+  cells: GPUBuffer | null;
   /** The macro's box in each of these tiles. */
   boxes: ReturnType<typeof boxInTile>[];
 }
@@ -22,6 +26,10 @@ interface Stamp {
  * Draws macros on the maps of a design, at all of their places. Sorted shapes only know their own
  * tile, so this adds up which share of each square the design and every copy cover, before the
  * squares are stored. Where a copy overlaps something else, the overlap counts twice.
+ *
+ * Squares can have thousands of shapes, and measuring them again for each copy takes minutes on large chips.
+ * So macros are divided into cells if they have more shapes than that. These are eight times narrower than
+ * squares, and only measured once.
  */
 export class MacroStamps {
   private readonly stamps = new Map<number, Stamp[]>();
@@ -50,14 +58,17 @@ export class MacroStamps {
     });
   }
 
-  /** Adds some tiles of a macro. This has to come before drawing its layer. Keeps the shapes. */
+  /** Adds some tiles of a macro. This has to come before drawing its layer. Takes over the shapes. */
   add(index: number, grid: BatchGrid, tiles: Int32Array, shapes: ShapesOnGpu): void {
     const { layer } = grid;
     const macro = this.macros[index];
     const boxes = Array.from({ length: tiles.length / 2 }, (_, i) =>
       boxInTile(macro, { x: tiles[i * 2], y: tiles[i * 2 + 1], columns: 1, rows: 1 }, 0),
     );
-    this.stamps.set(layer, [...(this.stamps.get(layer) ?? []), { macro, grid, shapes, boxes }]);
+    const cells = this.measureCells(macro, grid, shapes);
+    if (cells) shapes.free();
+    const stamp = { macro, grid, boxes, cells, shapes: cells ? null : shapes };
+    this.stamps.set(layer, [...(this.stamps.get(layer) ?? []), stamp]);
     const { columns, rows } = this.area;
     const missing = this.missing.get(layer) ?? new Uint8Array(columns * rows);
     this.missing.set(layer, missing);
@@ -66,6 +77,31 @@ export class MacroStamps {
         for (const tile of tilesAt(boxOfCopy(box, macro.copies, at), this.area)) missing[tile] = 1;
       }
     }
+  }
+
+  /** Measures the cells of a macro. Returns null if its shapes are better, because there are few. */
+  private measureCells(
+    { copies }: Stamp["macro"],
+    grid: BatchGrid,
+    shapes: ShapesOnGpu,
+  ): GPUBuffer | null {
+    const { device, mapper, plan } = this;
+    const squareBits = plan.squareBits - CELL_BITS;
+    if (squareBits < 0 || copies.length / COPY_NUMBERS < LEAST_COPIES) return null;
+    const perTile = 2 ** (TILE_BITS - squareBits);
+    const bytes = shapes.tileCount * perTile ** 2 * 2;
+    if (bytes > bytesOf(shapes)) return null;
+    const cells = device.createBuffer({ size: bytes, usage: GPUBufferUsage.STORAGE });
+    const encoder = device.createCommandEncoder();
+    const groups = Math.ceil(perTile / BLOCK / WORKGROUP_BLOCKS);
+    const free = mapper.run(encoder, "measureCells", {
+      ...{ plan: { ...plan, squareBits }, grid, shapes },
+      buffers: [[6, cells]],
+      groups: [groups, groups, shapes.tileCount],
+    });
+    device.queue.submit([encoder.finish()]);
+    free();
+    return cells;
   }
 
   /** Draws those tiles of a batch again that have copies in them. */
@@ -101,7 +137,10 @@ export class MacroStamps {
 
   free(): void {
     this.sums.destroy();
-    for (const { shapes } of [...this.stamps.values()].flat()) shapes.free();
+    for (const { shapes, cells } of [...this.stamps.values()].flat()) {
+      shapes?.free();
+      cells?.destroy();
+    }
   }
 
   /** Adds a number to the region that a tile is in. */
@@ -172,19 +211,21 @@ export class MacroStamps {
       }
     };
     mark(1);
-    for (const { grid, shapes, ...stamp } of this.stamps.get(layer) ?? []) {
+    for (const { grid, shapes, cells, ...stamp } of this.stamps.get(layer) ?? []) {
       for (const { places, width, height } of placesIn(stamp, area, this.isDrawn)) {
         // One square more, because copies can start anywhere in one.
-        const groups = [width, height].map((v) =>
-          Math.ceil((Math.ceil(v / square) + 1) / BLOCK / WORKGROUP_BLOCKS),
-        );
-        const step = mapper.run(encoder, "addCopies", {
-          ...{ ...options, grid, shapes },
-          buffers: [
-            [9, sums],
-            [10, upload(places)],
-          ],
-          groups: [groups[0], groups[1], places.length / PLACE_NUMBERS],
+        const [across, up] = [width, height].map((v) => Math.ceil(v / square) + 1);
+        const groupSquares = WORKGROUP_BLOCKS * (cells ? 1 : BLOCK);
+        const count = places.length / PLACE_NUMBERS;
+        const buffers: [number, GPUBuffer][] = [
+          [9, sums],
+          [10, upload(places)],
+        ];
+        if (cells) buffers.push([5, cells]);
+        const step = mapper.run(encoder, cells ? "addCells" : "addCopies", {
+          ...(shapes ? { ...options, grid, shapes } : options),
+          buffers,
+          groups: [Math.ceil(across / groupSquares), Math.ceil(up / groupSquares), count],
         });
         free.push(step);
       }
@@ -205,6 +246,12 @@ export class MacroStamps {
     device.queue.submit([encoder.finish()]);
     free.forEach((run) => run());
   }
+}
+
+/** What the lists of shapes take on the GPU. */
+function bytesOf({ onGpu: { wires, boxes } }: ShapesOnGpu): number {
+  const lists = [wires?.starts, wires?.wires, boxes?.starts, boxes?.pieces];
+  return lists.reduce((sum, list) => sum + (list?.size ?? 0), 0);
 }
 
 /** Numbers per tile of a copy: the place of the copy, the tile, and the box in it. */
